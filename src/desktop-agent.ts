@@ -1,33 +1,85 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { evalMode, evalUserScopeRefusal } from "./eval-guard.js";
+import { evalAppConfigRefusal, evalMode, evalUserScopeRefusal } from "./eval-guard.js";
 import type { PinnedRepository } from "./consent.js";
 import { type DesktopIo, type Connection, checkConnection, graphClient, pick, projectIdentity, record, humanSetup } from "./desktop-setup.js";
 
-export type SupportedCodingAgent = "claude" | "codex";
-export type CodingAppSelection = SupportedCodingAgent | "both" | "dashboard-only";
+export type SupportedCodingAgent = "claude" | "codex" | "agy";
+/** The applications to set up. An empty list is dashboard-only mode. */
+export type CodingAppSelection = SupportedCodingAgent[];
 
 export function defaultAgent(env: NodeJS.ProcessEnv): string | undefined {
   const result = spawnSync("omarchy", ["default", "agent"], { env, encoding: "utf8", timeout: 5000 });
   return result.status === 0 ? result.stdout.trim() || undefined : undefined;
 }
 
-const CODING_APP_CHOICES: Array<{ value: CodingAppSelection; label: string }> = [
-  { value: "codex", label: "Codex" },
-  { value: "claude", label: "Claude Code" },
-  { value: "both", label: "Both Codex and Claude Code" },
-  { value: "dashboard-only", label: "Dashboard only" },
+/** Hooks: recall and capture run around each turn. Tools: the application
+ * has no lifecycle hooks, so memory is used when the model calls a tool. */
+export const CODING_APPS: Array<{ agent: SupportedCodingAgent; label: string; harness: string; level: "hooks" | "tools" }> = [
+  { agent: "codex", label: "Codex", harness: "codex", level: "hooks" },
+  { agent: "claude", label: "Claude Code", harness: "claude-code", level: "hooks" },
+  { agent: "agy", label: "Antigravity", harness: "antigravity", level: "tools" },
 ];
+export const DESKTOP_HARNESSES = CODING_APPS.map(app => app.harness);
 
-export async function selectCodingApps(io: DesktopIo): Promise<CodingAppSelection | undefined> {
-  const chosen = await pick(io, CODING_APP_CHOICES, c => c.label, "Which coding applications do you use?");
-  return chosen?.value;
+function onPath(command: string, env: NodeJS.ProcessEnv): boolean {
+  return (env.PATH ?? "").split(path.delimiter).some(dir => dir && fs.existsSync(path.join(dir, command)));
 }
 
-export function agentsForSelection(selection: CodingAppSelection): SupportedCodingAgent[] {
-  if (selection === "dashboard-only") return [];
-  if (selection === "both") return ["codex", "claude"];
-  return [selection];
+/**
+ * The applications to set up: a checkbox list at a terminal, with the
+ * installed ones ticked. Confirming with none ticked is dashboard only.
+ * Undefined when closed. Without a terminal that can read keys, the answer
+ * is typed as numbers.
+ */
+export async function selectCodingApps(io: DesktopIo): Promise<CodingAppSelection | undefined> {
+  const found = CODING_APPS.map(app => onPath(app.agent, io.env));
+  const hint = (i: number) => [CODING_APPS[i].level === "tools" ? "tools only, no automatic capture" : "", found[i] ? "" : "not found on this machine"].filter(Boolean).join(", ");
+  if (io.choose) {
+    const picked = await io.choose(
+      "Which coding applications should use MindGraph?",
+      CODING_APPS.map((app, i) => ({ label: app.label, hint: hint(i), checked: found[i] })),
+      "Space selects, Enter confirms, Esc closes. None selected: dashboard only.",
+    );
+    return picked?.map(i => CODING_APPS[i].agent);
+  }
+  CODING_APPS.forEach((app, i) => io.out(`${i + 1}. ${app.label}${hint(i) ? ` (${hint(i)})` : ""}`));
+  const dashboard = CODING_APPS.length + 1;
+  io.out(`${dashboard}. Dashboard only`);
+  const answer = (await io.ask("Which coding applications do you use? Numbers separated by commas (Enter to close): ")).trim();
+  if (!answer) return;
+  const numbers = answer.split(/[\s,]+/).filter(Boolean);
+  if (!numbers.every(n => /^[1-9]\d*$/.test(n) && Number(n) <= dashboard)) throw new Error("Select numbers from the list.");
+  const picked = new Set(numbers.map(Number));
+  if (picked.has(dashboard)) {
+    if (picked.size > 1) throw new Error("Choose Dashboard only by itself.");
+    return [];
+  }
+  return CODING_APPS.filter((_, i) => picked.has(i + 1)).map(app => app.agent);
+}
+
+// Antigravity has `mcp add|remove|list` and no hooks. The registration is the
+// whole setup; `mcp list` prints NAME TYPE STATUS COMMAND in columns.
+function configureAntigravity(io: DesktopIo, env: NodeJS.ProcessEnv, name: string, command: string, args: string[]): void {
+  const refusal = evalAppConfigRefusal("Antigravity", env);
+  if (refusal) throw new Error(refusal);
+  const options = { env, cwd: os.homedir(), encoding: "utf8" as const, timeout: 30000 };
+  const registered = (): string[] | undefined => {
+    const list = spawnSync("agy", ["mcp", "list"], options);
+    if (list.status !== 0) throw new Error("Could not read Antigravity's MCP servers. Check that agy is installed.");
+    return list.stdout.split(/\r?\n/).map(line => line.trim().split(/\s{2,}/)).find(columns => columns[0] === name);
+  };
+  const wanted = ["stdio", "enabled", [command, ...args].join(" ")];
+  const matches = (columns: string[] | undefined) => columns !== undefined && wanted.every((value, i) => columns[i + 1] === value);
+  const current = registered();
+  if (current && !matches(current)) throw new Error(`A different ${name} registration already exists in agy. Review it with agy mcp list.`);
+  if (!current) {
+    const add = spawnSync("agy", ["mcp", "add", name, "--", command, ...args], options);
+    if (add.status !== 0 || !matches(registered())) throw new Error("Could not verify the MCP registration in agy.");
+  }
+  io.out("Registered the MindGraph coding tools in agy. Antigravity has no session hooks, so memory is used when the model calls a MindGraph tool.");
 }
 
 // The harness registration contains only the executable and harness name.
@@ -35,10 +87,16 @@ export function agentsForSelection(selection: CodingAppSelection): SupportedCodi
 async function configureSingleAgent(
   io: DesktopIo,
   saved: Connection,
-  repo: PinnedRepository,
+  repo: PinnedRepository | undefined,
   agent: SupportedCodingAgent,
   confirm: boolean,
 ): Promise<boolean> {
+  if (agent === "agy") {
+    if (confirm && (await io.ask("Set up the MindGraph coding tools for agy on this desktop? [y/N] ")).trim().toLowerCase() !== "y") return false;
+    checkConnection(io, saved);
+    configureAntigravity(io, { ...io.env }, "mindgraph-desktop", process.execPath, [path.resolve(process.argv[1]), "desktop-agent", "antigravity"]);
+    return true;
+  }
   const harness = agent === "claude" ? "claude-code" : "codex";
   if (confirm && (await io.ask(`Set up the MindGraph coding tools and session hooks for ${agent} on this desktop? [y/N] `)).trim().toLowerCase() !== "y") {
     return false;
@@ -56,7 +114,9 @@ async function configureSingleAgent(
   const name = "mindgraph-desktop";
   const command = process.execPath;
   const args = [cli, "desktop-agent", harness];
-  const options = { env, cwd: repo.root, encoding: "utf8" as const, timeout: 30000 };
+  // Registration is per user, so it needs no checkout. With one, the
+  // registered server is also asked for that checkout's work.
+  const options = { env, cwd: repo?.root ?? os.homedir(), encoding: "utf8" as const, timeout: 30000 };
   const read = () => spawnSync(agent, ["mcp", "get", name, ...(agent === "codex" ? ["--json"] : [])], options);
   const matches = (output: string): boolean => {
     if (agent === "claude") return output.split(/\r?\n/).some(l => l.trim() === "Command: " + command)
@@ -77,9 +137,13 @@ async function configureSingleAgent(
     MINDGRAPH_AGENT_ID: saved.agentId, MINDGRAPH_ORG_ID: saved.orgId || "" };
   const hooks = spawnSync(command, [cli, "install-hooks", "--harness", harness, "--scope", "user"], { ...options, env: hookEnv });
   if (hooks.status !== 0) throw new Error(`Registered the coding tools. Reopen setup to retry installing the ${agent} hooks.`);
-  const verified = await verifyAgentTools(saved, repo, command, args, env);
-  if (verified) io.out(`The coding tools read task ${verified} from this checkout.`);
-  io.out(`Verified ${agent}'s MindGraph desktop registration for this checkout and installed its session hooks.`);
+  if (repo) {
+    const verified = await verifyAgentTools(saved, repo, command, args, env);
+    if (verified) io.out(`The coding tools read task ${verified} from this checkout.`);
+    io.out(`Verified ${agent}'s MindGraph desktop registration for this checkout and installed its session hooks.`);
+  } else {
+    io.out(`Registered the MindGraph coding tools in ${agent} and installed its session hooks.`);
+  }
   if (agent === "codex") io.out("Review the new session hooks with /hooks in Codex.");
   return true;
 }
@@ -97,13 +161,13 @@ export async function configureAgent(io: DesktopIo, saved: Connection, repo: Pin
 export async function configureSelectedAgents(
   io: DesktopIo,
   saved: Connection,
-  repo: PinnedRepository,
+  repo?: PinnedRepository,
   selection?: CodingAppSelection,
 ): Promise<{ selection?: CodingAppSelection; configured: SupportedCodingAgent[]; failed: Array<{ agent: SupportedCodingAgent; error: string }> }> {
   humanSetup(io);
   const chosen = selection ?? await selectCodingApps(io);
   if (!chosen) return { configured: [], failed: [] };
-  const agents = agentsForSelection(chosen);
+  const agents = chosen;
   if (!agents.length) {
     io.out("Dashboard-only mode selected. No local coding app MCP servers or hooks were modified.");
     return { selection: chosen, configured: [], failed: [] };

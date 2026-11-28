@@ -598,6 +598,14 @@ function stillThere(root: string): boolean {
   }
 }
 
+/** The nearest directory at or above `directory` holding a `.git`. */
+function checkoutRoot(directory: string): string | undefined {
+  for (let current = directory; ; current = path.dirname(current)) {
+    if (fs.existsSync(path.join(current, ".git"))) return current;
+    if (current === path.dirname(current)) return undefined;
+  }
+}
+
 /** `off [path]`. Allowed from any shell: it can only remove consent. */
 export async function runOff(target: string | undefined, io: ConsentIo): Promise<number> {
   // An evaluation run changes only its own MINDGRAPH_HOME's consent store.
@@ -615,13 +623,22 @@ export async function runOff(target: string | undefined, io: ConsentIo): Promise
   const directory = path.resolve(io.cwd, target ?? ".");
   const decision = sessionConsent(directory, resolutionEnv(io.env), loaded);
   const action = offTarget(directory, decision, loaded);
+  // Under automatic recognition, off also has to stop the next session from
+  // linking this checkout again.
+  const unlinked =
+    loaded.store?.autoRecognize && decision.state === "off" && decision.reason === "not_consented" && decision.directory
+      ? checkoutRoot(decision.directory)
+      : undefined;
   const refreshed = io.refreshRunner?.();
   if (refreshed) io.out(refreshed);
   try {
     writeConsent(
       (store) => {
-        if (decision.state === "on" && store.reconnectSiblings && decision.kind === "repo") {
+        if (decision.state === "on" && (store.reconnectSiblings || store.autoRecognize) && decision.kind === "repo") {
           store.reconnectExcluded = [...new Set([...(store.reconnectExcluded ?? []), decision.root])];
+        }
+        if (unlinked && store.autoRecognize) {
+          store.reconnectExcluded = [...new Set([...(store.reconnectExcluded ?? []), unlinked])];
         }
         if (!action) return;
         if (action.unpin) {
@@ -642,6 +659,10 @@ export async function runOff(target: string | undefined, io: ConsentIo): Promise
   if (!action) {
     if (decision.state === "on" && decision.reason === "reconnected") {
       io.out("Automatic reconnect is off for this checkout.");
+      return 0;
+    }
+    if (unlinked) {
+      io.out(`MindGraph will not link ${displayPath(unlinked)} automatically.`);
       return 0;
     }
     io.out("MindGraph is already off here.");

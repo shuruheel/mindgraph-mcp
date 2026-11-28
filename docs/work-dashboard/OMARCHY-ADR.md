@@ -3,6 +3,7 @@
 - **Status**: Proposed (Slice 4 contract companion to [WORK-DASHBOARD-PLAN.md](../WORK-DASHBOARD-PLAN.md))
 - **Date**: 2026-11-27
 - **Owning repo**: `mindgraph-mcp` (Omarchy desktop integration) with auth contract from `mindgraph-cloud`
+- **Amended**: 2026-11-28. Decision 3.1 and the exit criteria were updated after checking `mindgraph-cloud` and the installed Omarchy. Implementation order and scope live in [OMARCHY-MEMORY-INTEGRATION-PLAN.md](../OMARCHY-MEMORY-INTEGRATION-PLAN.md).
 
 ## Context
 
@@ -28,7 +29,7 @@ The work dashboard plan shifts Omarchy to a zero-picker experience (no Space/Pro
 
 ## Decision 3 — Multi-Process Locked OAuth PKCE Token Refresh & Disconnect
 
-1. **Staging verification gate first.** Validate `mindgraph-cloud`’s revocable device grant / PKCE flow (scopes, audiences, refresh rotation, self-revocation) before switching `src/browser-connect.ts` off static API keys.
+1. **Sign-in flow (superseded 2026-11-28).** The original gate was to validate `mindgraph-cloud`’s device grant on staging before switching `src/browser-connect.ts` off static API keys. That flow cannot pass as written: the dashboard has no `/dashboard/connect/device` page or `/api/connect/device` poll route, `/oauth/token` requires a `redirect_uri` the client does not send, and the issued `token_use: "mcp"` token is rejected by the REST API. The replacement is Milestone B of the integration plan: authorization code + PKCE with a loopback redirect (the issuer already ignores the port on loopback redirects), an API-audience token for the public desktop client, and per-device grants. Until that ships, the desktop stays on the API key under item 3. The sign-in listener is a one-shot loopback port open only while the browser flow runs; Decision 4's no-TCP rule governs the widget daemon and is unchanged.
 2. **Single file-locked token refresh helper.** Because Claude Code MCP, Codex MCP, session hooks, CLI commands, and the shell plugin run as independent OS processes, refresh-token rotation must never race:
    - Store device grant state in `~/.mindgraph/device-auth.json` (mode `0600`, atomic temp-file + rename).
    - Acquire an advisory exclusive lock (`~/.mindgraph/runtime/token.lock`) before refreshing an expiring access token; re-read the token file after acquiring the lock so waiters reuse the fresh token instead of double-rotating.
@@ -48,6 +49,6 @@ The work dashboard plan shifts Omarchy to a zero-picker experience (no Space/Pro
 
 ## Exit Criteria to Begin Slice 4 Implementation
 
-- [ ] Staging PKCE device grant + revocation verified against `mindgraph-cloud`.
-- [ ] Confirmed `omarchy-menu.jsonc` visibility-predicate schema on a live Omarchy install.
-- [ ] Confirmed shell-plugin host interface (`omarchy-shell` module vs. `systemd --user` + Unix socket).
+- [ ] Staging PKCE device grant + revocation verified against `mindgraph-cloud`. Blocked on the Milestone B server work described in Decision 3.1. This gates the credential switch only; zero-picker recognition (Decision 1) and multi-client onboarding (Decision 2) proceed on the API key.
+- [x] Confirmed `omarchy-menu.jsonc` visibility-predicate schema on a live Omarchy install. On Omarchy 4.0.0.alpha, `when` is a bash condition that hides the row when it fails; all guards are batched into one bash process per load and per open (`shell/plugins/menu/Menu.qml`, `docs/menu.md` §Guards). Guards must be fast, so test for a local state file instead of starting the Node CLI. Read from source; not yet exercised with a MindGraph row.
+- [x] Confirmed shell-plugin host interface: `systemd --user` plus the Unix socket. `Quickshell.Io` exports a `Socket` type, so a widget can read `shell.sock` directly. The plugin installs under `~/.config/omarchy/plugins/<id>/` with a `schemaVersion: 1` manifest.

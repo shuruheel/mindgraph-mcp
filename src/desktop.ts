@@ -5,14 +5,17 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { MindGraph } from "mindgraph";
 import { openBrowser } from "./browser-connect.js";
-import { configureAgent, configureSelectedAgents } from "./desktop-agent.js";
+import { configureAgent, configureSelectedAgents, selectCodingApps } from "./desktop-agent.js";
+import { addExcludedDirectory, addExcludedRemote, loadDesktopExclusions, removeExcludedDirectory, removeExcludedRemote } from "./checkout-recognition.js";
 import { CLOUD_API, checkConnection, connection, graphClient, humanSetup, linkProject, pick, projectIdentity, reconnectPreference, record, setupConnection, type DesktopIo } from "./desktop-setup.js";
 import { desktopConnectionStatus, revokeDeviceAuth } from "./device-auth.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hook-env.js";
 import { clearShellRuntimeState, formatBarStatus, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type WidgetKind } from "./shell-widgets.js";
 import { createShellDaemon, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
-import { loadConsentStore, pathContains, resolveConsent, type PinnedRepository } from "./consent.js";
+import { loadConsentStore, pathContains, resolveConsent, writeConsent, type PinnedRepository } from "./consent.js";
+import { AUTO_LINK_COMMAND } from "./auto-link.js";
+import { canCheckbox, checkboxPrompt, type CheckboxItem } from "./terminal-select.js";
 import { displayPath } from "./consent-cli.js";
 import { printable } from "./consent-plan.js";
 import { evalAppConfigRefusal, evalHomeRefusal, isLoopbackUrl } from "./eval-guard.js";
@@ -26,6 +29,10 @@ export function desktopTerminal(): DesktopIo {
   return {
     stdin: process.stdin, stdout: process.stdout, env: process.env,
     out: line => console.log(line),
+    ...(canCheckbox(process.stdin, process.stdout)
+      ? { choose: (question: string, items: CheckboxItem[], footer?: string) =>
+          checkboxPrompt(process.stdin, process.stdout, question, items.map(item => ({ ...item, label: printable(item.label) })), footer) }
+      : {}),
     secret: question => new Promise(resolve => {
       process.stdout.write(question);
       const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
@@ -282,14 +289,106 @@ async function runWidgets(rest: string[], io: DesktopIo): Promise<void> {
   io.out(`Saved widgets: ${prefs.enabledWidgets.length ? prefs.enabledWidgets.join(", ") : "none"} · Blocker alerts: ${prefs.notifyBlockers ? "on" : "muted"}`);
 }
 
+// Automatic recognition links a repository on its first session. Turning it
+// on takes a person at a terminal; turning it off is allowed from anywhere.
+async function runRecognition(rest: string[], io: DesktopIo): Promise<boolean> {
+  const refusal = evalHomeRefusal(io.env);
+  if (refusal) throw new Error(refusal);
+  const [mode, ...extra] = rest;
+  if (extra.length || (mode !== undefined && mode !== "on" && mode !== "off")) {
+    throw new Error("Usage: mindgraph-mcp desktop recognition [on|off]");
+  }
+  const loaded = loadConsentStore(io.env);
+  if (loaded.status !== "ok" && loaded.status !== "missing") throw new Error(`Cannot read MindGraph project settings (${loaded.status}).`);
+  const enabled = loaded.store?.autoRecognize === true;
+  const linked = (loaded.store?.roots ?? []).filter(r => r.consented_with?.command === AUTO_LINK_COMMAND).length;
+  if (mode === undefined) {
+    io.out(`Automatic recognition is ${enabled ? "on" : "off"}. ${linked} ${linked === 1 ? "repository" : "repositories"} linked automatically.`);
+    return enabled;
+  }
+  if (mode === "off") {
+    if (enabled) writeConsent(store => { delete store.autoRecognize; }, { env: io.env });
+    io.out(`Automatic recognition is off. ${linked ? `${linked} linked ${linked === 1 ? "repository stays" : "repositories stay"} on; turn one off with mindgraph-mcp off <path>.` : "No repository was linked automatically."}`);
+    return false;
+  }
+  humanSetup(io);
+  if (enabled) { io.out("Automatic recognition is already on."); return true; }
+  io.out("With automatic recognition on, opening a selected coding application in a Git repository links that repository to a MindGraph project Space.");
+  io.out("For each new repository, its origin (host/owner/name, without credentials or local paths) is sent to your MindGraph server. Repositories without an origin and plain folders are not linked.");
+  io.out("Keep a repository out with mindgraph-mcp off <path>. Pause everything with MINDGRAPH_HOOKS=off.");
+  if ((await io.ask("Turn on automatic recognition on this desktop? [y/N] ")).trim().toLowerCase() !== "y") return false;
+  writeConsent(store => { store.autoRecognize = true; }, { env: io.env });
+  io.out("Automatic recognition is on from the next session.");
+  return true;
+}
+
+// Trees and origins that automatic recognition never looks up. A repository
+// that is already linked is turned off with `mindgraph-mcp off`.
+async function runExclusion(action: "exclude" | "include", rest: string[], io: DesktopIo): Promise<void> {
+  const refusal = evalHomeRefusal(io.env);
+  if (refusal) throw new Error(refusal);
+  const usage = `Usage: mindgraph-mcp desktop ${action} [path | --remote <origin>]`;
+  const add = action === "exclude";
+  if (rest[0] === "--remote") {
+    if (rest.length !== 2) throw new Error(usage);
+    if (add) addExcludedRemote(rest[1], io.env);
+    else removeExcludedRemote(rest[1], io.env);
+  } else {
+    if (rest.length > 1 || rest[0]?.startsWith("-")) throw new Error(usage);
+    const target = path.resolve(io.cwd || process.cwd(), rest[0] ?? ".");
+    if (add) {
+      if (!fs.statSync(target, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`No such directory: ${target}`);
+      addExcludedDirectory(target, io.env);
+      const decision = sessionConsent(target, io.env);
+      if (decision.state === "on") io.out(printable(`${displayPath(decision.root)} is already linked and stays on. Turn it off with mindgraph-mcp off ${displayPath(decision.root)}`));
+    } else {
+      removeExcludedDirectory(target, io.env);
+    }
+  }
+  const now = loadDesktopExclusions(io.env);
+  io.out(printable(`Excluded folders: ${now.excludedDirectories.map(displayPath).join(", ") || "none"}`));
+  io.out(printable(`Excluded origins: ${now.excludedRemotes.join(", ") || "none"}`));
+}
+
+// First run: connect once, choose the coding applications, and turn on
+// automatic recognition. No project or Space is chosen here.
+async function welcome(io: DesktopIo): Promise<void> {
+  humanSetup(io);
+  let saved = connection(io);
+  if (saved.apiKey || isLoopbackUrl(saved.baseUrl)) {
+    io.out(printable(`Connected to ${new URL(saved.baseUrl).host}.`));
+  } else {
+    const next = await setupConnection(io, saved);
+    if (!next) return;
+    saved = next;
+  }
+  const selection = await selectCodingApps(io);
+  if (!selection) return;
+  if (!selection.length) {
+    await configureSelectedAgents(io, saved, undefined, selection);
+    return;
+  }
+  const recognizing = await runRecognition(["on"], io);
+  const initialIo = io;
+  const expected = saved;
+  const result = await configureSelectedAgents({ ...io, checkConnection: () => checkConnection(initialIo, expected) }, saved, undefined, selection);
+  const ready = result.configured.join(" and ") || "no application";
+  io.out(recognizing
+    ? `Setup finished for ${ready}. Open it in any Git repository and MindGraph links that repository on its own.`
+    : `Setup finished for ${ready}. Automatic recognition is off, so link each repository with mindgraph-mcp on.`);
+}
+
+
 export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   const [action, ...rest] = args;
-  const validActions = ["install-menu", "uninstall-menu", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "bar-status"];
+  const validActions = ["install-menu", "uninstall-menu", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "bar-status", "recognition", "welcome", "exclude", "include"];
   const validStatusArgs = (action === "status" || action === "bar-status") && (rest.length === 0 || (rest.length === 1 && rest[0] === "--json"));
-  const allowsRest = action === "status" || action === "bar-status" || action === "widgets";
+  const allowsRest = action === "status" || action === "bar-status" || action === "widgets" || action === "recognition" || action === "exclude" || action === "include";
   if (!validActions.includes(action) || (!allowsRest && rest.length !== 0) || ((action === "status" || action === "bar-status") && !validStatusArgs)) {
-    throw new Error("Usage: mindgraph-mcp desktop install-menu|uninstall-menu|setup|remember|recall|resume|disconnect|status [--json]|bar-status [--json]|dashboard|widgets|shell-daemon");
+    throw new Error("Usage: mindgraph-mcp desktop install-menu|uninstall-menu|setup|remember|recall|resume|disconnect|status [--json]|bar-status [--json]|dashboard|widgets|shell-daemon|welcome|recognition [on|off]|exclude|include [path | --remote <origin>]");
   }
+  if (action === "recognition") { await runRecognition(rest, io); return; }
+  if (action === "exclude" || action === "include") return runExclusion(action, rest, io);
   if (action === "bar-status") {
     const refusal = evalHomeRefusal(io.env);
     if (refusal) throw new Error(refusal);
@@ -365,6 +464,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   if (refusal) throw new Error(refusal);
   if (action === "disconnect") return disconnectDesktop(io);
   if (io.env.MINDGRAPH_HOOKS === "off") throw new Error("MindGraph is paused (MINDGRAPH_HOOKS=off).");
+  if (action === "welcome") return welcome(io);
   const projects = listProjects(io);
   let saved = connection(io);
   const firstRun = !projects.length || (!saved.apiKey && !isLoopbackUrl(saved.baseUrl));
