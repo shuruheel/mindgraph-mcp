@@ -26,6 +26,7 @@ export const INSTRUCTION_HARNESSES = [
   "claude-code",
   "codex",
   "cursor",
+  "antigravity",
 ] as const;
 
 const SEPARATOR = "\n\n";

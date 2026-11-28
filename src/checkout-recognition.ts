@@ -413,6 +413,18 @@ export function addExcludedRemote(
   return saveDesktopExclusions(current, env);
 }
 
+export function removeExcludedRemote(
+  remote: string,
+  env: NodeJS.ProcessEnv = process.env,
+): DesktopExclusions {
+  const normalized = (normalizeRemoteExclusionInput(remote) ?? remote).toLowerCase();
+  const current = loadDesktopExclusions(env);
+  current.excludedRemotes = current.excludedRemotes.filter(
+    (entry) => (normalizeRemoteExclusionInput(entry) ?? entry).toLowerCase() !== normalized,
+  );
+  return saveDesktopExclusions(current, env);
+}
+
 // ── Non-git local folder continuity store (<runtimeDir>/local-folders.json) ───
 
 export function localFoldersPath(

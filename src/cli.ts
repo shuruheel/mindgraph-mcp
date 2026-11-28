@@ -27,6 +27,7 @@ import {
 import { runOffAll } from "./consent-residue.js";
 import { printable } from "./consent-plan.js";
 import { desktopTerminal, runDesktop } from "./desktop.js";
+import { DESKTOP_HARNESSES } from "./desktop-agent.js";
 import { runImportNotes } from "./import-notes.js";
 import {
   EVAL_REQUIRES_HOME,
@@ -759,7 +760,6 @@ async function main(): Promise<void> {
       try {
         if (fromMenu && args.length === 1 && args[0] === "welcome") {
           await runDesktop(["install-menu"], io);
-          args[0] = "setup";
         }
         await runDesktop(args, io);
       } catch (error) {
@@ -1287,7 +1287,7 @@ async function main(): Promise<void> {
     }
 
     case "desktop-agent": {
-      if (positionals.length !== 1 || !["claude-code", "codex"].includes(positionals[0])) throw new Error("Choose a supported desktop coding harness.");
+      if (positionals.length !== 1 || !DESKTOP_HARNESSES.includes(positionals[0])) throw new Error("Choose a supported desktop coding harness.");
       exitOnEvalRefusal(evalHomeRefusal());
       if (loadConsentStore().status !== "ok") throw new Error("Connect your desktop to MindGraph from the Omarchy menu first.");
       const stored = loadHookEnv();
@@ -1300,6 +1300,24 @@ async function main(): Promise<void> {
       process.env.MINDGRAPH_AGENT_ID = stored.agentId || stableAgentId();
       if (stored.orgId) process.env.MINDGRAPH_ORG_ID = stored.orgId;
       else delete process.env.MINDGRAPH_ORG_ID;
+      // Link this checkout before the server reads consent. Any failure
+      // leaves the session as it would have been: off here.
+      try {
+        const { autoLinkCheckout, createGraphRemoteResolver } = await import("./auto-link.js");
+        const { graphClient } = await import("./desktop-setup.js");
+        const linkTo = { baseUrl: url, apiKey: stored.apiKey, orgId: stored.orgId, agentId: stored.agentId || stableAgentId() };
+        const result = await autoLinkCheckout(process.cwd(), {
+          version: __PACKAGE_VERSION__,
+          resolverFor: (root) => createGraphRemoteResolver({ client: graphClient(linkTo), connection: linkTo, root }),
+        });
+        if (result.linked) {
+          console.error(`[mindgraph-mcp] linked ${result.repoId} to ${result.spaceUid}${result.provisioned ? " (new Space)" : ""}`);
+        } else if (result.reason === "lookup_failed" || result.reason === "store_write_failed") {
+          console.error(`[mindgraph-mcp] automatic link skipped (${result.reason}): ${result.detail ?? ""}`);
+        }
+      } catch (error) {
+        console.error(`[mindgraph-mcp] automatic link skipped: ${(error as Error)?.message ?? error}`);
+      }
       await import("./index.js");
       break;
     }

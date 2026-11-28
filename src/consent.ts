@@ -46,6 +46,9 @@ export interface ConsentStore {
   acknowledged_at?: string;
   reconnectSiblings?: boolean;
   reconnectExcluded?: string[];
+  /** Desktop setting: link a non-excluded repository on first use. Set only
+   * from a person's terminal; see auto-link.ts. */
+  autoRecognize?: boolean;
   roots: ConsentRoot[];
 }
 
@@ -354,6 +357,7 @@ export function parseConsentStore(raw: unknown): ConsentStore | undefined {
       : {}),
     roots,
     ...(raw.reconnectSiblings === true ? { reconnectSiblings: true } : {}),
+    ...(raw.autoRecognize === true ? { autoRecognize: true } : {}),
     ...(Array.isArray(raw.reconnectExcluded) ? { reconnectExcluded: raw.reconnectExcluded.filter((p): p is string => validStoredPath(p, home)) } : {}),
   };
 }

@@ -4,6 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { MindGraph } from "mindgraph";
 import { browserSignIn } from "./browser-connect.js";
+import type { CheckboxItem } from "./terminal-select.js";
 import { requireHumanTerminal } from "./agent-shell.js";
 import { anchorRepository, type CodeClient } from "./code-tool.js";
 import { repositoryIdentityKey } from "./codegraph.js";
@@ -14,7 +15,9 @@ import { assertEvalBaseUrl, isLoopbackUrl } from "./eval-guard.js";
 import { loadHookEnv, mindgraphConfigDir, saveHookEnv, stableAgentId } from "./hook-env.js";
 
 export type DesktopIo = Pick<ConsentIo, "ask" | "out" | "stdin" | "stdout" | "env"> &
-  Partial<Pick<ConsentIo, "cwd" | "refreshRunner">> & { secret?: (prompt: string) => Promise<string>; checkConnection?: () => void };
+  Partial<Pick<ConsentIo, "cwd" | "refreshRunner">> & { secret?: (prompt: string) => Promise<string>; checkConnection?: () => void;
+    /** A checkbox list; present only at a terminal that can read single keys. */
+    choose?: (question: string, items: CheckboxItem[], footer?: string) => Promise<number[] | undefined> };
 export const CLOUD_API = "https://api.mindgraph.cloud";
 
 export function record(value: unknown): Record<string, unknown> {
@@ -133,11 +136,11 @@ export async function projectIdentity(client: MindGraph, root: string, repoId: s
   return identity.uid;
 }
 
-async function owningSpace(c: Connection, uid: string): Promise<string | undefined> {
+export async function owningSpace(c: Pick<Connection, "baseUrl" | "apiKey" | "orgId">, uid: string, fetchImpl: typeof fetch = fetch): Promise<string | undefined> {
   const headers = new Headers();
   if (c.apiKey) headers.set("Authorization", "Bearer " + c.apiKey);
   if (c.orgId) headers.set("X-MindGraph-Org", c.orgId);
-  const response = await fetch(`${c.baseUrl.replace(/\/+$/, "")}/node/${encodeURIComponent(uid)}/provenance`, {
+  const response = await fetchImpl(`${c.baseUrl.replace(/\/+$/, "")}/node/${encodeURIComponent(uid)}/provenance`, {
     headers, redirect: "error", signal: AbortSignal.timeout(15000),
   });
   if (response.status === 404) return;

@@ -4,7 +4,7 @@ import { parse } from "jsonc-parser";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runOff, runOn, type ConsentIo } from "../src/consent-cli.js";
 import { runDesktop } from "../src/desktop.js";
-import { agentsForSelection, configureSelectedAgents, selectCodingApps } from "../src/desktop-agent.js";
+import { configureSelectedAgents, selectCodingApps } from "../src/desktop-agent.js";
 import { sessionConsent } from "../src/session-consent.js";
 import { loadConsentStore, writeConsent } from "../src/consent.js";
 import { connection, graphClient, linkProject, setupConnection } from "../src/desktop-setup.js";
@@ -320,20 +320,32 @@ it("disconnects locally, clears runtime caches, and preserves repository exclusi
   expect(shown.join("\n")).toContain("already disconnected");
 });
 
-it("supports selecting Codex, Claude Code, both, or dashboard-only during onboarding", async () => {
-  expect(agentsForSelection("codex")).toEqual(["codex"]);
-  expect(agentsForSelection("claude")).toEqual(["claude"]);
-  expect(agentsForSelection("both")).toEqual(["codex", "claude"]);
-  expect(agentsForSelection("dashboard-only")).toEqual([]);
-
+it("selects one or several coding applications, or dashboard only, during onboarding", async () => {
+  answers = ["2"];
+  expect(await selectCodingApps(io)).toEqual(["claude"]);
+  answers = ["3, 1"];
+  expect(await selectCodingApps(io)).toEqual(["codex", "agy"]);
+  expect(shown.join("\n")).toContain("3. Antigravity (tools only, no automatic capture");
+  answers = [""];
+  expect(await selectCodingApps(io)).toBeUndefined();
   answers = ["4"];
-  expect(await selectCodingApps(io)).toBe("dashboard-only");
+  expect(await selectCodingApps(io)).toEqual([]);
+  answers = ["1,4"];
+  await expect(selectCodingApps(io)).rejects.toThrow("Dashboard only by itself");
+  answers = ["7"];
+  await expect(selectCodingApps(io)).rejects.toThrow("Select numbers from the list");
 
   const repo = loadConsentStore(io.env).store!.roots[0].repositories[0];
   answers = ["4"];
   const result = await configureSelectedAgents(io, connection(io), repo);
-  expect(result).toEqual({ selection: "dashboard-only", configured: [], failed: [] });
+  expect(result).toEqual({ selection: [], configured: [], failed: [] });
   expect(shown.join("\n")).toContain("Dashboard-only mode selected");
+
+  // An evaluation run never changes an application's real configuration.
+  const agy = await configureSelectedAgents(io, connection(io), undefined, ["agy"]);
+  expect(agy.configured).toEqual([]);
+  expect(agy.failed[0]).toMatchObject({ agent: "agy" });
+  expect(agy.failed[0].error).toContain("Antigravity's configuration has no trial directory");
 });
 
 it("reports local desktop connection status without requiring a TTY or network call", async () => {
