@@ -1,0 +1,29 @@
+_run_user_systemctl() {
+  local user="${SUDO_USER:-}"
+  [[ -n "$user" && "$user" != "root" ]] || return 0
+  local uid
+  uid=$(id -u "$user" 2>/dev/null) || return 0
+  local bus="/run/user/$uid/bus"
+  [[ -S "$bus" ]] || return 0
+  su -s /bin/sh "$user" -c "XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=$bus systemctl --user $*" >/dev/null 2>&1 || true
+}
+
+post_install() {
+  _run_user_systemctl "daemon-reload"
+  _run_user_systemctl "enable --now mindgraph-shell.service"
+  cat <<'EOF'
+==> MindGraph for Omarchy installed.
+    If the background shell daemon is not yet active for your session, run:
+      systemctl --user enable --now mindgraph-shell.service
+    Then open MindGraph from the Omarchy menu (Super + Space -> MindGraph).
+EOF
+}
+
+post_upgrade() {
+  _run_user_systemctl "daemon-reload"
+  _run_user_systemctl "try-restart mindgraph-shell.service"
+}
+
+pre_remove() {
+  _run_user_systemctl "disable --now mindgraph-shell.service"
+}

@@ -6,9 +6,18 @@ import { createHash } from "node:crypto";
 import { MindGraph } from "mindgraph";
 import { openBrowser } from "./browser-connect.js";
 import { configureAgent, configureSelectedAgents, selectCodingApps } from "./desktop-agent.js";
-import { addExcludedDirectory, addExcludedRemote, loadDesktopExclusions, removeExcludedDirectory, removeExcludedRemote } from "./checkout-recognition.js";
 import { CLOUD_API, checkConnection, connection, graphClient, humanSetup, linkProject, pick, projectIdentity, reconnectPreference, record, setupConnection, type DesktopIo } from "./desktop-setup.js";
-import { desktopConnectionStatus, revokeDeviceAuth } from "./device-auth.js";
+import {
+  addExcludedDirectory,
+  addExcludedRemote,
+  clearRuntimeConsentCache,
+  loadDesktopExclusions,
+  removeExcludedDirectory,
+  removeExcludedRemote,
+  resolveRuntimeConsent,
+} from "./checkout-recognition.js";
+import { resolveDesktopCredentials } from "./desktop-credentials.js";
+import { desktopConnectionStatus, loadDeviceAuth, revokeDeviceAuth } from "./device-auth.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hook-env.js";
 import { clearShellRuntimeState, formatBarStatus, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type WidgetKind } from "./shell-widgets.js";
 import { createShellDaemon, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
@@ -327,22 +336,63 @@ async function runRecognition(rest: string[], io: DesktopIo): Promise<boolean> {
 async function runExclusion(action: "exclude" | "include", rest: string[], io: DesktopIo): Promise<void> {
   const refusal = evalHomeRefusal(io.env);
   if (refusal) throw new Error(refusal);
+  const cwd = io.cwd || process.cwd();
+  const hasExtendedFlags = rest.some(arg => ["--json", "--list", "--dir", "--remove-dir", "--remove-remote"].includes(arg));
+  if (action === "exclude" && hasExtendedFlags) {
+    let asJson = false;
+    let mutated = false;
+    for (let i = 0; i < rest.length; i += 1) {
+      const flag = rest[i];
+      if (flag === "--json") {
+        asJson = true;
+      } else if (flag === "--list") {
+        // Print current exclusions below.
+      } else if (flag === "--dir" || flag === "--remove-dir") {
+        const value = rest[++i];
+        if (!value) throw new Error(`${flag} requires a directory path.`);
+        const resolved = path.resolve(cwd, value);
+        if (flag === "--dir") addExcludedDirectory(resolved, io.env);
+        else removeExcludedDirectory(resolved, io.env);
+        mutated = true;
+      } else if (flag === "--remote" || flag === "--remove-remote") {
+        const value = rest[++i];
+        if (!value) throw new Error(`${flag} requires a git remote URL or host/org/repo.`);
+        if (flag === "--remote") addExcludedRemote(value, io.env);
+        else removeExcludedRemote(value, io.env);
+        mutated = true;
+      } else {
+        throw new Error("Usage: mindgraph-mcp desktop exclude [path | --remote <origin>] [--list] [--dir <path>] [--remove-dir <path>] [--remove-remote <origin>] [--json]");
+      }
+    }
+    if (mutated) clearRuntimeConsentCache();
+    const now = loadDesktopExclusions(io.env);
+    if (asJson) {
+      io.out(JSON.stringify(now));
+    } else {
+      io.out(printable(`Excluded folders: ${now.excludedDirectories.map(displayPath).join(", ") || "none"}`));
+      io.out(printable(`Excluded origins: ${now.excludedRemotes.join(", ") || "none"}`));
+    }
+    return;
+  }
   const usage = `Usage: mindgraph-mcp desktop ${action} [path | --remote <origin>]`;
   const add = action === "exclude";
   if (rest[0] === "--remote") {
     if (rest.length !== 2) throw new Error(usage);
     if (add) addExcludedRemote(rest[1], io.env);
     else removeExcludedRemote(rest[1], io.env);
+    clearRuntimeConsentCache();
   } else {
     if (rest.length > 1 || rest[0]?.startsWith("-")) throw new Error(usage);
-    const target = path.resolve(io.cwd || process.cwd(), rest[0] ?? ".");
+    const target = path.resolve(cwd, rest[0] ?? ".");
     if (add) {
       if (!fs.statSync(target, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`No such directory: ${target}`);
       addExcludedDirectory(target, io.env);
+      clearRuntimeConsentCache();
       const decision = sessionConsent(target, io.env);
       if (decision.state === "on") io.out(printable(`${displayPath(decision.root)} is already linked and stays on. Turn it off with mindgraph-mcp off ${displayPath(decision.root)}`));
     } else {
       removeExcludedDirectory(target, io.env);
+      clearRuntimeConsentCache();
     }
   }
   const now = loadDesktopExclusions(io.env);
@@ -354,7 +404,8 @@ async function runExclusion(action: "exclude" | "include", rest: string[], io: D
 // automatic recognition. No project or Space is chosen here.
 async function welcome(io: DesktopIo): Promise<void> {
   humanSetup(io);
-  let saved = connection(io);
+  const resolved = await resolveDesktopCredentials(io.env);
+  let saved = { baseUrl: resolved.baseUrl, apiKey: resolved.apiKey, orgId: resolved.orgId, agentId: resolved.agentId };
   if (saved.apiKey || isLoopbackUrl(saved.baseUrl)) {
     io.out(printable(`Connected to ${new URL(saved.baseUrl).host}.`));
   } else {
@@ -378,7 +429,6 @@ async function welcome(io: DesktopIo): Promise<void> {
     : `Setup finished for ${ready}. Automatic recognition is off, so link each repository with mindgraph-mcp on.`);
 }
 
-
 export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   const [action, ...rest] = args;
   const validActions = ["install-menu", "uninstall-menu", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "bar-status", "recognition", "welcome", "exclude", "include"];
@@ -398,7 +448,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     let lanesCount = 0;
     if (status.connected) {
       try {
-        const res = await queryShellDaemon(shellSocketPath(io.env), { id: "bar", method: "summary" }, 800);
+        const res = await queryShellDaemon(shellSocketPath(io.env), { id: "bar", method: "get_summary" }, 800);
         if (res.ok && res.result && typeof res.result === "object") {
           const widgets = (res.result as { widgets?: Record<string, unknown> }).widgets;
           if (widgets && typeof widgets === "object") {
@@ -466,8 +516,15 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   if (io.env.MINDGRAPH_HOOKS === "off") throw new Error("MindGraph is paused (MINDGRAPH_HOOKS=off).");
   if (action === "welcome") return welcome(io);
   const projects = listProjects(io);
-  let saved = connection(io);
-  const firstRun = !projects.length || (!saved.apiKey && !isLoopbackUrl(saved.baseUrl));
+  const hadDeviceAuth = Boolean(loadDeviceAuth(io.env));
+  const resolvedCreds = await resolveDesktopCredentials(io.env);
+  let saved = {
+    baseUrl: resolvedCreds.baseUrl,
+    apiKey: resolvedCreds.apiKey,
+    orgId: resolvedCreds.orgId,
+    agentId: resolvedCreds.agentId,
+  };
+  const firstRun = (!projects.length && !hadDeviceAuth) || (!saved.apiKey && !isLoopbackUrl(saved.baseUrl));
   if (firstRun || action === "setup") {
     const next = await setupConnection(io, saved);
     if (!next) return;
@@ -477,20 +534,42 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   io = { ...io, checkConnection: () => checkConnection(initialIo, saved) };
   const client = graphClient(saved, io.env);
   let repo: PinnedRepository | undefined;
-  if (action === "setup" && projects.length) {
+  if (action === "setup" && (projects.length > 0 || hadDeviceAuth)) {
     const options = ["Link a project", "Configure coding applications", "Automatic reconnect", "Disconnect"];
     const choice = await pick(io, options, s => s, "Desktop settings");
     if (!choice) return;
     if (choice === options[3]) return disconnectDesktop(io);
     if (choice === options[2]) return reconnectPreference(io);
     if (choice === options[1]) {
-      const project = await pick(io, projects, r => displayPath(r.root), "Use which checkout?");
-      if (project) await configureSelectedAgents(io, saved, project);
+      let project: PinnedRepository | undefined;
+      if (projects.length === 1) {
+        project = projects[0];
+      } else if (projects.length > 1) {
+        project = await pick(io, projects, r => displayPath(r.root), "Use which checkout?");
+        if (!project) return;
+      }
+      await configureSelectedAgents(io, saved, project);
       return;
     }
   }
-  if (!projects.length || action === "setup") {
+  if (action === "setup" && !projects.length && !hadDeviceAuth) {
+    await configureSelectedAgents(io, saved);
+    if (loadDeviceAuth(io.env)) {
+      io.out("Git repositories are recognized automatically when you open a configured coding app.");
+      if ((await io.ask("Link a local checkout now? [y/N] ")).trim().toLowerCase() !== "y") return;
+    }
     repo = await linkProject(io, saved, client);
+    if (!repo) return;
+    checkProject(repo, io);
+    await reconnectPreference(io);
+    return;
+  }
+  if (!projects.length || action === "setup") {
+    if (!projects.length && action !== "setup" && loadDeviceAuth(io.env)) {
+      const current = await resolveRuntimeConsent(io.cwd || process.cwd(), { env: io.env });
+      if (current.state === "on" && current.repo) repo = current.repo;
+    }
+    if (!repo) repo = await linkProject(io, saved, client);
   } else {
     const current = sessionConsent(io.cwd || process.cwd(), io.env);
     if (current.state === "on" && current.reason === "reconnected" && current.repo) projects.unshift(current.repo);

@@ -75,7 +75,7 @@ it("selectCodingApps uses the checkbox list when the terminal offers one", async
     choose: async (_q: string, rows: any[]) => { asked.push(rows); return [0, 2]; },
   };
   expect(await selectCodingApps(io)).toEqual(["codex", "agy"]);
-  expect(asked[0].map(row => row.label)).toEqual(["Codex", "Claude Code", "Antigravity"]);
+  expect(asked[0].map(row => row.label)).toEqual(["Codex", "Claude Code", "Antigravity", "OpenCode"]);
   expect(asked[0][2].hint).toContain("tools only");
   expect(await selectCodingApps({ ...io, choose: async () => [] })).toEqual([]);
   expect(await selectCodingApps({ ...io, choose: async () => undefined })).toBeUndefined();

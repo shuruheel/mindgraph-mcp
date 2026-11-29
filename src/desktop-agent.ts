@@ -1,12 +1,14 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { evalAppConfigRefusal, evalMode, evalUserScopeRefusal } from "./eval-guard.js";
 import type { PinnedRepository } from "./consent.js";
+import { loadDeviceAuth } from "./device-auth.js";
 import { type DesktopIo, type Connection, checkConnection, graphClient, pick, projectIdentity, record, humanSetup } from "./desktop-setup.js";
 
-export type SupportedCodingAgent = "claude" | "codex" | "agy";
+export type SupportedCodingAgent = "claude" | "codex" | "agy" | "opencode";
 /** The applications to set up. An empty list is dashboard-only mode. */
 export type CodingAppSelection = SupportedCodingAgent[];
 
@@ -21,6 +23,7 @@ export const CODING_APPS: Array<{ agent: SupportedCodingAgent; label: string; ha
   { agent: "codex", label: "Codex", harness: "codex", level: "hooks" },
   { agent: "claude", label: "Claude Code", harness: "claude-code", level: "hooks" },
   { agent: "agy", label: "Antigravity", harness: "antigravity", level: "tools" },
+  { agent: "opencode", label: "OpenCode", harness: "opencode", level: "tools" },
 ];
 export const DESKTOP_HARNESSES = CODING_APPS.map(app => app.harness);
 
@@ -82,6 +85,118 @@ function configureAntigravity(io: DesktopIo, env: NodeJS.ProcessEnv, name: strin
   io.out("Registered the MindGraph coding tools in agy. Antigravity has no session hooks, so memory is used when the model calls a MindGraph tool.");
 }
 
+function readJsonObject(file: string): Record<string, unknown> {
+  if (!fs.existsSync(file)) return {};
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid JSON object in ${file}.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function writeJsonAtomic(file: string, data: Record<string, unknown>): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+export function agyMcpConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const base = env.GEMINI_CONFIG_DIR || path.join(env.HOME || os.homedir(), ".gemini", "config");
+  return path.join(base, "mcp_config.json");
+}
+
+export function opencodeConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const base =
+    env.OPENCODE_CONFIG_DIR ||
+    path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || os.homedir(), ".config"), "opencode");
+  return path.join(base, "opencode.json");
+}
+
+function configureAgyMcp(name: string, command: string, args: string[], env: NodeJS.ProcessEnv): string {
+  const file = agyMcpConfigPath(env);
+  const config = readJsonObject(file);
+  const servers = record(config.mcpServers);
+  const existing = servers[name];
+  if (existing !== undefined) {
+    const entry = record(existing);
+    if (entry.command !== command || JSON.stringify(entry.args) !== JSON.stringify(args)) {
+      throw new Error(`A different ${name} registration already exists in ${file}. Review it in Antigravity's MCP settings.`);
+    }
+    return file;
+  }
+  config.mcpServers = {
+    ...servers,
+    [name]: { command, args },
+  };
+  writeJsonAtomic(file, config);
+  return file;
+}
+
+function configureOpencodeMcp(name: string, command: string, args: string[], env: NodeJS.ProcessEnv): string {
+  const file = opencodeConfigPath(env);
+  const config = readJsonObject(file);
+  const mcp = record(config.mcp);
+  const desiredCommand = [command, ...args];
+  const existing = mcp[name];
+  if (existing !== undefined) {
+    const entry = record(existing);
+    if (
+      entry.type !== "local" ||
+      entry.enabled === false ||
+      JSON.stringify(entry.command) !== JSON.stringify(desiredCommand)
+    ) {
+      throw new Error(`A different ${name} registration already exists in ${file}. Review it in OpenCode's MCP settings.`);
+    }
+    return file;
+  }
+  config.mcp = {
+    ...mcp,
+    [name]: {
+      type: "local",
+      command: desiredCommand,
+      enabled: true,
+    },
+  };
+  writeJsonAtomic(file, config);
+  return file;
+}
+
+export function discoverOmarchyAccountHomes(
+  agent: "claude" | "codex",
+  env: NodeJS.ProcessEnv = process.env,
+  runner: typeof spawnSync = spawnSync,
+): string[] {
+  const homeVariable = agent === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
+  if (env[homeVariable]) return [env[homeVariable]!];
+  if (evalMode(env)) return [];
+
+  const homes = new Set<string>();
+  const active = runner("omarchy-agent-account-home", [agent], { env, encoding: "utf8", timeout: 5000 });
+  if (active.status === 0 && typeof active.stdout === "string" && active.stdout.trim()) {
+    homes.add(active.stdout.trim());
+  }
+
+  const listed = runner("omarchy", ["agent", "account", "list", agent], { env, encoding: "utf8", timeout: 5000 });
+  if (listed.status === 0 && typeof listed.stdout === "string") {
+    for (const rawLine of listed.stdout.split(/\r?\n/)) {
+      const cleaned = rawLine.replace(/^\s*[*•-]\s*/, "").trim();
+      if (!cleaned) continue;
+      const account = cleaned.split(/\s+/)[0];
+      if (!account || !/^[A-Za-z0-9_.-]+$/.test(account)) continue;
+      const resolved = runner("omarchy-agent-account-home", [agent, account], {
+        env,
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      if (resolved.status === 0 && typeof resolved.stdout === "string" && resolved.stdout.trim()) {
+        homes.add(resolved.stdout.trim());
+      }
+    }
+  }
+  return [...homes];
+}
+
 // The harness registration contains only the executable and harness name.
 // Each launch reads the desktop's current connection from the owner-only store.
 async function configureSingleAgent(
@@ -97,27 +212,39 @@ async function configureSingleAgent(
     configureAntigravity(io, { ...io.env }, "mindgraph-desktop", process.execPath, [path.resolve(process.argv[1]), "desktop-agent", "antigravity"]);
     return true;
   }
-  const harness = agent === "claude" ? "claude-code" : "codex";
+  const harness = agent === "claude" ? "claude-code" : agent;
   if (confirm && (await io.ask(`Set up the MindGraph coding tools and session hooks for ${agent} on this desktop? [y/N] `)).trim().toLowerCase() !== "y") {
     return false;
   }
   checkConnection(io, saved);
-  const env = { ...io.env };
-  const refusal = evalUserScopeRefusal(harness, "user", env);
-  if (refusal) throw new Error(refusal);
-  const homeVariable = agent === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
-  if (!evalMode(env) && !env[homeVariable]) {
-    const selected = spawnSync("omarchy-agent-account-home", [agent], { env, encoding: "utf8", timeout: 5000 });
-    if (selected.status === 0 && selected.stdout.trim()) env[homeVariable] = selected.stdout.trim();
-  }
+  const baseEnv = { ...io.env };
   const cli = path.resolve(process.argv[1]);
   const name = "mindgraph-desktop";
   const command = process.execPath;
   const args = [cli, "desktop-agent", harness];
-  // Registration is per user, so it needs no checkout. With one, the
-  // registered server is also asked for that checkout's work.
-  const options = { env, cwd: repo?.root ?? os.homedir(), encoding: "utf8" as const, timeout: 30000 };
-  const read = () => spawnSync(agent, ["mcp", "get", name, ...(agent === "codex" ? ["--json"] : [])], options);
+  if (agent === "opencode") {
+    if (evalMode(baseEnv) && !baseEnv.OPENCODE_CONFIG_DIR) {
+      throw new Error("Refusing to modify opencode user settings during an evaluation run.");
+    }
+    const configFile = configureOpencodeMcp(name, command, args, baseEnv);
+    if (repo) {
+      const verified = await verifyAgentTools(saved, repo, command, args, baseEnv);
+      if (verified) io.out(`The coding tools read task ${verified} from this checkout.`);
+    }
+    io.out(`Configured opencode's MindGraph desktop MCP server in ${configFile}.`);
+    return true;
+  }
+
+  const hookHarness: "claude-code" | "codex" = agent === "claude" ? "claude-code" : "codex";
+  const refusal = evalUserScopeRefusal(hookHarness, "user", baseEnv);
+  if (refusal) throw new Error(refusal);
+
+  const homeVariable = agent === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
+  const discoveredHomes = discoverOmarchyAccountHomes(agent, baseEnv);
+  const targetEnvs: NodeJS.ProcessEnv[] = discoveredHomes.length
+    ? discoveredHomes.map(home => ({ ...baseEnv, [homeVariable]: home }))
+    : [baseEnv];
+  const cwd = repo?.root ?? os.homedir();
   const matches = (output: string): boolean => {
     if (agent === "claude") return output.split(/\r?\n/).some(l => l.trim() === "Command: " + command)
       && output.split(/\r?\n/).some(l => l.trim() === "Args: " + args.join(" "));
@@ -126,32 +253,45 @@ async function configureSingleAgent(
       return entry.enabled !== false && entry.transport?.command === command && JSON.stringify(entry.transport.args) === JSON.stringify(args);
     } catch { return false; }
   };
-  const current = read();
-  if (current.status === 0 && !matches(current.stdout)) throw new Error(`A different ${name} registration already exists in ${agent}. Review it in the agent's MCP settings.`);
-  if (current.status !== 0) {
-    const add = spawnSync(agent, ["mcp", "add", ...(agent === "claude" ? ["--scope", "user"] : []), name, "--", command, ...args], options);
-    if (add.status !== 0 || !matches(read().stdout || "")) throw new Error(`Could not verify the MCP registration in ${agent}.`);
+
+  for (const env of targetEnvs) {
+    const options = { env, cwd, encoding: "utf8" as const, timeout: 30000 };
+    const read = () => spawnSync(agent, ["mcp", "get", name, ...(agent === "codex" ? ["--json"] : [])], options);
+    const current = read();
+    if (current.status === 0 && !matches(current.stdout)) throw new Error(`A different ${name} registration already exists in ${agent}. Review it in the agent's MCP settings.`);
+    if (current.status !== 0) {
+      const add = spawnSync(agent, ["mcp", "add", ...(agent === "claude" ? ["--scope", "user"] : []), name, "--", command, ...args], options);
+      if (add.status !== 0 || !matches(read().stdout || "")) throw new Error(`Could not verify the MCP registration in ${agent}.`);
+    }
+    checkConnection(io, saved);
+    const hasDeviceAuth = Boolean(loadDeviceAuth(io.env));
+    const hookEnv: NodeJS.ProcessEnv = {
+      ...env,
+      MINDGRAPH_BASE_URL: saved.baseUrl,
+      MINDGRAPH_AGENT_ID: saved.agentId,
+      MINDGRAPH_ORG_ID: saved.orgId || "",
+      ...(hasDeviceAuth ? {} : { MINDGRAPH_API_KEY: saved.apiKey || "" }),
+    };
+    if (hasDeviceAuth) delete hookEnv.MINDGRAPH_API_KEY;
+    const hooks = spawnSync(command, [cli, "install-hooks", "--harness", hookHarness, "--scope", "user"], { ...options, env: hookEnv });
+    if (hooks.status !== 0) throw new Error(`Registered the coding tools. Reopen setup to retry installing the ${agent} hooks.`);
   }
-  checkConnection(io, saved);
-  const hookEnv = { ...env, MINDGRAPH_API_KEY: saved.apiKey || "", MINDGRAPH_BASE_URL: saved.baseUrl,
-    MINDGRAPH_AGENT_ID: saved.agentId, MINDGRAPH_ORG_ID: saved.orgId || "" };
-  const hooks = spawnSync(command, [cli, "install-hooks", "--harness", harness, "--scope", "user"], { ...options, env: hookEnv });
-  if (hooks.status !== 0) throw new Error(`Registered the coding tools. Reopen setup to retry installing the ${agent} hooks.`);
+  const accountNote = discoveredHomes.length > 1 ? ` across ${discoveredHomes.length} Omarchy accounts` : "";
   if (repo) {
-    const verified = await verifyAgentTools(saved, repo, command, args, env);
+    const verified = await verifyAgentTools(saved, repo, command, args, targetEnvs[0]);
     if (verified) io.out(`The coding tools read task ${verified} from this checkout.`);
-    io.out(`Verified ${agent}'s MindGraph desktop registration for this checkout and installed its session hooks.`);
+    io.out(`Verified ${agent}'s MindGraph desktop registration${accountNote} for this checkout and installed its session hooks.`);
   } else {
-    io.out(`Registered the MindGraph coding tools in ${agent} and installed its session hooks.`);
+    io.out(`Registered the MindGraph coding tools in ${agent}${accountNote} and installed its session hooks.`);
   }
   if (agent === "codex") io.out("Review the new session hooks with /hooks in Codex.");
   return true;
 }
 
-export async function configureAgent(io: DesktopIo, saved: Connection, repo: PinnedRepository): Promise<void> {
+export async function configureAgent(io: DesktopIo, saved: Connection, repo?: PinnedRepository): Promise<void> {
   humanSetup(io);
   const agent = defaultAgent(io.env);
-  if (agent !== "claude" && agent !== "codex") {
+  if (agent !== "claude" && agent !== "codex" && agent !== "agy" && agent !== "opencode") {
     io.out(agent ? `Configure MindGraph coding tools in your selected agent (${agent}) for task handoff.` : "Choose a default agent in Omarchy → Setup → Defaults → Agent for task handoff.");
     return;
   }

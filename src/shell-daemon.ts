@@ -305,16 +305,20 @@ async function defaultFetchFeed(
     throw new Error("MindGraph is not connected.");
   }
   const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
-  const url = new URL(`${base}/v1/desktop/feed`);
+  const url = new URL(`${base}/v1/work-dashboard/feed`);
   if (cursor) {
     url.searchParams.set("cursor", cursor);
   }
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${auth.token}`,
+    Accept: "application/json",
+  };
+  if (auth.orgId) {
+    headers["X-MindGraph-Org"] = auth.orgId;
+  }
   const response = await fetch(url, {
     method: "GET",
-    headers: {
-      Authorization: `Bearer ${auth.token}`,
-      Accept: "application/json",
-    },
+    headers,
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });

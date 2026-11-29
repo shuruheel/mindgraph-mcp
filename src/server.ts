@@ -72,7 +72,7 @@ export interface ServerWiring {
    * invocation_context.cwd when it carries one. The stdio entry supplies it
    * for the coding profile; a local coding server without it refuses
    * everything. Hosted mode and the general profile are not gated. */
-  consent?: (callCwd?: unknown) => ConsentCheck;
+  consent?: (callCwd?: unknown) => ConsentCheck | Promise<ConsentCheck>;
 }
 
 /** A call's own directory: `invocation_context.cwd` when the key is there
@@ -103,7 +103,7 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
   server.setRequestHandler('tools/list', async () => {
     // Where MindGraph is off, only the static list: fetching the ontology's
     // tools is a request.
-    if (gate && !gate().allowed) return { tools: toolsForProfile(wiring.profile) };
+    if (gate && !(await gate()).allowed) return { tools: toolsForProfile(wiring.profile) };
     // Static tools + per-object-type read tools generated from the active
     // ontology (never throws — empty set if the manifest endpoint is absent).
     const generated = await getGeneratedTools(client, wiring.generatedTools);
@@ -141,7 +141,7 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     let decision: OnDecision | undefined;
     const modelCwd = callDirectory(args as Record<string, unknown> | undefined);
     if (gate) {
-      const check = gate(modelCwd);
+      const check = await gate(modelCwd);
       if (!check.allowed) return refusalResult(check.payload);
       decision = check.decision;
     }
@@ -156,7 +156,7 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     if (gate) {
       const hookCwd = callDirectory(rawArgs);
       if (hookCwd !== modelCwd) {
-        const check = gate(hookCwd);
+        const check = await gate(hookCwd);
         if (!check.allowed) return refusalResult(check.payload);
         decision = check.decision;
       }
@@ -237,7 +237,7 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
   });
 
   server.setRequestHandler('resources/read', async (request) => {
-    const check = gate?.();
+    const check = await gate?.();
     if (check && !check.allowed) throw new Error(JSON.stringify(check.payload));
     return readGovernedResource(
       client,

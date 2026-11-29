@@ -7,15 +7,17 @@ mkdir "$work/mindgraph"
 cp -r "$root"/{src,package.json,package-lock.json,tsconfig.json,tsup.config.ts,LICENSE} "$work/mindgraph/"
 cp "$root/packaging/omarchy/mindgraph.desktop" "$work/mindgraph/"
 cp "$root/packaging/omarchy/mindgraph-shell.service" "$work/mindgraph/"
+cp -r "$root/packaging/omarchy/quickshell" "$work/mindgraph/quickshell"
 cd "$work/mindgraph"
 npm ci --no-audit --no-fund
 npm run build
 npm prune --omit=dev --no-audit --no-fund
 cd "$work"
-tar -czf mindgraph-runtime.tar.gz mindgraph/{dist,package.json,node_modules,LICENSE,mindgraph.desktop,mindgraph-shell.service}
+tar -czf mindgraph-runtime.tar.gz mindgraph/{dist,package.json,node_modules,LICENSE,mindgraph.desktop,mindgraph-shell.service,quickshell}
 # The package contains exactly the locked runtime built above. npm can come
 # from Omarchy's mise install or the distribution's npm package.
 version=$(node -p "require('./mindgraph/package.json').version")
+cp "$root/packaging/omarchy/mindgraph-mcp-omarchy.install" "$work/mindgraph-mcp-omarchy.install"
 sed "s/^pkgver=.*/pkgver=$version/" "$root/packaging/omarchy/PKGBUILD" > PKGBUILD
 makepkg --geninteg >> PKGBUILD
 if [[ ${1:-} == --build-only ]]; then
@@ -25,4 +27,6 @@ if [[ ${1:-} == --build-only ]]; then
 else
   makepkg --syncdeps --install
   /usr/bin/mindgraph-mcp desktop install-menu
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  systemctl --user enable --now mindgraph-shell.service >/dev/null 2>&1 || true
 fi

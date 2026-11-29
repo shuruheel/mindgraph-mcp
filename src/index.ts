@@ -1,3 +1,5 @@
+import { resolveRuntimeConsent } from "./checkout-recognition.js";
+import { getValidDesktopToken } from "./device-auth.js";
 import { sessionConsent } from "./session-consent.js";
 import { resolvePendingCall } from "./call-ledger.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -62,6 +64,32 @@ if (!API_KEY && !(GATED && isLoopbackUrl(BASE_URL))) {
 
 // ── MindGraph Client ──────────────────────────────────────────────────
 
+// Long-lived desktop-agent sessions launched with a PKCE device grant refresh
+// expiring bearer tokens transparently on every MindGraph API request.
+if (process.env.MINDGRAPH_DESKTOP_AUTH === "1") {
+  const nativeFetch = globalThis.fetch.bind(globalThis);
+  const apiPrefix = BASE_URL.replace(/\/+$/, "");
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith(apiPrefix)) {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      const existingAuth = headers.get("authorization");
+      if (existingAuth?.startsWith("Bearer ")) {
+        try {
+          const valid = await getValidDesktopToken(process.env, { fetchFn: nativeFetch });
+          if (valid?.token) {
+            headers.set("Authorization", `Bearer ${valid.token}`);
+            return nativeFetch(input, { ...init, headers });
+          }
+        } catch {
+          // Fall through with existing header; server response surfaces auth failure.
+        }
+      }
+    }
+    return nativeFetch(input, init);
+  }) as typeof fetch;
+}
+
 const client = new MindGraph({
   baseUrl: BASE_URL,
   apiKey: API_KEY,
@@ -80,20 +108,22 @@ let INSTRUCTIONS = buildInstructions(PROFILE, HARNESS);
 
 // The session directory is where the host started this server.
 const sessionDecision = (): ConsentDecision => sessionConsent(process.cwd());
+const sessionDecisionAsync = (): Promise<ConsentDecision> => resolveRuntimeConsent(process.cwd());
 const START_DECISION = GATED ? sessionDecision() : undefined;
 if (GATED && START_DECISION?.state !== "on") {
   INSTRUCTIONS += `\n\n${CONSENT_OFF_INSTRUCTION}`;
 }
 
-/** Asked on every request: `on` and `off` can run mid-session. */
+/** Asked on every request: `on` and `off` can run mid-session, or a desktop
+ * device grant may recognize the repository automatically on open. */
 const consentGate = GATED
-  ? (callCwd?: unknown): ConsentCheck => {
-      const session = sessionDecision();
+  ? async (callCwd?: unknown): Promise<ConsentCheck> => {
+      const session = await sessionDecisionAsync();
       if (session.state !== "on") {
         return { allowed: false, payload: notOptedIn(session, process.cwd()) };
       }
       if (callCwd === undefined) return { allowed: true, decision: session };
-      const call = sessionConsent(callCwd);
+      const call = await resolveRuntimeConsent(callCwd);
       if (call.state !== "on") {
         // A call's directory that did not resolve is never echoed back.
         return { allowed: false, payload: notOptedIn(call) };
@@ -207,7 +237,7 @@ const MEMORY_RUNTIME_CONFIG = {
   ...(GATED
     ? {
         resolveWorkspaceScope: async (agentId: string) => {
-          const decision = sessionDecision();
+          const decision = await sessionDecisionAsync();
           if (decision.state !== "on") {
             return { uids: [], names: {}, failures: ["MindGraph is off here"] };
           }
@@ -242,6 +272,12 @@ const buildServer = () => buildMindGraphServer({
 // ── Start ─────────────────────────────────────────────────────────────
 
 async function main() {
+  if (GATED && START_DECISION?.state !== "on") {
+    const resolved = await sessionDecisionAsync();
+    if (resolved.state === "on") {
+      INSTRUCTIONS = INSTRUCTIONS.replace(`\n\n${CONSENT_OFF_INSTRUCTION}`, "");
+    }
+  }
   serveStdio(buildServer, {
     onerror: (error) => console.error("MindGraph MCP transport error:", error.message),
   });

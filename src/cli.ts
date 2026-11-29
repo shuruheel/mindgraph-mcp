@@ -1,3 +1,6 @@
+import { resolveRuntimeConsent } from "./checkout-recognition.js";
+import { resolveDesktopCredentials } from "./desktop-credentials.js";
+import { loadDeviceAuth } from "./device-auth.js";
 import { sessionConsent } from "./session-consent.js";
 import { browserSignIn } from "./browser-connect.js";
 import * as fs from "fs";
@@ -1075,18 +1078,33 @@ async function main(): Promise<void> {
         process.stdout.write("{}\n");
         break;
       }
-      // MindGraph acts only in a directory the user turned it on for. Outside
-      // one, the hook checks no key, writes no file and builds no client.
-      const decision = sessionConsent(eventDirectory(input));
+      // MindGraph acts only in a directory the user turned it on for (or
+      // recognized via an active desktop device grant). Outside one, the hook
+      // checks no key, writes no file and builds no client.
+      const decision = await resolveRuntimeConsent(eventDirectory(input));
       if (decision.state !== "on") {
         process.stdout.write(`${JSON.stringify(wire(offOutput(input, decision)))}\n`);
         break;
       }
-      // The destination comes only from hooks.json, which the user's own
-      // install wrote; the hook environment cannot redirect it.
+      // The destination comes only from the user's owner-only config
+      // (device-auth.json or hooks.json); the hook environment cannot redirect it.
       const stored = loadHookEnv();
-      const hookApiKey = stored.apiKey;
-      const hookBaseUrl = stored.baseUrl || "https://api.mindgraph.cloud";
+      let creds;
+      try {
+        creds = await resolveDesktopCredentials();
+      } catch (error) {
+        const message = (error as Error)?.message || "credential refresh failed";
+        recordHookHealth(hookHarness, message);
+        recordFailOpen(input.session_id, input.hook_event_name, "credential_refresh_failed", {
+          harness: hookHarness,
+        });
+        console.error(`mindgraph-hook: ${message}`);
+        process.stdout.write("{}\n");
+        break;
+      }
+      const hookApiKey = creds.apiKey;
+      const hookBaseUrl = creds.baseUrl;
+      const hookOrgId = creds.orgId;
       // An evaluation run talks only to a loopback server: no client is
       // built, and the refusal is counted like any other fail-open.
       const evalRefusal = evalBaseUrlRefusal(hookBaseUrl);
@@ -1110,7 +1128,7 @@ async function main(): Promise<void> {
           apiKey: hookApiKey,
           // The org pin is stored beside the key, so hooks and the MCP tools
           // write to the same organization on a multi-org key.
-          orgId: stored.orgId,
+          orgId: hookOrgId,
           maxRetries: 0,
           telemetrySurface: "mcp",
           // Prompt recall and Stop curator must never hold the hook past its deadline.
@@ -1131,9 +1149,9 @@ async function main(): Promise<void> {
           // No harness-name fallback here: hook-core derives a stable
           // per-user default shared by both harnesses, which is what lets a
           // task claimed under Codex rebind under Claude Code.
-          agentId: process.env.MINDGRAPH_AGENT_ID || stored.agentId,
+          agentId: process.env.MINDGRAPH_AGENT_ID || creds.agentId,
           scopeCacheTenant: crypto.createHash("sha256")
-            .update([hookBaseUrl, hookApiKey, stored.orgId || ""].join("\n"))
+            .update([hookBaseUrl, hookApiKey, hookOrgId || ""].join("\n"))
             .digest("hex")
             .slice(0, 16),
         };
@@ -1289,23 +1307,24 @@ async function main(): Promise<void> {
     case "desktop-agent": {
       if (positionals.length !== 1 || !DESKTOP_HARNESSES.includes(positionals[0])) throw new Error("Choose a supported desktop coding harness.");
       exitOnEvalRefusal(evalHomeRefusal());
-      if (loadConsentStore().status !== "ok") throw new Error("Connect your desktop to MindGraph from the Omarchy menu first.");
-      const stored = loadHookEnv();
-      const url = stored.baseUrl || "https://api.mindgraph.cloud";
+      if (!loadDeviceAuth() && loadConsentStore().status !== "ok") throw new Error("Connect your desktop to MindGraph from the Omarchy menu first.");
+      const creds = await resolveDesktopCredentials();
+      const url = creds.baseUrl;
       exitOnEvalRefusal(evalBaseUrlRefusal(url));
       process.env.MINDGRAPH_BASE_URL = url;
-      process.env.MINDGRAPH_API_KEY = stored.apiKey || "";
+      process.env.MINDGRAPH_API_KEY = creds.apiKey || "";
+      process.env.MINDGRAPH_DESKTOP_AUTH = creds.source === "device_grant" ? "1" : "";
       process.env.MINDGRAPH_PROFILE = "coding";
       process.env.MINDGRAPH_HARNESS = positionals[0];
-      process.env.MINDGRAPH_AGENT_ID = stored.agentId || stableAgentId();
-      if (stored.orgId) process.env.MINDGRAPH_ORG_ID = stored.orgId;
+      process.env.MINDGRAPH_AGENT_ID = creds.agentId;
+      if (creds.orgId) process.env.MINDGRAPH_ORG_ID = creds.orgId;
       else delete process.env.MINDGRAPH_ORG_ID;
       // Link this checkout before the server reads consent. Any failure
       // leaves the session as it would have been: off here.
       try {
         const { autoLinkCheckout, createGraphRemoteResolver } = await import("./auto-link.js");
         const { graphClient } = await import("./desktop-setup.js");
-        const linkTo = { baseUrl: url, apiKey: stored.apiKey, orgId: stored.orgId, agentId: stored.agentId || stableAgentId() };
+        const linkTo = { baseUrl: url, apiKey: creds.apiKey, orgId: creds.orgId, agentId: creds.agentId };
         const result = await autoLinkCheckout(process.cwd(), {
           version: __PACKAGE_VERSION__,
           resolverFor: (root) => createGraphRemoteResolver({ client: graphClient(linkTo), connection: linkTo, root }),

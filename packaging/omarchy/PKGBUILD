@@ -8,6 +8,7 @@ license=(MIT)
 depends=('nodejs>=20' 'git' 'wl-clipboard' 'omarchy')
 provides=("mindgraph-mcp=$pkgver")
 conflicts=(mindgraph-mcp)
+install=mindgraph-mcp-omarchy.install
 source=("mindgraph-runtime.tar.gz")
 
 package() {
@@ -19,4 +20,6 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 mindgraph.desktop "$pkgdir/usr/share/applications/mindgraph.desktop"
   install -Dm644 mindgraph-shell.service "$pkgdir/usr/lib/systemd/user/mindgraph-shell.service"
+  install -d "$pkgdir/usr/share/omarchy/plugins/mindgraph"
+  cp -r quickshell/. "$pkgdir/usr/share/omarchy/plugins/mindgraph/"
 }

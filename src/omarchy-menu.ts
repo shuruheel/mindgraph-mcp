@@ -26,6 +26,7 @@ const connectedRows: Record<string, MenuRow> = {
   "mindgraph.remember": { label: "Remember this", action: "omarchy-launch-tui mindgraph-mcp desktop remember --from-menu" },
   "mindgraph.recall": { label: "Recall", action: "omarchy-launch-tui mindgraph-mcp desktop recall --from-menu" },
   "mindgraph.widgets": { label: "Desktop widgets", action: "omarchy-launch-tui mindgraph-mcp desktop widgets --from-menu" },
+  "mindgraph.exclude": { label: "Exclusions", action: "omarchy-launch-tui mindgraph-mcp desktop exclude --from-menu" },
   "mindgraph.disconnect": { label: "Disconnect", action: "omarchy-launch-tui mindgraph-mcp desktop disconnect --from-menu" },
 };
 
@@ -58,8 +59,13 @@ function targetRowsFor(options?: { connected?: boolean }): Record<string, MenuRo
   return defaultRows;
 }
 
+function legacyConnectedRows(): Record<string, MenuRow> {
+  const { "mindgraph.exclude": _omitted, ...legacy } = connectedRows;
+  return legacy;
+}
+
 function knownBlocks(): Array<{ text: string; includeParent: boolean; ids: string[] }> {
-  const rowSets = [defaultRows, legacyDefaultRows(), connectedRows, signedOutRows];
+  const rowSets = [defaultRows, legacyDefaultRows(), connectedRows, legacyConnectedRows(), signedOutRows];
   const blocks: Array<{ text: string; includeParent: boolean; ids: string[] }> = [];
   for (const rows of rowSets) {
     for (const includeParent of [true, false]) {

@@ -328,15 +328,15 @@ it("selects one or several coding applications, or dashboard only, during onboar
   expect(shown.join("\n")).toContain("3. Antigravity (tools only, no automatic capture");
   answers = [""];
   expect(await selectCodingApps(io)).toBeUndefined();
-  answers = ["4"];
+  answers = ["5"];
   expect(await selectCodingApps(io)).toEqual([]);
-  answers = ["1,4"];
+  answers = ["1,5"];
   await expect(selectCodingApps(io)).rejects.toThrow("Dashboard only by itself");
   answers = ["7"];
   await expect(selectCodingApps(io)).rejects.toThrow("Select numbers from the list");
 
   const repo = loadConsentStore(io.env).store!.roots[0].repositories[0];
-  answers = ["4"];
+  answers = ["5"];
   const result = await configureSelectedAgents(io, connection(io), repo);
   expect(result).toEqual({ selection: [], configured: [], failed: [] });
   expect(shown.join("\n")).toContain("Dashboard-only mode selected");
