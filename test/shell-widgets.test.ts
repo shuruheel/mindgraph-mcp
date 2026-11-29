@@ -144,12 +144,17 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
     expect(loadShellRuntimeState(env).dismissedEpisodes).toEqual([]);
   });
 
-  it("formatBarStatus says when the server has no work feed", () => {
-    const bar = formatBarStatus({ connected: true, feedUnsupported: true });
-    expect(bar.class).toBe("idle");
-    expect(bar.connected).toBe(true);
-    expect(bar.tooltip).toContain("memory only");
-    expect(formatBarStatus({ connected: true }).tooltip).toBe("Connected · 0 lane(s) active.");
+  it("formatBarStatus names where a non-Cloud server runs", () => {
+    const local = formatBarStatus({ connected: true, server: "local", serverHost: "127.0.0.1:18790", feedUnsupported: true });
+    expect(local).toMatchObject({ class: "idle", connected: true, server: "local" });
+    expect(local.tooltip).toBe("MindGraph on this computer (127.0.0.1:18790).");
+    expect(formatBarStatus({ connected: true, server: "self-hosted", serverHost: "mg.example.org" }).tooltip)
+      .toBe("MindGraph on your server (mg.example.org).");
+    expect(formatBarStatus({ connected: true, feedUnsupported: true }).tooltip).toBe("Connected · this server has no work feed.");
+    const cloud = formatBarStatus({ connected: true, server: "cloud" });
+    expect(cloud.tooltip).toBe("Connected · 0 lane(s) active.");
+    expect(cloud.server).toBe("cloud");
+    expect(formatBarStatus({ connected: false }).server).toBeUndefined();
   });
 
   it("formatBarStatus produces Waybar/omarchy-shell payloads without inflating paused-lane blockers", () => {

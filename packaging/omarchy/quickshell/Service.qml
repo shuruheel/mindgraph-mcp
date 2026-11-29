@@ -13,6 +13,8 @@ Singleton {
   property int activeBlockers: 0
   property int pausedBlockers: 0
   property int pendingDecisions: 0
+  // "cloud", "local" or "self-hosted"; the dashboard exists only on Cloud.
+  property string server: "cloud"
 
   function refresh() {
     if (!pollProcess.running) {
@@ -44,6 +46,7 @@ Singleton {
           root.activeBlockers = Number(parsed.activeBlockers || 0)
           root.pausedBlockers = Number(parsed.pausedBlockers || 0)
           root.pendingDecisions = Number(parsed.pendingDecisions || 0)
+          root.server = parsed.server || "cloud"
         } catch (e) {
           // Ignore partial or malformed lines; next poll will recover.
         }

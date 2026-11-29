@@ -3,7 +3,7 @@ import path from "node:path";
 import { parse } from "jsonc-parser";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runOff, runOn, type ConsentIo } from "../src/consent-cli.js";
-import { isCloudApiUrl, runDesktop } from "../src/desktop.js";
+import { barServer, isCloudApiUrl, runDesktop } from "../src/desktop.js";
 import { configureSelectedAgents, selectCodingApps } from "../src/desktop-agent.js";
 import { sessionConsent } from "../src/session-consent.js";
 import { loadConsentStore, writeConsent } from "../src/consent.js";
@@ -204,7 +204,7 @@ it("links a recognized checkout on first recall and continues the original actio
 it("declining enable creates neither the proposed Space nor a local approval", async () => {
   writeConsent(s => { s.roots = []; }, { env: io.env });
   respond(() => ({ items: [], has_more: false }));
-  answers = ["1", "2"];
+  answers = ["2"]; // no Spaces yet, so no Space picker
   const saved = connection(io);
   expect(await linkProject(io, saved, graphClient(saved), io.cwd)).toBeUndefined();
   expect(calls.map(c => c.route)).toEqual(["/nodes"]);
@@ -414,4 +414,11 @@ it("tells cloud API hosts apart from self-hosted servers", () => {
   expect(isCloudApiUrl("http://127.0.0.1:18790")).toBe(false);
   expect(isCloudApiUrl("https://mindgraph.example.org")).toBe(false);
   expect(isCloudApiUrl("https://mindgraph.cloud.example.org")).toBe(false);
+});
+
+it("classifies the bar's server as Cloud, this computer or self-hosted", () => {
+  expect(barServer("device_grant", "http://127.0.0.1:18900")).toEqual({ server: "cloud" });
+  expect(barServer("api_key", "https://api.mindgraph.cloud")).toEqual({ server: "cloud" });
+  expect(barServer("loopback", "http://127.0.0.1:18790")).toEqual({ server: "local", serverHost: "127.0.0.1:18790" });
+  expect(barServer("api_key", "https://mg.example.org")).toEqual({ server: "self-hosted", serverHost: "mg.example.org" });
 });
