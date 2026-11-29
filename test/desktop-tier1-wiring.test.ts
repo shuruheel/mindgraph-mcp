@@ -328,4 +328,33 @@ describe("Tier 1 Omarchy wiring", () => {
     expect(installScript).toContain("disable --now mindgraph-shell.service");
     expect(installScript).toContain("desktop uninstall-bar");
   });
+
+  it("ships the Tier 2 omarchy-memory-mindgraph provider adapter and menu.d drop-in", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const pkgDir = path.join(__dirname, "..", "packaging", "omarchy");
+    const adapter = path.join(pkgDir, "omarchy-memory-mindgraph");
+    const dropIn = fs.readFileSync(path.join(pkgDir, "50-mindgraph.jsonc"), "utf8");
+    expect(dropIn).toContain("setup.default.memory.mindgraph");
+    expect(dropIn).toContain("omarchy-default-memory mindgraph");
+
+    execFileSync("bash", ["-n", adapter]);
+    const opencodeDir = path.join(tmp, "adapter-opencode");
+    const fakeBin = path.join(tmp, "fake-mindgraph-mcp");
+    fs.writeFileSync(fakeBin, "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+    execFileSync(adapter, ["install", "opencode", opencodeDir], {
+      env: { ...process.env, MINDGRAPH_MCP_BIN: fakeBin },
+    });
+    const installed = JSON.parse(fs.readFileSync(path.join(opencodeDir, "opencode.json"), "utf8"));
+    expect(installed.mcp["mindgraph-desktop"]).toMatchObject({
+      type: "local",
+      command: [fakeBin, "desktop-agent", "opencode"],
+      enabled: true,
+    });
+
+    execFileSync(adapter, ["uninstall", "opencode", opencodeDir], {
+      env: { ...process.env, MINDGRAPH_MCP_BIN: fakeBin },
+    });
+    const afterUninstall = JSON.parse(fs.readFileSync(path.join(opencodeDir, "opencode.json"), "utf8"));
+    expect(afterUninstall.mcp["mindgraph-desktop"]).toBeUndefined();
+  });
 });

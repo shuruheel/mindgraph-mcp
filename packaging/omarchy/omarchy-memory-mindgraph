@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Provider-neutral Omarchy AI memory adapter for MindGraph.
+# Contract: omarchy-memory-mindgraph <connect|install|uninstall|uninstall-all|status> [args...]
+
+set -euo pipefail
+
+BIN="${MINDGRAPH_MCP_BIN:-/usr/bin/mindgraph-mcp}"
+if [[ ! -x "$BIN" ]]; then
+  BIN="$(command -v mindgraph-mcp 2>/dev/null || true)"
+fi
+if [[ -z "$BIN" ]]; then
+  echo "mindgraph-mcp binary not found." >&2
+  exit 1
+fi
+
+MCP_NAME="mindgraph-desktop"
+
+install_agent() {
+  local agent="$1"
+  local home="${2:-}"
+  case "$agent" in
+    claude)
+      [[ -n "$home" ]] && export CLAUDE_CONFIG_DIR="$home"
+      command -v claude >/dev/null 2>&1 || return 0
+      if ! claude mcp get "$MCP_NAME" >/dev/null 2>&1; then
+        claude mcp add --scope user "$MCP_NAME" -- "$BIN" desktop-agent claude-code >/dev/null
+      fi
+      "$BIN" install-hooks --harness claude-code --scope user >/dev/null
+      ;;
+    codex)
+      [[ -n "$home" ]] && export CODEX_HOME="$home"
+      command -v codex >/dev/null 2>&1 || return 0
+      if ! codex mcp get "$MCP_NAME" --json >/dev/null 2>&1; then
+        codex mcp add "$MCP_NAME" -- "$BIN" desktop-agent codex >/dev/null
+      fi
+      "$BIN" install-hooks --harness codex --scope user >/dev/null
+      ;;
+    agy)
+      command -v agy >/dev/null 2>&1 || return 0
+      if ! agy mcp list 2>/dev/null | awk '{print $1}' | grep -qx "$MCP_NAME"; then
+        agy mcp add "$MCP_NAME" -- "$BIN" desktop-agent antigravity >/dev/null
+      fi
+      ;;
+    opencode)
+      local cfg_dir="${home:-${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}}"
+      local cfg_file="$cfg_dir/opencode.json"
+      mkdir -p "$cfg_dir"
+      node -e '
+        const fs = require("node:fs");
+        const [file, name, bin] = process.argv.slice(1);
+        const data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+        data.mcp = data.mcp && typeof data.mcp === "object" ? data.mcp : {};
+        if (!data.mcp[name]) {
+          data.mcp[name] = { type: "local", command: [bin, "desktop-agent", "opencode"], enabled: true };
+          fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+        }
+      ' "$cfg_file" "$MCP_NAME" "$BIN"
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+uninstall_agent() {
+  local agent="$1"
+  local home="${2:-}"
+  case "$agent" in
+    claude)
+      [[ -n "$home" ]] && export CLAUDE_CONFIG_DIR="$home"
+      if command -v claude >/dev/null 2>&1; then
+        claude mcp remove --scope user "$MCP_NAME" >/dev/null 2>&1 || true
+      fi
+      "$BIN" uninstall-hooks --harness claude-code --scope user >/dev/null 2>&1 || true
+      ;;
+    codex)
+      [[ -n "$home" ]] && export CODEX_HOME="$home"
+      if command -v codex >/dev/null 2>&1; then
+        codex mcp remove "$MCP_NAME" >/dev/null 2>&1 || true
+      fi
+      "$BIN" uninstall-hooks --harness codex --scope user >/dev/null 2>&1 || true
+      ;;
+    agy)
+      if command -v agy >/dev/null 2>&1; then
+        agy mcp remove "$MCP_NAME" >/dev/null 2>&1 || true
+      fi
+      ;;
+    opencode)
+      local cfg_dir="${home:-${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}}"
+      local cfg_file="$cfg_dir/opencode.json"
+      [[ -f "$cfg_file" ]] || return 0
+      node -e '
+        const fs = require("node:fs");
+        const [file, name] = process.argv.slice(1);
+        const data = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (data.mcp && typeof data.mcp === "object" && name in data.mcp) {
+          delete data.mcp[name];
+          fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+        }
+      ' "$cfg_file" "$MCP_NAME"
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+uninstall_all() {
+  for agent in claude codex; do
+    if command -v omarchy-agent-account-state >/dev/null 2>&1; then
+      local found_any=false
+      while IFS= read -r home; do
+        [[ -n "$home" ]] || continue
+        found_any=true
+        (uninstall_agent "$agent" "$home") || true
+      done < <(omarchy-agent-account-state homes "$agent" 2>/dev/null || true)
+      if [[ "$found_any" == "false" ]]; then
+        (uninstall_agent "$agent") || true
+      fi
+    else
+      (uninstall_agent "$agent") || true
+    fi
+  done
+  (uninstall_agent agy) || true
+  (uninstall_agent opencode) || true
+}
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  connect)
+    exec "$BIN" desktop welcome
+    ;;
+  status)
+    exec "$BIN" desktop status "$@"
+    ;;
+  install)
+    [[ $# -ge 1 && $# -le 2 ]] || { echo "Usage: omarchy-memory-mindgraph install <agent> [home]" >&2; exit 1; }
+    install_agent "$1" "${2:-}"
+    ;;
+  uninstall)
+    [[ $# -ge 1 && $# -le 2 ]] || { echo "Usage: omarchy-memory-mindgraph uninstall <agent> [home]" >&2; exit 1; }
+    uninstall_agent "$1" "${2:-}"
+    ;;
+  uninstall-all)
+    uninstall_all
+    ;;
+  *)
+    echo "Usage: omarchy-memory-mindgraph <connect|install <agent> [home]|uninstall <agent> [home]|uninstall-all|status [--json]>" >&2
+    exit 1
+    ;;
+esac
