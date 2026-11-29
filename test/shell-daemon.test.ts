@@ -9,6 +9,8 @@ import {
 } from "../src/device-auth.js";
 import {
   createShellDaemon,
+  FEED_UNSUPPORTED_RECHECK_MS,
+  ShellFeedUnsupportedError,
   queryShellDaemon,
   shellSocketPath,
   type ShellDaemon,
@@ -342,6 +344,63 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     expect(filtered.result.widgets.updates).toEqual([]);
     expect(filtered.result.widgets.tasks).toEqual([]);
     expect(alerts).toHaveLength(1);
+  });
+
+  it("stops asking a server without a work feed until the recheck interval passes", async () => {
+    saveDeviceAuth(makeDeviceAuth(), env);
+    let calls = 0;
+    let supported = false;
+    const daemon = track(
+      createShellDaemon({
+        env,
+        notify: () => {},
+        fetchFeed: async () => {
+          calls += 1;
+          if (!supported) throw new ShellFeedUnsupportedError(404);
+          return makeFullSnapshot({ cursor: "cur_1" });
+        },
+      }),
+    );
+    await daemon.start();
+
+    const first = await daemon.syncNow();
+    expect(first).toMatchObject({ synced: false, connected: true, feed: "unsupported" });
+    const summary = await queryShellDaemon<ShellSummaryResponse>(daemon.socketPath, {
+      id: 1,
+      method: "get_summary",
+    });
+    expect(summary.ok && summary.result.connected).toBe(true);
+    expect(summary.ok && summary.result.feed).toBe("unsupported");
+
+    // Within the interval the daemon does not call the server again.
+    expect((await daemon.syncNow()).feed).toBe("unsupported");
+    expect(calls).toBe(1);
+
+    // After it, the daemon asks again and picks up a server that gained the feed.
+    supported = true;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + FEED_UNSUPPORTED_RECHECK_MS + 1);
+      const later = await daemon.syncNow();
+      expect(later).toMatchObject({ synced: true, feed: "available", cursor: "cur_1" });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(calls).toBe(2);
+  });
+
+  it("still reports other feed failures as errors", async () => {
+    saveDeviceAuth(makeDeviceAuth(), env);
+    const daemon = track(
+      createShellDaemon({
+        env,
+        fetchFeed: async () => {
+          throw new Error("Shell feed sync failed (HTTP 500).");
+        },
+      }),
+    );
+    await daemon.start();
+    await expect(daemon.syncNow()).rejects.toThrow("HTTP 500");
   });
 
   it("resumes from cursor and performs clean snapshot resync on expired cursor without duplicate alerts", async () => {

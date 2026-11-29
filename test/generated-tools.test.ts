@@ -195,6 +195,23 @@ describe("generated ontology tools", () => {
     }
   });
 
+  it("treats a 404 from a server without ontology routes as an empty manifest", async () => {
+    const notFound = Object.assign(new Error("Not Found"), { status: 404 });
+    const listOntologyTools = vi.fn().mockRejectedValue(notFound);
+    const client = { listOntologyTools } as unknown as MindGraph;
+
+    expect((await getGeneratedTools(client)).tools).toHaveLength(0);
+    vi.useFakeTimers();
+    try {
+      // Past the failure cooldown but inside the manifest TTL: no new request.
+      vi.setSystemTime(Date.now() + 60 * 1000);
+      expect((await getGeneratedTools(client)).tools).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(listOntologyTools).toHaveBeenCalledTimes(1);
+  });
+
   it("retries after the failure cooldown rather than caching the failure", async () => {
     const listOntologyTools = vi
       .fn()

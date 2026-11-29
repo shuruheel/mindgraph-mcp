@@ -160,6 +160,14 @@ export async function getGeneratedTools(
     return { tools, byName };
   } catch (error) {
     if (error instanceof DuplicateGeneratedToolError) throw error;
+    // A server without the ontology routes (the self-hosted server) answers
+    // 404: it has no generated tools, the same as an empty manifest. A server
+    // that has already served a manifest keeps the transient-failure path.
+    if (!cache && (error as { status?: unknown })?.status === 404) {
+      entry.cache = { tools: [], byName: new Map(), fetchedAt: Date.now() };
+      entry.retryNotBefore = 0;
+      return { tools: entry.cache.tools, byName: entry.cache.byName };
+    }
     // Unreachable or erroring. Back off briefly, but do not record an empty
     // manifest as if the server had answered with one.
     entry.retryNotBefore = Date.now() + FAILURE_COOLDOWN_MS;

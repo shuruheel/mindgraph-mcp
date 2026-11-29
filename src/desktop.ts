@@ -32,6 +32,25 @@ import { Writable } from "node:stream";
 import { updateMenu } from "./omarchy-menu.js";
 import { renderContext, renderResumeContext } from "./render.js";
 
+/** True for MindGraph Cloud's API; false for a self-hosted or loopback server. */
+export function isCloudApiUrl(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return true;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "mindgraph.cloud" || host.endsWith(".mindgraph.cloud");
+  } catch {
+    return false;
+  }
+}
+
+function hostOf(baseUrl: string | undefined): string {
+  try {
+    return new URL(baseUrl ?? "").host;
+  } catch {
+    return String(baseUrl);
+  }
+}
+
 // Give each prompt its own terminal reader. Closing it before a network request
 // or an agent handoff releases stdin and restores the terminal's input mode.
 export function desktopTerminal(): DesktopIo {
@@ -446,10 +465,12 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     let blockers: BlockerSummary[] = [];
     let decisionsCount = 0;
     let lanesCount = 0;
+    let feedUnsupported = false;
     if (status.connected) {
       try {
         const res = await queryShellDaemon(shellSocketPath(io.env), { id: "bar", method: "get_summary" }, 800);
         if (res.ok && res.result && typeof res.result === "object") {
+          feedUnsupported = (res.result as { feed?: unknown }).feed === "unsupported";
           const widgets = (res.result as { widgets?: Record<string, unknown> }).widgets;
           if (widgets && typeof widgets === "object") {
             if (Array.isArray(widgets.blockers)) blockers = widgets.blockers as BlockerSummary[];
@@ -461,7 +482,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
         // Daemon not running yet: still report connected idle bar status with zero network I/O.
       }
     }
-    const bar = formatBarStatus({ connected: status.connected, blockers, decisionsCount, lanesCount });
+    const bar = formatBarStatus({ connected: status.connected, blockers, decisionsCount, lanesCount, feedUnsupported });
     io.out(rest[0] === "--json" ? JSON.stringify(bar) : bar.text);
     return;
   }
@@ -496,6 +517,10 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     const status = desktopConnectionStatus(io.env, CLOUD_API);
     if (!status.connected) {
       io.out("MindGraph is signed out. Connect MindGraph from the Omarchy menu first.");
+      return;
+    }
+    if (status.authMode !== "device_grant" && !isCloudApiUrl(status.baseUrl)) {
+      io.out(printable(`The dashboard is part of MindGraph Cloud. This desktop uses the server at ${hostOf(status.baseUrl)}.`));
       return;
     }
     const url = `${(status.dashboardUrl || "https://mindgraph.cloud").replace(/\/+$/, "")}/dashboard`;
