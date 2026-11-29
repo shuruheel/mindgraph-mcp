@@ -569,8 +569,8 @@ USAGE:
                                  server did not report count as unchecked).
   mindgraph-mcp desktop setup|remember|recall|resume|disconnect|status|dashboard|widgets|shell-daemon
                                  Desktop launcher, status, widgets, daemon, handoff, and disconnect
-  mindgraph-mcp desktop install-menu|uninstall-menu
-                                 Manage Omarchy menu entries for this user
+  mindgraph-mcp desktop install-menu|uninstall-menu|install-bar|uninstall-bar
+                                 Manage the Omarchy menu entries and bar widget for this user
   mindgraph-mcp on [path] [--space <uid>]
                                  Turn MindGraph on. --space pins a standalone repository
                                  (asks first; run it in your own terminal)

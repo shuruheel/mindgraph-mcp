@@ -319,13 +319,13 @@ describe("Tier 1 Omarchy wiring", () => {
     const pkgDir = path.join(__dirname, "..", "packaging", "omarchy");
     const manifest = JSON.parse(
       fs.readFileSync(path.join(pkgDir, "quickshell", "manifest.json"), "utf8"),
-    ) as Record<string, string>;
-    expect(manifest.id).toBe("mindgraph");
-    for (const file of [manifest.service, manifest.barWidget, manifest.panel, "qmldir"]) {
-      expect(fs.existsSync(path.join(pkgDir, "quickshell", file))).toBe(true);
-    }
+    ) as { schemaVersion: number; id: string; entryPoints: Record<string, string> };
+    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.id).toBe("mindgraph.status");
+    expect(fs.existsSync(path.join(pkgDir, "quickshell", manifest.entryPoints.barWidget))).toBe(true);
     const installScript = fs.readFileSync(path.join(pkgDir, "mindgraph-mcp-omarchy.install"), "utf8");
     expect(installScript).toContain("enable --now mindgraph-shell.service");
     expect(installScript).toContain("disable --now mindgraph-shell.service");
+    expect(installScript).toContain("desktop uninstall-bar");
   });
 });

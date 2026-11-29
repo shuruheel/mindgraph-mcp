@@ -30,6 +30,7 @@ import { printable } from "./consent-plan.js";
 import { evalAppConfigRefusal, evalHomeRefusal, isLoopbackUrl } from "./eval-guard.js";
 import { Writable } from "node:stream";
 import { updateMenu } from "./omarchy-menu.js";
+import { installBarPlugin, uninstallBarPlugin } from "./omarchy-bar.js";
 import { renderContext, renderResumeContext } from "./render.js";
 
 /** True for MindGraph Cloud's API; false for a self-hosted or loopback server. */
@@ -459,11 +460,11 @@ async function welcome(io: DesktopIo): Promise<void> {
 
 export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   const [action, ...rest] = args;
-  const validActions = ["install-menu", "uninstall-menu", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "bar-status", "recognition", "welcome", "exclude", "include"];
+  const validActions = ["install-menu", "uninstall-menu", "install-bar", "uninstall-bar", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "bar-status", "recognition", "welcome", "exclude", "include"];
   const validStatusArgs = (action === "status" || action === "bar-status") && (rest.length === 0 || (rest.length === 1 && rest[0] === "--json"));
   const allowsRest = action === "status" || action === "bar-status" || action === "widgets" || action === "recognition" || action === "exclude" || action === "include";
   if (!validActions.includes(action) || (!allowsRest && rest.length !== 0) || ((action === "status" || action === "bar-status") && !validStatusArgs)) {
-    throw new Error("Usage: mindgraph-mcp desktop install-menu|uninstall-menu|setup|remember|recall|resume|disconnect|status [--json]|bar-status [--json]|dashboard|widgets|shell-daemon|welcome|recognition [on|off]|exclude|include [path | --remote <origin>]");
+    throw new Error("Usage: mindgraph-mcp desktop install-menu|uninstall-menu|install-bar|uninstall-bar|setup|remember|recall|resume|disconnect|status [--json]|bar-status [--json]|dashboard|widgets|shell-daemon|welcome|recognition [on|off]|exclude|include [path | --remote <origin>]");
   }
   if (action === "recognition") { await runRecognition(rest, io); return; }
   if (action === "exclude" || action === "include") return runExclusion(action, rest, io);
@@ -542,6 +543,12 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     const url = `${(status.dashboardUrl || "https://mindgraph.cloud").replace(/\/+$/, "")}/dashboard`;
     openBrowser(url);
     io.out(printable(url));
+    return;
+  }
+  if (action.endsWith("-bar")) {
+    const refusal = evalAppConfigRefusal("Omarchy", io.env);
+    if (refusal) throw new Error(refusal);
+    io.out(action === "install-bar" ? installBarPlugin() : uninstallBarPlugin());
     return;
   }
   if (action.endsWith("-menu")) {

@@ -1,10 +1,18 @@
 {
-  "id": "mindgraph",
+  "schemaVersion": 1,
+  "id": "mindgraph.status",
   "name": "MindGraph",
   "version": "1.0.0",
-  "description": "AI memory status, blockers, and quick actions for Omarchy",
-  "placement": "right",
-  "service": "Service.qml",
-  "barWidget": "BarWidget.qml",
-  "panel": "Panel.qml"
+  "author": "MindGraph",
+  "license": "MIT",
+  "description": "MindGraph memory status, blockers and quick actions in the Omarchy bar.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "MindGraph",
+    "description": "Connection status, blockers and quick actions for MindGraph memory",
+    "category": "AI",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
 }

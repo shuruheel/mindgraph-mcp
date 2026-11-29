@@ -1,93 +1,169 @@
+pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import qs.Ui
+import qs.Commons as Commons
 
-Rectangle {
-  id: panel
-  width: 280
-  implicitHeight: content.implicitHeight + 24
-  radius: 10
-  color: "#1e1e2e"
-  border.color: "#313244"
-  border.width: 1
+// MindGraph bar widget. It polls `mindgraph-mcp desktop bar-status --json`,
+// which reads the local shell daemon and makes no network calls of its own.
+Panel {
+  id: root
+  moduleName: "mindgraph.status"
+  ipcTarget: moduleName
 
-  ColumnLayout {
-    id: content
-    anchors.fill: parent
-    anchors.margins: 12
-    spacing: 8
+  property bool connected: false
+  property string statusClass: "signed-out"
+  // "cloud", "local" or "self-hosted"; the dashboard exists only on Cloud.
+  property string server: "cloud"
+  property string tooltip: ""
+  property int selectedIndex: 0
+  property bool cursorActive: false
 
-    RowLayout {
-      Layout.fillWidth: true
-      Text {
-        text: Service.label
-        color: "#cdd6f4"
-        font.pixelSize: 14
-        font.weight: Font.DemiBold
-        Layout.fillWidth: true
+  readonly property var actions: !root.connected
+    ? ["connect"]
+    : (root.server === "cloud" ? ["dashboard"] : []).concat(
+        ["resume", "remember", "recall", "exclude", "setup", "disconnect"])
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  function statusText() {
+    if (!root.connected) return strings.t("status.signedOut")
+    if (root.server === "local") return strings.t("status.local")
+    if (root.server === "self-hosted") return strings.t("status.selfHosted")
+    return strings.t("status.connected")
+  }
+
+  function run(action) {
+    root.close()
+    if (action === "dashboard") {
+      Quickshell.execDetached(["mindgraph-mcp", "desktop", "dashboard"])
+      return
+    }
+    var command = action === "connect" ? "setup" : action
+    Quickshell.execDetached(["omarchy-launch-tui", "mindgraph-mcp", "desktop", command, "--from-menu"])
+  }
+
+  function moveCursor(dy) {
+    root.selectedIndex = Math.max(0, Math.min(root.actions.length - 1, root.selectedIndex + dy))
+  }
+
+  onOpenedChanged: {
+    if (root.opened) {
+      root.selectedIndex = 0
+      root.cursorActive = false
+      if (!poll.running) poll.running = true
+    }
+  }
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  Process {
+    id: poll
+    command: ["mindgraph-mcp", "desktop", "bar-status", "--json"]
+    running: true
+    stdout: SplitParser {
+      onRead: function(line) {
+        try {
+          var parsed = JSON.parse(line)
+          root.connected = parsed.connected === true
+          root.statusClass = typeof parsed.class === "string" ? parsed.class : "signed-out"
+          root.server = typeof parsed.server === "string" ? parsed.server : "cloud"
+          root.tooltip = typeof parsed.tooltip === "string" ? parsed.tooltip.slice(0, 300) : ""
+        } catch (e) {
+          // Ignore a partial or malformed line; the next poll recovers.
+        }
       }
-      Text {
-        text: !Service.connected ? "Signed out"
-          : Service.server === "local" ? "This computer"
-          : Service.server === "self-hosted" ? "Your server"
-          : "Connected"
-        color: Service.connected ? "#a6e3a1" : "#6c7086"
-        font.pixelSize: 11
+    }
+  }
+
+  Timer {
+    interval: 15000
+    running: true
+    repeat: true
+    onTriggered: if (!poll.running) poll.running = true
+  }
+
+  BarIconButton {
+    id: button
+    anchors.fill: root
+    bar: root.bar
+    text: "󰧑"
+    active: root.statusClass === "blocker"
+    dimmed: !root.connected
+    tooltipText: root.tooltip || strings.t("title")
+    onPressed: root.toggle()
+  }
+
+  KeyboardPanel {
+    id: popup
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: popup.loadedContent
+    contentWidth: popup.fittedContentWidth(Commons.Style.space(280))
+    contentHeight: popup.fittedContentHeight(popup.loadedContentHeight)
+
+    content: PanelKeyCatcher {
+      implicitHeight: column.implicitHeight
+      anchors.fill: parent
+      onMoveRequested: function(dx, dy) {
+        if (!root.cursorActive) { root.cursorActive = true; return }
+        if (dy !== 0) root.moveCursor(dy)
       }
-    }
+      onActivateRequested: {
+        if (root.cursorActive && root.selectedIndex < root.actions.length) root.run(root.actions[root.selectedIndex])
+      }
+      onCloseRequested: root.close()
+      onTabRequested: function(direction) { root.switchPanel(direction) }
 
-    Text {
-      text: Service.tooltip
-      color: "#a6adc8"
-      font.pixelSize: 12
-      wrapMode: Text.WordWrap
-      Layout.fillWidth: true
-    }
-
-    Rectangle {
-      Layout.fillWidth: true
-      height: 1
-      color: "#313244"
-    }
-
-    Repeater {
-      model: Service.connected
-        ? (Service.server === "cloud" ? [{ label: "Open Dashboard", action: "dashboard" }] : []).concat([
-            { label: "Resume work", action: "resume" },
-            { label: "Remember this", action: "remember" },
-            { label: "Recall", action: "recall" },
-            { label: "Manage exclusions", action: "exclude" },
-            { label: "Configure apps", action: "setup" },
-            { label: "Disconnect", action: "disconnect" }
-          ])
-        : [
-            { label: "Connect MindGraph", action: "setup" }
-          ]
-
-      delegate: Rectangle {
-        required property var modelData
-        Layout.fillWidth: true
-        height: 30
-        radius: 6
-        color: area.containsMouse ? "#313244" : "transparent"
+      Column {
+        id: column
+        width: parent.width
+        spacing: Commons.Style.space(6)
 
         Text {
-          anchors.verticalCenter: parent.verticalCenter
-          anchors.left: parent.left
-          anchors.leftMargin: 8
-          text: modelData.label
-          color: "#cdd6f4"
-          font.pixelSize: 12
+          width: column.width
+          textFormat: Text.PlainText
+          text: strings.t("title") + " · " + root.statusText()
+          color: Commons.Color.popups.text
+          font.family: Commons.Style.font.family
+          font.pixelSize: Commons.Style.font.body
+          font.weight: Font.DemiBold
         }
 
-        MouseArea {
-          id: area
-          anchors.fill: parent
-          hoverEnabled: true
-          onClicked: {
-            if (modelData.action === "dashboard") {
-              Service.openDashboard()
-            } else {
-              Service.launchTui(modelData.action)
+        Text {
+          visible: root.tooltip !== ""
+          width: column.width
+          wrapMode: Text.WordWrap
+          textFormat: Text.PlainText
+          text: root.tooltip
+          color: Commons.Color.popups.text
+          opacity: 0.75
+          font.family: Commons.Style.font.family
+          font.pixelSize: Commons.Style.font.caption
+        }
+
+        PanelSeparator { width: column.width }
+
+        Repeater {
+          model: root.actions
+          Button {
+            required property string modelData
+            required property int index
+            width: column.width
+            leftAlign: true
+            text: strings.t("action." + modelData)
+            foreground: Commons.Color.popups.text
+            hasCursor: root.cursorActive && root.selectedIndex === index
+            onClicked: root.run(modelData)
+            onHovered: function(isHovered) {
+              if (isHovered) {
+                root.cursorActive = true
+                root.selectedIndex = index
+              }
             }
           }
         }

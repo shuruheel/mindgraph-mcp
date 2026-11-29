@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- **The Omarchy bar widget can now load.** The old plugin used a manifest and layout that Omarchy's shell doesn't recognise: no `schemaVersion`, separate bar, panel and singleton files, and an id outside any namespace. The package also installed it to `/usr/share/omarchy/plugins/mindgraph`, a folder the shell never scans. The widget is now one `Panel.qml` built on Omarchy's `Panel`, `BarIconButton` and `KeyboardPanel`, with id `mindgraph.status`, a schema-1 manifest and English strings in `i18n/`. It passes `omarchy plugin validate`.
+- **`mindgraph-mcp desktop install-bar` / `uninstall-bar`.** `install-bar` copies the plugin to `~/.config/omarchy/plugins/mindgraph.status`, validates the copy before replacing an installed one, and enables it with `omarchy plugin enable`. The package ships the files in `/usr/lib/mindgraph-mcp/omarchy-plugin`. `packaging/omarchy/install` runs `install-bar`, and package removal runs `uninstall-bar` for the installing user.
 - **Self-hosted servers on the Omarchy desktop.** The standalone `mindgraph-server` serves memory but not the work dashboard, ontology tools or repository recognition, which only MindGraph Cloud runs.
   - The shell daemon now treats a 404, 405 or 501 from `/v1/work-dashboard/feed` as "this server has no work feed". It asks again after an hour (or at once if the connection changes), instead of failing every poll. `get_summary` reports `feed: "unsupported"`.
   - A loopback server connected without an API key no longer fails the feed sync with "MindGraph is not connected".
