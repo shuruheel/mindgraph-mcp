@@ -26,7 +26,10 @@ Rectangle {
         Layout.fillWidth: true
       }
       Text {
-        text: Service.connected ? "Connected" : "Signed out"
+        text: !Service.connected ? "Signed out"
+          : Service.server === "local" ? "This computer"
+          : Service.server === "self-hosted" ? "Your server"
+          : "Connected"
         color: Service.connected ? "#a6e3a1" : "#6c7086"
         font.pixelSize: 11
       }
@@ -48,17 +51,16 @@ Rectangle {
 
     Repeater {
       model: Service.connected
-        ? [
-            { label: "Open Dashboard", action: "dashboard" },
+        ? (Service.server === "cloud" ? [{ label: "Open Dashboard", action: "dashboard" }] : []).concat([
             { label: "Resume work", action: "resume" },
             { label: "Remember this", action: "remember" },
             { label: "Recall", action: "recall" },
             { label: "Manage exclusions", action: "exclude" },
             { label: "Configure apps", action: "setup" },
             { label: "Disconnect", action: "disconnect" }
-          ]
+          ])
         : [
-            { label: "Connect to MindGraph Cloud", action: "setup" }
+            { label: "Connect MindGraph", action: "setup" }
           ]
 
       delegate: Rectangle {

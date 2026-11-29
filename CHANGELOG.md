@@ -5,10 +5,13 @@
 ### Fixed
 
 - **Self-hosted servers on the Omarchy desktop.** The standalone `mindgraph-server` serves memory but not the work dashboard, ontology tools or repository recognition, which only MindGraph Cloud runs.
-  - The shell daemon now treats a 404, 405 or 501 from `/v1/work-dashboard/feed` as "this server has no work feed". It asks again after an hour (or at once if the connection changes), instead of failing every poll. `get_summary` reports `feed: "unsupported"`, and the bar tooltip says the connection is memory only.
+  - The shell daemon now treats a 404, 405 or 501 from `/v1/work-dashboard/feed` as "this server has no work feed". It asks again after an hour (or at once if the connection changes), instead of failing every poll. `get_summary` reports `feed: "unsupported"`.
   - A loopback server connected without an API key no longer fails the feed sync with "MindGraph is not connected".
   - `desktop dashboard` no longer opens `mindgraph.cloud` when the desktop uses another server; it says the dashboard is part of MindGraph Cloud.
   - A 404 from `/v1/ontology/tools` counts as an empty manifest for the usual five minutes rather than a failure retried every cooldown. A server that has already served a manifest still keeps it through failures.
+  - The bar says where the server runs: "MindGraph on this computer (host)" for loopback, "MindGraph on your server (host)" for another self-hosted server. `bar-status --json` adds `server: "cloud" | "local" | "self-hosted"`.
+  - The Quickshell panel shows "This computer" or "Your server" as the status, hides "Open Dashboard" unless the server is Cloud (from the panel the click did nothing), and offers "Connect MindGraph" when signed out instead of "Connect to MindGraph Cloud".
+  - Linking a repository when the server has no Spaces yet creates the project Space without asking you to pick "Create a project Space" from a one-item list.
 
 ## 0.35.0 (2026-11-29)
 

@@ -19,7 +19,7 @@ import {
 import { resolveDesktopCredentials } from "./desktop-credentials.js";
 import { desktopConnectionStatus, loadDeviceAuth, revokeDeviceAuth } from "./device-auth.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hook-env.js";
-import { clearShellRuntimeState, formatBarStatus, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type WidgetKind } from "./shell-widgets.js";
+import { clearShellRuntimeState, formatBarStatus, type BarServer, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type WidgetKind } from "./shell-widgets.js";
 import { createShellDaemon, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
 import { loadConsentStore, pathContains, resolveConsent, writeConsent, type PinnedRepository } from "./consent.js";
@@ -41,6 +41,15 @@ export function isCloudApiUrl(baseUrl: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+/** Where the bar should say the connected server runs. */
+export function barServer(
+  authMode: string,
+  baseUrl: string | undefined,
+): { server: BarServer; serverHost?: string } {
+  if (authMode === "device_grant" || isCloudApiUrl(baseUrl)) return { server: "cloud" };
+  return { server: isLoopbackUrl(baseUrl ?? "") ? "local" : "self-hosted", serverHost: hostOf(baseUrl) };
 }
 
 function hostOf(baseUrl: string | undefined): string {
@@ -482,7 +491,14 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
         // Daemon not running yet: still report connected idle bar status with zero network I/O.
       }
     }
-    const bar = formatBarStatus({ connected: status.connected, blockers, decisionsCount, lanesCount, feedUnsupported });
+    const bar = formatBarStatus({
+      connected: status.connected,
+      blockers,
+      decisionsCount,
+      lanesCount,
+      feedUnsupported,
+      ...(status.connected ? barServer(status.authMode, status.baseUrl) : {}),
+    });
     io.out(rest[0] === "--json" ? JSON.stringify(bar) : bar.text);
     return;
   }

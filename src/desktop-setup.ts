@@ -247,7 +247,8 @@ export async function linkProject(io: DesktopIo, c: Connection, client: MindGrap
   }
   all.sort((a, b) => Number(b.uid === preferred) - Number(a.uid === preferred) || a.label.localeCompare(b.label));
   const create = { uid: "", label: "Create a project Space" };
-  const selected = await pick(io, [...all, create], s => s.uid
+  // With no Spaces yet, creating one is the only choice; don't ask for it.
+  const selected = all.length === 0 ? create : await pick(io, [...all, create], s => s.uid
     ? `${s.label} (${s.uid})${s.uid === preferred ? " · existing repository Space" : ""}` : s.label, "Use which Space?");
   if (!selected) return;
   const name = path.basename(root);

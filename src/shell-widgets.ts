@@ -235,7 +235,12 @@ export interface OmarchyBarStatus {
   activeBlockers: number;
   pausedBlockers: number;
   pendingDecisions: number;
+  /** Where the connected server runs; absent when signed out. */
+  server?: BarServer;
 }
+
+/** `cloud` is MindGraph Cloud, `local` a server on this computer, `self-hosted` any other. */
+export type BarServer = "cloud" | "local" | "self-hosted";
 
 /**
  * Format cached shell-daemon widget summaries into a Waybar / omarchy-shell
@@ -250,6 +255,9 @@ export function formatBarStatus(opts: {
   lanesCount?: number;
   /** The connected server has no work feed, as with a self-hosted server. */
   feedUnsupported?: boolean;
+  server?: BarServer;
+  /** host[:port] of a non-Cloud server, shown in the tooltip. */
+  serverHost?: string;
 }): OmarchyBarStatus {
   if (!opts.connected) {
     return {
@@ -281,6 +289,7 @@ export function formatBarStatus(opts: {
       activeBlockers: activeBlockers.length,
       pausedBlockers: pausedBlockers.length,
       pendingDecisions,
+      ...(opts.server ? { server: opts.server } : {}),
     };
   }
   if (pendingDecisions > 0) {
@@ -293,13 +302,19 @@ export function formatBarStatus(opts: {
       activeBlockers: 0,
       pausedBlockers: pausedBlockers.length,
       pendingDecisions,
+      ...(opts.server ? { server: opts.server } : {}),
     };
   }
+  const where = opts.serverHost ? ` (${opts.serverHost})` : "";
   return {
     text: "MindGraph",
-    tooltip: opts.feedUnsupported
-      ? "Connected · memory only. Lanes, blockers and decisions need MindGraph Cloud."
-      : pausedBlockers.length > 0
+    tooltip: opts.server === "local"
+      ? `MindGraph on this computer${where}.`
+      : opts.server === "self-hosted"
+        ? `MindGraph on your server${where}.`
+        : opts.feedUnsupported
+          ? "Connected · this server has no work feed."
+          : pausedBlockers.length > 0
         ? `Connected · ${pausedBlockers.length} blocker(s) in paused lane(s).`
         : `Connected · ${opts.lanesCount ?? 0} lane(s) active.`,
     class: "idle",
@@ -308,5 +323,6 @@ export function formatBarStatus(opts: {
     activeBlockers: 0,
     pausedBlockers: pausedBlockers.length,
     pendingDecisions: 0,
+    ...(opts.server ? { server: opts.server } : {}),
   };
 }
