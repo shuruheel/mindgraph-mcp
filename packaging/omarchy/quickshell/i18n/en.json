@@ -1,0 +1,15 @@
+{
+  "title": "MindGraph",
+  "status.signedOut": "Signed out",
+  "status.local": "This computer",
+  "status.selfHosted": "Your server",
+  "status.connected": "Connected",
+  "action.dashboard": "Open dashboard",
+  "action.resume": "Resume work",
+  "action.remember": "Remember this",
+  "action.recall": "Recall",
+  "action.exclude": "Manage exclusions",
+  "action.setup": "Configure apps",
+  "action.disconnect": "Disconnect",
+  "action.connect": "Connect MindGraph"
+}

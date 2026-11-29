@@ -16,6 +16,8 @@ post_install() {
     If the background shell daemon is not yet active for your session, run:
       systemctl --user enable --now mindgraph-shell.service
     Then open MindGraph from the Omarchy menu (Super + Space -> MindGraph).
+    To add the MindGraph bar widget, run as yourself:
+      mindgraph-mcp desktop install-bar
 EOF
 }
 
@@ -26,4 +28,9 @@ post_upgrade() {
 
 pre_remove() {
   _run_user_systemctl "disable --now mindgraph-shell.service"
+  # The bar widget lives in the user's plugin folder; take it out with the package.
+  local user="${SUDO_USER:-}"
+  if [[ -n "$user" && "$user" != "root" ]]; then
+    su -s /bin/sh "$user" -c "/usr/bin/mindgraph-mcp desktop uninstall-bar" >/dev/null 2>&1 || true
+  fi
 }

@@ -27,6 +27,7 @@ if [[ ${1:-} == --build-only ]]; then
 else
   makepkg --syncdeps --install
   /usr/bin/mindgraph-mcp desktop install-menu
+  /usr/bin/mindgraph-mcp desktop install-bar || echo "MindGraph bar widget not added; run: mindgraph-mcp desktop install-bar" >&2
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   systemctl --user enable --now mindgraph-shell.service >/dev/null 2>&1 || true
 fi
