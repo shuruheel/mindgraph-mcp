@@ -1186,4 +1186,201 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("supports bind_session_target (including 409 conflict), enqueue/poll/ack device commands, and promote_session_to_ticket", async () => {
+    const requests: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    let bindReturnsConflict = false;
+    const pendingCommands: Array<Record<string, unknown>> = [];
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const text = Buffer.concat(chunks).toString("utf8");
+      const parsedBody = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
+      const reqUrl = req.url || "";
+      requests.push({ method: req.method || "", url: reqUrl, body: parsedBody });
+
+      if (req.method === "PATCH" && reqUrl.endsWith("/binding")) {
+        if (bindReturnsConflict) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              code: "ticket_already_claimed",
+              claimed_by_session_id: "cloud:ms-1",
+              suggested_binding_kind: "ticket_observing",
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ session: { session_id: "sophia:claude:s1", binding_version: 2 } }));
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.endsWith("/commands")) {
+        const cmd = {
+          command_id: "cmd_test_1",
+          org_id: "org_p2",
+          member_id: "usr_1",
+          device_id: "sophia-test",
+          session_id: "sophia:claude:s1",
+          command_type: parsedBody?.command_type ?? "steer",
+          payload: parsedBody?.payload ?? {},
+          status: "pending",
+          idempotency_key: parsedBody?.idempotency_key ?? "k1",
+          created_by: "usr_1",
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        pendingCommands.push(cmd);
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ command: cmd, device_online: true, deduplicated: false }));
+        return;
+      }
+
+      if (req.method === "GET" && reqUrl.includes("/devices/") && reqUrl.endsWith("/commands")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ device_id: "sophia-test", commands: pendingCommands, expired_count: 0 }));
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.includes("/commands/") && reqUrl.endsWith("/ack")) {
+        const acked = {
+          ...(pendingCommands[0] ?? { command_id: "cmd_test_1" }),
+          status: parsedBody?.status ?? "delivered",
+          receipt: parsedBody?.receipt ?? null,
+        };
+        pendingCommands.length = 0;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(acked));
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.endsWith("/promote-ticket")) {
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ticket_uid: "draft-1234", status: "draft" }));
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const testEnv = { ...env, MINDGRAPH_DEVICE_ID: "sophia-test" };
+      saveDeviceAuth(
+        makeDeviceAuth({
+          baseUrl: `http://127.0.0.1:${port}`,
+          accessToken: "atk_p2_test",
+          orgId: "org_p2",
+        }),
+        testEnv,
+      );
+
+      const daemon = track(
+        createShellDaemon({
+          env: testEnv,
+          notify: () => {},
+          fetchFeed: async () => makeFullSnapshot(),
+        }),
+      );
+      await daemon.start();
+
+      // 1. Bind target conflict surfaces cleanly without crashing daemon.
+      bindReturnsConflict = true;
+      const conflictRes = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
+        id: "p2-bind-1",
+        method: "bind_session_target",
+        params: {
+          session_id: "sophia:claude:s1",
+          ticket_uid: "ticket-42",
+          binding_kind: "ticket_claim",
+          expected_binding_version: 1,
+        },
+      });
+      expect(conflictRes.ok).toBe(true);
+      if (!conflictRes.ok) throw new Error("expected ok");
+      expect(conflictRes.result.conflict).toBe(true);
+      expect(conflictRes.result.code).toBe("ticket_already_claimed");
+
+      // 2. Valid bind succeeds.
+      bindReturnsConflict = false;
+      const okBind = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
+        id: "p2-bind-2",
+        method: "bind_session_target",
+        params: {
+          session_id: "sophia:claude:s1",
+          ticket_uid: "ticket-42",
+          binding_kind: "ticket_observing",
+          expected_binding_version: 1,
+        },
+      });
+      expect(okBind.ok).toBe(true);
+      if (!okBind.ok) throw new Error("expected ok");
+      expect(okBind.result.conflict).toBe(false);
+
+      // 3. Enqueue steer command strips cwd and defaults TTL to 600s.
+      const enqRes = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
+        id: "p2-cmd-1",
+        method: "enqueue_session_command",
+        params: {
+          session_id: "sophia:claude:s1",
+          command_type: "steer",
+          payload: { prompt: "Focus on unit tests", cwd: "/home/secret/path" },
+          idempotency_key: "idem-p2-1",
+        },
+      });
+      expect(enqRes.ok).toBe(true);
+      const enqReq = requests.find((r) => r.method === "POST" && r.url.endsWith("/commands"));
+      expect(enqReq?.body?.expires_in_seconds).toBe(600);
+      expect("cwd" in ((enqReq?.body?.payload as Record<string, unknown>) ?? {})).toBe(false);
+
+      // 4. Poll + Ack device command.
+      const pollRes = await queryShellDaemon<{ commands: Array<{ command_id: string }> }>(
+        daemon.socketPath,
+        { id: "p2-poll-1", method: "poll_device_commands" },
+      );
+      expect(pollRes.ok).toBe(true);
+      if (!pollRes.ok) throw new Error("expected ok");
+      expect(pollRes.result.commands).toHaveLength(1);
+      expect(pollRes.result.commands[0].command_id).toBe("cmd_test_1");
+
+      const ackRes = await queryShellDaemon<{ status: string }>(daemon.socketPath, {
+        id: "p2-ack-1",
+        method: "ack_device_command",
+        params: {
+          command_id: "cmd_test_1",
+          status: "delivered",
+          receipt: { method: "copied_to_clipboard" },
+        },
+      });
+      expect(ackRes.ok).toBe(true);
+      if (!ackRes.ok) throw new Error("expected ok");
+      expect(ackRes.result.status).toBe("delivered");
+
+      // 5. Promote session to draft ticket.
+      const promoRes = await queryShellDaemon<{ ticket_uid: string; status: string }>(
+        daemon.socketPath,
+        {
+          id: "p2-promo-1",
+          method: "promote_session_to_ticket",
+          params: {
+            session_id: "sophia:claude:s1",
+            project_uid: "proj-1",
+            title: "Draft promoted work",
+          },
+        },
+      );
+      expect(promoRes.ok).toBe(true);
+      if (!promoRes.ok) throw new Error("expected ok");
+      expect(promoRes.result.status).toBe("draft");
+      expect(promoRes.result.ticket_uid).toBe("draft-1234");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
