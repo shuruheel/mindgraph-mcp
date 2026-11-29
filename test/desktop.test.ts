@@ -399,14 +399,14 @@ it("manages desktop widgets and blocker notification muting via CLI flags withou
   await runDesktop(["widgets", "--enable", "objectives", "--enable", "lanes", "--mute", "--json"], nonTty);
   expect(JSON.parse(shown.at(-1)!)).toEqual({
     v: 1,
-    enabledWidgets: ["blockers", "objectives", "lanes"],
+    enabledWidgets: ["blockers", "decisions", "lanes", "objectives"],
     notifyBlockers: false,
   });
 
   await runDesktop(["widgets", "--disable", "blockers", "--notify", "--json"], nonTty);
   expect(JSON.parse(shown.at(-1)!)).toEqual({
     v: 1,
-    enabledWidgets: ["objectives", "lanes"],
+    enabledWidgets: ["decisions", "lanes", "objectives"],
     notifyBlockers: true,
   });
 });

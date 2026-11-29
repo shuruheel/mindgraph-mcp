@@ -65,7 +65,7 @@ export interface ShellRuntimeState {
 
 export const DEFAULT_WIDGET_PREFERENCES: WidgetPreferences = {
   v: 1,
-  enabledWidgets: ["blockers"],
+  enabledWidgets: ["blockers", "decisions", "lanes"],
   notifyBlockers: true,
 };
 
@@ -237,6 +237,57 @@ export interface OmarchyBarStatus {
   pendingDecisions: number;
   /** Where the connected server runs; absent when signed out. */
   server?: BarServer;
+  /** Open blockers and pending decisions, most urgent first, for the panel. */
+  needsYou: BarPanelItem[];
+  /** How many more wait beyond `needsYou`. */
+  moreNeedsYou: number;
+  /** Active and paused lanes for the panel. */
+  lanes: BarPanelLane[];
+}
+
+export interface BarPanelItem {
+  kind: "blocker" | "paused-blocker" | "decision";
+  title: string;
+  /** Absolute dashboard link; absent when the server gave none we trust. */
+  url?: string;
+}
+
+export interface BarPanelLane {
+  name: string;
+  state: "active" | "suspended";
+  blockers: number;
+  url?: string;
+}
+
+/** The lane and decision fields the panel reads. */
+export interface BarLaneInput { name: string; state: "active" | "suspended"; blocker_count?: number; lane_url: string }
+export interface BarDecisionInput { prompt: string; decision_url: string }
+
+export const BAR_NEEDS_YOU_MAX = 5;
+export const BAR_LANES_MAX = 4;
+const BAR_TITLE_MAX = 90;
+
+function barTitle(value: unknown): string {
+  const flat = (typeof value === "string" ? value : "")
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  return flat.length <= BAR_TITLE_MAX ? flat : `${flat.slice(0, BAR_TITLE_MAX - 1).trimEnd()}…`;
+}
+
+/**
+ * Resolve a link from the work feed against the dashboard. The panel opens the
+ * result in a browser, so anything that leaves the dashboard's origin is dropped.
+ */
+export function dashboardLink(dashboardUrl: string | undefined, target: unknown): string | undefined {
+  if (!dashboardUrl || typeof target !== "string" || !target) return undefined;
+  try {
+    const base = new URL(dashboardUrl);
+    if (base.protocol !== "https:" && base.protocol !== "http:") return undefined;
+    const resolved = new URL(target, base);
+    if (resolved.origin !== base.origin || resolved.username || resolved.password) return undefined;
+    return resolved.href;
+  } catch {
+    return undefined;
+  }
 }
 
 /** `cloud` is MindGraph Cloud, `local` a server on this computer, `self-hosted` any other. */
@@ -258,6 +309,11 @@ export function formatBarStatus(opts: {
   server?: BarServer;
   /** host[:port] of a non-Cloud server, shown in the tooltip. */
   serverHost?: string;
+  /** Pending decisions; their count replaces `decisionsCount` when given. */
+  decisions?: BarDecisionInput[];
+  lanes?: BarLaneInput[];
+  /** Dashboard origin that feed links resolve against. */
+  dashboardUrl?: string;
 }): OmarchyBarStatus {
   if (!opts.connected) {
     return {
@@ -269,6 +325,9 @@ export function formatBarStatus(opts: {
       activeBlockers: 0,
       pausedBlockers: 0,
       pendingDecisions: 0,
+      needsYou: [],
+      moreNeedsYou: 0,
+      lanes: [],
     };
   }
   const open = (opts.blockers ?? []).filter((b) => b.work_state !== "resolved");
@@ -276,7 +335,31 @@ export function formatBarStatus(opts: {
     (b) => b.work_state === "stopped" && b.lane_state === "active",
   );
   const pausedBlockers = open.filter((b) => b.lane_state === "suspended");
-  const pendingDecisions = Math.max(0, opts.decisionsCount ?? 0);
+  const pendingDecisions = Math.max(0, opts.decisions?.length ?? opts.decisionsCount ?? 0);
+  const link = (target: unknown) => {
+    const url = dashboardLink(opts.dashboardUrl, target);
+    return url ? { url } : {};
+  };
+  const waiting: BarPanelItem[] = [
+    ...activeBlockers.map((b) => ({ kind: "blocker" as const, title: barTitle(b.question), ...link(b.thread_url) })),
+    ...(opts.decisions ?? []).map((d) => ({ kind: "decision" as const, title: barTitle(d.prompt), ...link(d.decision_url) })),
+    ...open.filter((b) => !activeBlockers.includes(b))
+      .map((b) => ({
+        kind: b.lane_state === "suspended" ? "paused-blocker" as const : "blocker" as const,
+        title: barTitle(b.question),
+        ...link(b.thread_url),
+      })),
+  ].filter((item) => item.title !== "");
+  const panel = {
+    needsYou: waiting.slice(0, BAR_NEEDS_YOU_MAX),
+    moreNeedsYou: Math.max(0, waiting.length - BAR_NEEDS_YOU_MAX),
+    lanes: (opts.lanes ?? []).slice(0, BAR_LANES_MAX).map((lane) => ({
+      name: barTitle(lane.name),
+      state: lane.state === "suspended" ? "suspended" as const : "active" as const,
+      blockers: Math.max(0, Math.trunc(Number(lane.blocker_count) || 0)),
+      ...link(lane.lane_url),
+    })).filter((lane) => lane.name !== ""),
+  };
 
   if (activeBlockers.length > 0) {
     const first = activeBlockers[0];
@@ -290,6 +373,7 @@ export function formatBarStatus(opts: {
       pausedBlockers: pausedBlockers.length,
       pendingDecisions,
       ...(opts.server ? { server: opts.server } : {}),
+      ...panel,
     };
   }
   if (pendingDecisions > 0) {
@@ -303,6 +387,7 @@ export function formatBarStatus(opts: {
       pausedBlockers: pausedBlockers.length,
       pendingDecisions,
       ...(opts.server ? { server: opts.server } : {}),
+      ...panel,
     };
   }
   const where = opts.serverHost ? ` (${opts.serverHost})` : "";
@@ -324,5 +409,6 @@ export function formatBarStatus(opts: {
     pausedBlockers: pausedBlockers.length,
     pendingDecisions: 0,
     ...(opts.server ? { server: opts.server } : {}),
+    ...panel,
   };
 }

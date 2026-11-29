@@ -20,7 +20,7 @@ import {
 import { resolveDesktopCredentials } from "./desktop-credentials.js";
 import { desktopConnectionStatus, loadDeviceAuth, revokeDeviceAuth } from "./device-auth.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hook-env.js";
-import { clearShellRuntimeState, formatBarStatus, type BarServer, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type WidgetKind } from "./shell-widgets.js";
+import { clearShellRuntimeState, formatBarStatus, type BarDecisionInput, type BarLaneInput, type BarServer, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type WidgetKind } from "./shell-widgets.js";
 import { createShellDaemon, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
 import { loadConsentStore, pathContains, resolveConsent, writeConsent, type PinnedRepository } from "./consent.js";
@@ -534,8 +534,8 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     if (refusal) throw new Error(refusal);
     const status = desktopConnectionStatus(io.env, CLOUD_API);
     let blockers: BlockerSummary[] = [];
-    let decisionsCount = 0;
-    let lanesCount = 0;
+    let decisions: BarDecisionInput[] = [];
+    let lanes: BarLaneInput[] = [];
     let feedUnsupported = false;
     if (status.connected) {
       try {
@@ -544,21 +544,27 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
           feedUnsupported = (res.result as { feed?: unknown }).feed === "unsupported";
           const widgets = (res.result as { widgets?: Record<string, unknown> }).widgets;
           if (widgets && typeof widgets === "object") {
-            if (Array.isArray(widgets.blockers)) blockers = widgets.blockers as BlockerSummary[];
-            if (Array.isArray(widgets.decisions)) decisionsCount = widgets.decisions.length;
-            if (Array.isArray(widgets.lanes)) lanesCount = widgets.lanes.length;
+            const rows = (value: unknown) => Array.isArray(value)
+              ? value.filter((row): row is Record<string, unknown> => typeof row === "object" && row !== null)
+              : [];
+            blockers = rows(widgets.blockers) as unknown as BlockerSummary[];
+            decisions = rows(widgets.decisions) as unknown as BarDecisionInput[];
+            lanes = rows(widgets.lanes) as unknown as BarLaneInput[];
           }
         }
       } catch {
         // Daemon not running yet: still report connected idle bar status with zero network I/O.
       }
     }
+    const onCloud = status.connected && (status.authMode === "device_grant" || isCloudApiUrl(status.baseUrl));
     const bar = formatBarStatus({
       connected: status.connected,
       blockers,
-      decisionsCount,
-      lanesCount,
+      decisions,
+      lanes,
+      lanesCount: lanes.length,
       feedUnsupported,
+      ...(onCloud ? { dashboardUrl: status.dashboardUrl || "https://mindgraph.cloud" } : {}),
       ...(status.connected ? barServer(status.authMode, status.baseUrl) : {}),
     });
     io.out(rest[0] === "--json" ? JSON.stringify(bar) : bar.text);

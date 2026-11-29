@@ -262,7 +262,7 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     expect(defaultPrefs).toEqual({
       id: "prefs-1",
       ok: true,
-      result: { v: 1, enabledWidgets: ["blockers"], notifyBlockers: true },
+      result: { v: 1, enabledWidgets: ["blockers", "decisions", "lanes"], notifyBlockers: true },
     });
 
     // Enable all 6 widgets via set_preferences and verify persistence.

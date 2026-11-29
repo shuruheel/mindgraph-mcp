@@ -20,6 +20,15 @@ Panel {
   property int selectedIndex: 0
   property bool cursorActive: false
 
+  // Blockers and decisions waiting on the person, then lanes, each
+  // { title|name, kind|state, url }. They come from the Cloud work feed.
+  property var needsYou: []
+  property int moreNeedsYou: 0
+  property var lanes: []
+
+  readonly property int linkCount: root.needsYou.length + root.lanes.length
+  readonly property int rowCount: root.linkCount + root.actions.length
+
   readonly property var actions: !root.connected
     ? ["connect"]
     : (root.server === "cloud" ? ["dashboard"] : []).concat(
@@ -45,8 +54,40 @@ Panel {
     Quickshell.execDetached(["omarchy-launch-tui", "mindgraph-mcp", "desktop", command, "--from-menu"])
   }
 
+  // Links come from bar-status, which only passes dashboard addresses.
+  function openLink(url) {
+    root.close()
+    if (typeof url !== "string" || !/^https?:\/\//.test(url)) url = ""
+    if (url === "") Quickshell.execDetached(["mindgraph-mcp", "desktop", "dashboard"])
+    else Quickshell.execDetached(["omarchy-launch-browser", url])
+  }
+
+  function activate(index) {
+    if (index < root.needsYou.length) root.openLink(root.needsYou[index].url)
+    else if (index < root.linkCount) root.openLink(root.lanes[index - root.needsYou.length].url)
+    else if (index < root.rowCount) root.run(root.actions[index - root.linkCount])
+  }
+
+  function hover(index) {
+    root.cursorActive = true
+    root.selectedIndex = index
+  }
+
+  function rows(value) {
+    return Array.isArray(value) ? value.filter(function(row) { return row && typeof row === "object" }) : []
+  }
+
+  function needLabel(item) {
+    return strings.t("need." + item.kind) + " · " + item.title
+  }
+
+  function laneLabel(lane) {
+    if (lane.blockers > 0) return lane.name + " · " + strings.t("lane.blocked").replace("%1", lane.blockers)
+    return lane.state === "suspended" ? lane.name + " · " + strings.t("lane.paused") : lane.name
+  }
+
   function moveCursor(dy) {
-    root.selectedIndex = Math.max(0, Math.min(root.actions.length - 1, root.selectedIndex + dy))
+    root.selectedIndex = Math.max(0, Math.min(root.rowCount - 1, root.selectedIndex + dy))
   }
 
   onOpenedChanged: {
@@ -71,6 +112,9 @@ Panel {
           root.statusClass = typeof parsed.class === "string" ? parsed.class : "signed-out"
           root.server = typeof parsed.server === "string" ? parsed.server : "cloud"
           root.tooltip = typeof parsed.tooltip === "string" ? parsed.tooltip.slice(0, 300) : ""
+          root.needsYou = root.rows(parsed.needsYou)
+          root.moreNeedsYou = parsed.moreNeedsYou > 0 ? parsed.moreNeedsYou : 0
+          root.lanes = root.rows(parsed.lanes)
         } catch (e) {
           // Ignore a partial or malformed line; the next poll recovers.
         }
@@ -103,7 +147,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: popup.loadedContent
-    contentWidth: popup.fittedContentWidth(Commons.Style.space(280))
+    contentWidth: popup.fittedContentWidth(Commons.Style.space(340))
     contentHeight: popup.fittedContentHeight(popup.loadedContentHeight)
 
     content: PanelKeyCatcher {
@@ -114,7 +158,7 @@ Panel {
         if (dy !== 0) root.moveCursor(dy)
       }
       onActivateRequested: {
-        if (root.cursorActive && root.selectedIndex < root.actions.length) root.run(root.actions[root.selectedIndex])
+        if (root.cursorActive) root.activate(root.selectedIndex)
       }
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
@@ -135,7 +179,8 @@ Panel {
         }
 
         Text {
-          visible: root.tooltip !== ""
+          // The list below already says what is waiting.
+          visible: root.tooltip !== "" && root.needsYou.length === 0
           width: column.width
           wrapMode: Text.WordWrap
           textFormat: Text.PlainText
@@ -146,6 +191,65 @@ Panel {
           font.pixelSize: Commons.Style.font.caption
         }
 
+        PanelSeparator { width: column.width; visible: root.needsYou.length > 0 }
+
+        PanelSectionHeader {
+          visible: root.needsYou.length > 0
+          foreground: Commons.Color.popups.text
+          text: strings.t("section.needsYou")
+        }
+
+        Repeater {
+          model: root.needsYou
+          Button {
+            required property var modelData
+            required property int index
+            width: column.width
+            leftAlign: true
+            text: root.needLabel(modelData)
+            tooltipText: modelData.title
+            foreground: Commons.Color.popups.text
+            hasCursor: root.cursorActive && root.selectedIndex === index
+            onClicked: root.openLink(modelData.url)
+            onHovered: function(isHovered) { if (isHovered) root.hover(index) }
+          }
+        }
+
+        Text {
+          visible: root.moreNeedsYou > 0
+          width: column.width
+          textFormat: Text.PlainText
+          text: strings.t("need.more").replace("%1", root.moreNeedsYou)
+          color: Commons.Color.popups.text
+          opacity: 0.75
+          font.family: Commons.Style.font.family
+          font.pixelSize: Commons.Style.font.caption
+        }
+
+        PanelSeparator { width: column.width; visible: root.lanes.length > 0 }
+
+        PanelSectionHeader {
+          visible: root.lanes.length > 0
+          foreground: Commons.Color.popups.text
+          text: strings.t("section.lanes")
+        }
+
+        Repeater {
+          model: root.lanes
+          Button {
+            required property var modelData
+            required property int index
+            readonly property int row: root.needsYou.length + index
+            width: column.width
+            leftAlign: true
+            text: root.laneLabel(modelData)
+            foreground: Commons.Color.popups.text
+            hasCursor: root.cursorActive && root.selectedIndex === row
+            onClicked: root.openLink(modelData.url)
+            onHovered: function(isHovered) { if (isHovered) root.hover(row) }
+          }
+        }
+
         PanelSeparator { width: column.width }
 
         Repeater {
@@ -153,18 +257,14 @@ Panel {
           Button {
             required property string modelData
             required property int index
+            readonly property int row: root.linkCount + index
             width: column.width
             leftAlign: true
             text: strings.t("action." + modelData)
             foreground: Commons.Color.popups.text
-            hasCursor: root.cursorActive && root.selectedIndex === index
+            hasCursor: root.cursorActive && root.selectedIndex === row
             onClicked: root.run(modelData)
-            onHovered: function(isHovered) {
-              if (isHovered) {
-                root.cursorActive = true
-                root.selectedIndex = index
-              }
-            }
+            onHovered: function(isHovered) { if (isHovered) root.hover(row) }
           }
         }
       }
