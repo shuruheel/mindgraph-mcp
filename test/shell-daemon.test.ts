@@ -1003,8 +1003,9 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     expect(pushedPayloads[2][0].session_key).toBe("azdaha:claude:sess-disc");
   });
 
-  it("defaultPushPresence sends authenticated PUT /v1/work-dashboard/sessions and handles HTTP 404 gracefully", async () => {
-    let responseStatus = 200;
+  it("persists stable device.json (0600), pushes to /devices/{id}/sessions, falls back to /sessions on 404, and degrades gracefully when undeployed", async () => {
+    let deviceEndpointStatus = 200;
+    let legacyEndpointStatus = 200;
     const received: Array<{
       method: string;
       url: string;
@@ -1012,24 +1013,32 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       orgHeader: string | undefined;
       contentType: string | undefined;
       accept: string | undefined;
-      body: { sessions: Array<Record<string, unknown>> };
+      body: {
+        device?: { display_name?: string; platform?: string };
+        sessions: Array<Record<string, unknown>>;
+      };
     }> = [];
 
     const server = http.createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk as Buffer);
       const text = Buffer.concat(chunks).toString("utf8");
+      const reqUrl = req.url || "";
       received.push({
         method: req.method || "",
-        url: req.url || "",
+        url: reqUrl,
         authorization: req.headers.authorization,
         orgHeader: req.headers["x-mindgraph-org"] as string | undefined,
         contentType: req.headers["content-type"],
         accept: req.headers.accept,
-        body: JSON.parse(text) as { sessions: Array<Record<string, unknown>> },
+        body: JSON.parse(text) as {
+          device?: { display_name?: string; platform?: string };
+          sessions: Array<Record<string, unknown>>;
+        },
       });
-      res.writeHead(responseStatus, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: responseStatus < 400 }));
+      const status = reqUrl.includes("/devices/") ? deviceEndpointStatus : legacyEndpointStatus;
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: status < 400 }));
     });
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1054,6 +1063,18 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       );
       await daemon.start();
 
+      // Verify device.json was persisted with owner-only mode 0600 and stays stable across calls.
+      const deviceFile = path.join(env.MINDGRAPH_HOME!, "device.json");
+      expect(fs.existsSync(deviceFile)).toBe(true);
+      const mode = fs.statSync(deviceFile).mode & 0o777;
+      expect(mode).toBe(0o600);
+      const persistedDevice = JSON.parse(fs.readFileSync(deviceFile, "utf8")) as {
+        device_id: string;
+        display_name: string;
+        platform: string;
+      };
+      expect(persistedDevice.device_id).toMatch(/^[a-zA-Z0-9._:-]{1,64}$/);
+
       const okRes = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
         id: "http-pub-1",
         method: "publish_session_presence",
@@ -1065,9 +1086,10 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
               harness: "claude",
               host_label: "sophia",
               repo_id: "github.com/shuruheel/mindgraph-mcp",
-              branch: "feat/session-presence-sync",
+              branch: "feat/unified-execution-sessions",
               state: "working",
               alignment: "on_track",
+              current_step: "Syncing device identity",
               observed_at: 1795932600,
             },
           ],
@@ -1077,22 +1099,56 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       if (!okRes.ok) throw new Error("expected ok");
       expect(okRes.result.accepted).toBe(1);
       expect(okRes.result.cloudSynced).toBe(true);
+      expect(okRes.result.deviceId).toBe(persistedDevice.device_id);
 
       expect(received).toHaveLength(1);
       expect(received[0]).toMatchObject({
         method: "PUT",
-        url: "/v1/work-dashboard/sessions",
+        url: `/v1/work-dashboard/devices/${encodeURIComponent(persistedDevice.device_id)}/sessions`,
         authorization: "Bearer atk_presence_test",
         orgHeader: "org_presence",
         contentType: "application/json",
         accept: "application/json",
       });
+      expect(received[0].body.device?.platform).toBe(process.platform);
       expect(received[0].body.sessions).toHaveLength(1);
       expect(received[0].body.sessions[0].session_key).toBe("sophia:claude:s1");
       expect("cwd" in received[0].body.sessions[0]).toBe(false);
 
-      // Simulate undeployed cloud endpoint returning 404.
-      responseStatus = 404;
+      // Simulate older server where /devices/{id}/sessions is 404 but legacy /sessions is 200.
+      deviceEndpointStatus = 404;
+      legacyEndpointStatus = 200;
+      const fallbackRes = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+        id: "http-pub-fallback",
+        method: "publish_session_presence",
+        params: {
+          sessions: [
+            {
+              session_key: "sophia:claude:s1",
+              harness: "claude",
+              host_label: "sophia",
+              repo_id: "github.com/shuruheel/mindgraph-mcp",
+              branch: "feat/unified-execution-sessions",
+              state: "working",
+              alignment: "on_track",
+              current_step: "Fallback check",
+              observed_at: 1795932650,
+            },
+          ],
+        },
+      });
+      expect(fallbackRes.ok).toBe(true);
+      if (!fallbackRes.ok) throw new Error("expected ok");
+      expect(fallbackRes.result.cloudSynced).toBe(true);
+      expect(received).toHaveLength(3);
+      expect(received[1].url).toBe(
+        `/v1/work-dashboard/devices/${encodeURIComponent(persistedDevice.device_id)}/sessions`,
+      );
+      expect(received[2].url).toBe("/v1/work-dashboard/sessions");
+
+      // Simulate completely undeployed cloud returning 404 on both endpoints.
+      deviceEndpointStatus = 404;
+      legacyEndpointStatus = 404;
       const errRes = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
         id: "http-pub-2",
         method: "publish_session_presence",
@@ -1103,7 +1159,7 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
               harness: "claude",
               host_label: "sophia",
               repo_id: "github.com/shuruheel/mindgraph-mcp",
-              branch: "feat/session-presence-sync",
+              branch: "feat/unified-execution-sessions",
               state: "idle",
               alignment: "on_track",
               observed_at: 1795932700,
@@ -1119,11 +1175,224 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
       const readBack = await queryShellDaemon<{
         connected: boolean;
+        deviceId?: string;
         sessions: SessionPresenceRecord[];
       }>(daemon.socketPath, { id: "http-get-1", method: "get_session_presence" });
       expect(readBack.ok).toBe(true);
       if (!readBack.ok) throw new Error("expected ok");
+      expect(readBack.result.deviceId).toBe(persistedDevice.device_id);
       expect(readBack.result.sessions[0].state).toBe("idle");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("supports bind_session_target (including 409 conflict), enqueue/poll/ack device commands, and promote_session_to_ticket", async () => {
+    const requests: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    let bindReturnsConflict = false;
+    const pendingCommands: Array<Record<string, unknown>> = [];
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const text = Buffer.concat(chunks).toString("utf8");
+      const parsedBody = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
+      const reqUrl = req.url || "";
+      requests.push({ method: req.method || "", url: reqUrl, body: parsedBody });
+
+      if (req.method === "PATCH" && reqUrl.endsWith("/binding")) {
+        if (bindReturnsConflict) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              code: "ticket_already_claimed",
+              claimed_by_session_id: "cloud:ms-1",
+              suggested_binding_kind: "ticket_observing",
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ session: { session_id: "sophia:claude:s1", binding_version: 2 } }));
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.endsWith("/commands")) {
+        const cmd = {
+          command_id: "cmd_test_1",
+          org_id: "org_p2",
+          member_id: "usr_1",
+          device_id: "sophia-test",
+          session_id: "sophia:claude:s1",
+          command_type: parsedBody?.command_type ?? "steer",
+          payload: parsedBody?.payload ?? {},
+          status: "pending",
+          idempotency_key: parsedBody?.idempotency_key ?? "k1",
+          created_by: "usr_1",
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        pendingCommands.push(cmd);
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ command: cmd, device_online: true, deduplicated: false }));
+        return;
+      }
+
+      if (req.method === "GET" && reqUrl.includes("/devices/") && reqUrl.endsWith("/commands")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ device_id: "sophia-test", commands: pendingCommands, expired_count: 0 }));
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.includes("/commands/") && reqUrl.endsWith("/ack")) {
+        const acked = {
+          ...(pendingCommands[0] ?? { command_id: "cmd_test_1" }),
+          status: parsedBody?.status ?? "delivered",
+          receipt: parsedBody?.receipt ?? null,
+        };
+        pendingCommands.length = 0;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(acked));
+        return;
+      }
+
+      if (req.method === "POST" && reqUrl.endsWith("/promote-ticket")) {
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ticket_uid: "draft-1234", status: "draft" }));
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const testEnv = { ...env, MINDGRAPH_DEVICE_ID: "sophia-test" };
+      saveDeviceAuth(
+        makeDeviceAuth({
+          baseUrl: `http://127.0.0.1:${port}`,
+          accessToken: "atk_p2_test",
+          orgId: "org_p2",
+        }),
+        testEnv,
+      );
+
+      const daemon = track(
+        createShellDaemon({
+          env: testEnv,
+          notify: () => {},
+          fetchFeed: async () => makeFullSnapshot(),
+        }),
+      );
+      await daemon.start();
+
+      // 1. Bind target conflict surfaces cleanly without crashing daemon.
+      bindReturnsConflict = true;
+      const conflictRes = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
+        id: "p2-bind-1",
+        method: "bind_session_target",
+        params: {
+          session_id: "sophia:claude:s1",
+          ticket_uid: "ticket-42",
+          binding_kind: "ticket_claim",
+          expected_binding_version: 1,
+        },
+      });
+      expect(conflictRes.ok).toBe(true);
+      if (!conflictRes.ok) throw new Error("expected ok");
+      expect(conflictRes.result.conflict).toBe(true);
+      expect(conflictRes.result.code).toBe("ticket_already_claimed");
+
+      // 2. Valid bind succeeds.
+      bindReturnsConflict = false;
+      const okBind = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
+        id: "p2-bind-2",
+        method: "bind_session_target",
+        params: {
+          session_id: "sophia:claude:s1",
+          ticket_uid: "ticket-42",
+          binding_kind: "ticket_observing",
+          expected_binding_version: 1,
+        },
+      });
+      expect(okBind.ok).toBe(true);
+      if (!okBind.ok) throw new Error("expected ok");
+      expect(okBind.result.conflict).toBe(false);
+
+      // 3. Enqueue steer command strips cwd recursively (including inside arrays) and defaults TTL to 600s.
+      const enqRes = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
+        id: "p2-cmd-1",
+        method: "enqueue_session_command",
+        params: {
+          session_id: "sophia:claude:s1",
+          command_type: "steer",
+          payload: {
+            prompt: "Focus on unit tests",
+            cwd: "/home/secret/path",
+            steps: [{ name: "test", cwd: "/home/nested/secret", workingDir: "/tmp/x" }],
+          },
+          idempotency_key: "idem-p2-1",
+        },
+      });
+      expect(enqRes.ok).toBe(true);
+      const enqReq = requests.find((r) => r.method === "POST" && r.url.endsWith("/commands"));
+      expect(enqReq?.body?.expires_in_seconds).toBe(600);
+      expect(JSON.stringify(enqReq?.body?.payload ?? {})).not.toContain("secret");
+      expect(JSON.stringify(enqReq?.body?.payload ?? {})).not.toContain("workingDir");
+
+      // Dot-segment path traversal on session_id is rejected with invalid_params.
+      const badSid = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
+        id: "p2-bad-sid",
+        method: "bind_session_target",
+        params: { session_id: "..", expected_binding_version: 1 },
+      });
+      expect(badSid.ok).toBe(false);
+      if (!badSid.ok) expect(badSid.error.code).toBe("invalid_params");
+
+      // 4. Poll + Ack device command.
+      const pollRes = await queryShellDaemon<{ commands: Array<{ command_id: string }> }>(
+        daemon.socketPath,
+        { id: "p2-poll-1", method: "poll_device_commands" },
+      );
+      expect(pollRes.ok).toBe(true);
+      if (!pollRes.ok) throw new Error("expected ok");
+      expect(pollRes.result.commands).toHaveLength(1);
+      expect(pollRes.result.commands[0].command_id).toBe("cmd_test_1");
+
+      const ackRes = await queryShellDaemon<{ status: string }>(daemon.socketPath, {
+        id: "p2-ack-1",
+        method: "ack_device_command",
+        params: {
+          command_id: "cmd_test_1",
+          status: "delivered",
+          receipt: { method: "copied_to_clipboard" },
+        },
+      });
+      expect(ackRes.ok).toBe(true);
+      if (!ackRes.ok) throw new Error("expected ok");
+      expect(ackRes.result.status).toBe("delivered");
+
+      // 5. Promote session to draft ticket.
+      const promoRes = await queryShellDaemon<{ ticket_uid: string; status: string }>(
+        daemon.socketPath,
+        {
+          id: "p2-promo-1",
+          method: "promote_session_to_ticket",
+          params: {
+            session_id: "sophia:claude:s1",
+            project_uid: "proj-1",
+            title: "Draft promoted work",
+          },
+        },
+      );
+      expect(promoRes.ok).toBe(true);
+      if (!promoRes.ok) throw new Error("expected ok");
+      expect(promoRes.result.status).toBe("draft");
+      expect(promoRes.result.ticket_uid).toBe("draft-1234");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
