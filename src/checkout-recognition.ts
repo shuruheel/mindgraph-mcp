@@ -5,9 +5,13 @@ import path from "node:path";
 import {
   loadConsentStore,
   pathContains,
+  type ConsentDecision,
   type LoadedConsentStore,
   type OnDecision,
+  type PinnedRepository,
 } from "./consent.js";
+import { getValidDesktopToken, loadDeviceAuth } from "./device-auth.js";
+import { evalBaseUrlRefusal } from "./eval-guard.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir } from "./hook-env.js";
 import { sessionConsent } from "./session-consent.js";
 
@@ -417,11 +421,13 @@ export function removeExcludedRemote(
   remote: string,
   env: NodeJS.ProcessEnv = process.env,
 ): DesktopExclusions {
-  const normalized = (normalizeRemoteExclusionInput(remote) ?? remote).toLowerCase();
+  const normalized = normalizeRemoteExclusionInput(remote) ?? remote.trim();
+  const target = normalized.toLowerCase();
   const current = loadDesktopExclusions(env);
-  current.excludedRemotes = current.excludedRemotes.filter(
-    (entry) => (normalizeRemoteExclusionInput(entry) ?? entry).toLowerCase() !== normalized,
-  );
+  current.excludedRemotes = current.excludedRemotes.filter((entry) => {
+    const canonical = (normalizeRemoteExclusionInput(entry) ?? entry).toLowerCase();
+    return canonical !== target && entry.toLowerCase() !== target;
+  });
   return saveDesktopExclusions(current, env);
 }
 
@@ -722,6 +728,7 @@ export interface CloudRemoteResolverOptions {
   getAccessToken: () => Promise<string> | string;
   orgId?: string;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }
 
 /**
@@ -733,6 +740,7 @@ export function createCloudRemoteResolver(
 ): RemoteResolver {
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const endpoint = `${options.baseUrl.replace(/\/+$/, "")}/v1/checkouts/resolve`;
+  const timeoutMs = options.timeoutMs ?? 3_000;
 
   return async (input: RemoteLookupInput): Promise<RemoteLookupResult> => {
     const token = await options.getAccessToken();
@@ -744,6 +752,8 @@ export function createCloudRemoteResolver(
         ...(options.orgId ? { "X-MindGraph-Org": options.orgId } : {}),
       },
       body: JSON.stringify({ normalizedOrigin: input.normalizedOrigin }),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       throw new Error(`Cloud checkout resolution failed with HTTP ${res.status}`);
@@ -775,4 +785,98 @@ export function createCloudRemoteResolver(
     }
     throw new Error("Unexpected response payload from /v1/checkouts/resolve");
   };
+}
+
+const runtimeConsentCache = new Map<string, ConsentDecision>();
+
+export function clearRuntimeConsentCache(): void {
+  runtimeConsentCache.clear();
+}
+
+function fileStamp(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/**
+ * Runtime consent resolver for MCP server and lifecycle hooks.
+ *
+ * Precedence:
+ * 1. Explicit consent / workspace / sibling reconnect via `sessionConsent()` always wins.
+ * 2. Without an active PKCE desktop device grant (`device-auth.json`), stays strictly
+ *    synchronous with zero network I/O (preserving classic per-repo opt-in semantics).
+ * 3. With a desktop device grant, falls back to `recognizeCheckout()` backed by
+ *    `POST /v1/checkouts/resolve`, honoring `desktop-exclusions.json` and failing closed
+ *    on exclusions, ambiguity, or network errors.
+ */
+export async function resolveRuntimeConsent(
+  cwd: unknown,
+  opts: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    resolveRemote?: RemoteResolver;
+  } = {},
+): Promise<ConsentDecision> {
+  const env = opts.env ?? process.env;
+  const syncDecision = sessionConsent(cwd, env);
+  if (syncDecision.state === "on") return syncDecision;
+  if (syncDecision.reason !== "not_consented" && syncDecision.reason !== "store_missing") {
+    return syncDecision;
+  }
+  if (typeof cwd !== "string" || !cwd) return syncDecision;
+
+  const device = loadDeviceAuth(env);
+  if (!device) return syncDecision;
+  if (evalBaseUrlRefusal(device.baseUrl, env)) return syncDecision;
+
+  const configDir = mindgraphConfigDir(env).dir;
+  const canonical = canonicalizePath(cwd);
+  const exclusionsStamp = fileStamp(desktopExclusionsPath(env));
+  const consentStamp = fileStamp(path.join(configDir, "consent.json"));
+  const cacheKey = `${configDir}\0${device.baseUrl}\0${device.orgId ?? ""}\0${exclusionsStamp}\0${consentStamp}\0${canonical}`;
+  const cached = runtimeConsentCache.get(cacheKey);
+  if (cached) return cached;
+
+  const resolveRemote =
+    opts.resolveRemote ??
+    createCloudRemoteResolver({
+      baseUrl: device.baseUrl,
+      orgId: device.orgId,
+      fetchImpl: opts.fetchImpl,
+      getAccessToken: async () => (await getValidDesktopToken(env))?.token ?? device.accessToken,
+    });
+
+  try {
+    const recognized = await recognizeCheckout(cwd, { env, resolveRemote });
+    if (recognized.kind === "recognized" || recognized.kind === "personal_provisioned") {
+      const repo: PinnedRepository = {
+        root: recognized.root,
+        repo_id: recognized.normalizedOrigin,
+        space_uid: recognized.spaceUid,
+      };
+      const decision: OnDecision = {
+        state: "on",
+        reason: "reconnected",
+        directory: syncDecision.directory ?? recognized.root,
+        root: recognized.root,
+        kind: "repo",
+        repo,
+        space_uid: recognized.spaceUid,
+        repositories: [repo],
+        storeAcknowledged: true,
+      };
+      runtimeConsentCache.set(cacheKey, decision);
+      return decision;
+    }
+    if (recognized.kind === "excluded") {
+      runtimeConsentCache.set(cacheKey, syncDecision);
+    }
+  } catch {
+    // Fail closed on network/resolver errors without caching transient failures.
+  }
+  return syncDecision;
 }

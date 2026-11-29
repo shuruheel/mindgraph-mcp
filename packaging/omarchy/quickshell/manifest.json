@@ -1,0 +1,10 @@
+{
+  "id": "mindgraph",
+  "name": "MindGraph",
+  "version": "1.0.0",
+  "description": "AI memory status, blockers, and quick actions for Omarchy",
+  "placement": "right",
+  "service": "Service.qml",
+  "barWidget": "BarWidget.qml",
+  "panel": "Panel.qml"
+}

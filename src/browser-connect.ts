@@ -27,6 +27,7 @@ export interface BrowserDeviceSignInOptions {
 
 interface DevicePollAuthorized {
   code: string;
+  redirectUri?: string;
   tokenEndpoint?: string;
   revocationEndpoint?: string;
   orgId?: string;
@@ -180,6 +181,7 @@ async function pollForDeviceCode(
           }
           return {
             code,
+            redirectUri: nonEmptyString(data.redirect_uri),
             tokenEndpoint: nonEmptyString(data.token_endpoint),
             revocationEndpoint: nonEmptyString(data.revocation_endpoint),
             orgId: nonEmptyString(data.org_id),
@@ -276,11 +278,16 @@ export async function browserDeviceSignIn(
     "token endpoint",
   );
 
+  const redirectUri = assertHttpUrl(
+    poll.redirectUri || `${dashboard}/oauth/device/callback`,
+    "redirect URI",
+  );
   const tokenBody = new URLSearchParams({
     grant_type: "authorization_code",
     client_id: clientId,
     code: poll.code,
     code_verifier: verifier,
+    redirect_uri: redirectUri,
   });
 
   const tokenRes = await fetchFn(tokenEndpoint, {

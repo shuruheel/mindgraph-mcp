@@ -51,7 +51,7 @@ it("welcome connects, selects applications and turns recognition on without choo
 });
 
 it("welcome in dashboard-only mode changes no application and leaves recognition off", async () => {
-  answers = ["4"];
+  answers = ["5"];
   await runDesktop(["welcome"], io);
   expect(shown.join("\n")).toContain("Dashboard-only mode selected");
   expect(recognizing()).toBe(false);

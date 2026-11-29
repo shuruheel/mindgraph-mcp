@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { MindGraph } from "mindgraph";
-import { browserSignIn } from "./browser-connect.js";
+import { browserDeviceSignIn } from "./browser-connect.js";
 import type { CheckboxItem } from "./terminal-select.js";
 import { requireHumanTerminal } from "./agent-shell.js";
 import { anchorRepository, type CodeClient } from "./code-tool.js";
@@ -11,8 +11,10 @@ import { repositoryIdentityKey } from "./codegraph.js";
 import { consentFor, loadConsentStore, writeConsent, type PinnedRepository } from "./consent.js";
 import { displayPath, runOn, type ConsentIo } from "./consent-cli.js";
 import { nodeGit, planConsent, printable, remoteRepositoryId } from "./consent-plan.js";
+import { clearDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "./device-auth.js";
+import { resolveDesktopCredentialsSync } from "./desktop-credentials.js";
 import { assertEvalBaseUrl, isLoopbackUrl } from "./eval-guard.js";
-import { loadHookEnv, mindgraphConfigDir, saveHookEnv, stableAgentId } from "./hook-env.js";
+import { mindgraphConfigDir, saveHookEnv, updateHookConfig } from "./hook-env.js";
 
 export type DesktopIo = Pick<ConsentIo, "ask" | "out" | "stdin" | "stdout" | "env"> &
   Partial<Pick<ConsentIo, "cwd" | "refreshRunner">> & { secret?: (prompt: string) => Promise<string>; checkConnection?: () => void;
@@ -39,10 +41,8 @@ export function humanSetup(io: DesktopIo): void {
 }
 
 export function connection(io: DesktopIo) {
-  const dir = mindgraphConfigDir(io.env).dir;
-  const stored = loadHookEnv(dir);
-  const baseUrl = stored.baseUrl || CLOUD_API;
-  return { baseUrl, apiKey: stored.apiKey, orgId: stored.orgId, agentId: stored.agentId || stableAgentId() };
+  const creds = resolveDesktopCredentialsSync(io.env);
+  return { baseUrl: creds.baseUrl, apiKey: creds.apiKey, orgId: creds.orgId, agentId: creds.agentId };
 }
 export type Connection = ReturnType<typeof connection>;
 
@@ -74,9 +74,22 @@ export async function setupConnection(io: DesktopIo, saved: Connection): Promise
   const choice = await pick(io, choices, s => s, "Connection");
   if (!choice) return;
   let next = { ...saved };
+  let deviceRecord: DeviceAuthRecord | undefined;
   if (choice === "Connect to MindGraph Cloud") {
-    next = { ...saved, baseUrl: assertEvalBaseUrl(CLOUD_API, io.env), orgId: undefined,
-      apiKey: await browserSignIn(io.out, "https://mindgraph.cloud", io.env) };
+    const dashboard = io.env.MINDGRAPH_DASHBOARD_URL || "https://mindgraph.cloud";
+    const apiBaseUrl = io.env.MINDGRAPH_API_URL || CLOUD_API;
+    deviceRecord = await browserDeviceSignIn({
+      out: io.out,
+      dashboard,
+      apiBaseUrl,
+      env: io.env,
+    });
+    next = {
+      ...saved,
+      baseUrl: assertEvalBaseUrl(deviceRecord.baseUrl, io.env),
+      orgId: deviceRecord.orgId,
+      apiKey: deviceRecord.accessToken,
+    };
   } else if (choice === "Connect to a custom server") {
     const url = (await io.ask("Server URL (Enter to close): ")).trim();
     if (!url) return;
@@ -95,7 +108,20 @@ export async function setupConnection(io: DesktopIo, saved: Connection): Promise
       if ((await io.ask("Use the new connection for ALL previously enabled checkouts on this machine? [y/N] ")).trim().toLowerCase() !== "y") return;
     }
     checkConnection(io, saved);
-    saveHookEnv({ ...next, orgId: next.orgId ?? null }, mindgraphConfigDir(io.env).dir);
+    const dir = mindgraphConfigDir(io.env).dir;
+    if (deviceRecord) {
+      saveDeviceAuth(deviceRecord, io.env);
+      updateHookConfig(raw => {
+        delete raw.apiKey;
+        raw.baseUrl = next.baseUrl;
+        raw.agentId = next.agentId;
+        if (next.orgId) raw.orgId = next.orgId;
+        else delete raw.orgId;
+      }, { dir, env: io.env });
+    } else {
+      clearDeviceAuth(io.env);
+      saveHookEnv({ ...next, orgId: next.orgId ?? null }, dir);
+    }
   }
   io.out(printable(`Verified graph access at ${new URL(next.baseUrl).host} · ${next.orgId || "this connection's default organization"}`));
   return next;

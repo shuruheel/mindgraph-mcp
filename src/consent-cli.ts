@@ -1,3 +1,4 @@
+import { loadDeviceAuth } from "./device-auth.js";
 import { sessionConsent } from "./session-consent.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -634,7 +635,11 @@ export async function runOff(target: string | undefined, io: ConsentIo): Promise
   try {
     writeConsent(
       (store) => {
-        if (decision.state === "on" && (store.reconnectSiblings || store.autoRecognize) && decision.kind === "repo") {
+        if (
+          decision.state === "on" &&
+          decision.kind === "repo" &&
+          (store.reconnectSiblings || store.autoRecognize || Boolean(loadDeviceAuth(io.env)))
+        ) {
           store.reconnectExcluded = [...new Set([...(store.reconnectExcluded ?? []), decision.root])];
         }
         if (unlinked && store.autoRecognize) {
