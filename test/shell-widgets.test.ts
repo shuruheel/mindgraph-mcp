@@ -48,7 +48,7 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
   it("persists widget selections independently of notification preference", () => {
     expect(loadWidgetPreferences(env)).toEqual({
       v: 1,
-      enabledWidgets: ["blockers"],
+      enabledWidgets: ["blockers", "decisions", "lanes"],
       notifyBlockers: true,
     });
 
@@ -181,5 +181,48 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
     expect(active.text).toBe("MindGraph · 1 blocked");
     expect(active.activeBlockers).toBe(1);
     expect(active.pendingDecisions).toBe(2);
+  });
+
+  it("formatBarStatus lists what needs the person, most urgent first, with dashboard links only", () => {
+    const bar = formatBarStatus({
+      connected: true,
+      dashboardUrl: "https://mindgraph.cloud",
+      blockers: [
+        makeBlocker({ blocker_id: "p", lane_state: "suspended", question: "Paused one", thread_url: "/dashboard/projects/p?card=1" }),
+        makeBlocker({ blocker_id: "a", question: "Which  region?\u0007\nNow", thread_url: "/dashboard/projects/p?tab=board&card=2" }),
+        makeBlocker({ blocker_id: "r", work_state: "resolved", question: "Done" }),
+      ],
+      decisions: [
+        { prompt: "Approve the merge", decision_url: "https://evil.example/steal" },
+        { prompt: "x".repeat(200), decision_url: "javascript:alert(1)" },
+      ],
+      lanes: [
+        { name: "Billing", state: "active", blocker_count: 1, lane_url: "/dashboard/projects/p?lane=b" },
+        { name: "Docs", state: "suspended", lane_url: "//evil.example/x" },
+      ],
+    });
+    expect(bar.needsYou.map((item) => [item.kind, item.title, item.url])).toEqual([
+      ["blocker", "Which region? Now", "https://mindgraph.cloud/dashboard/projects/p?tab=board&card=2"],
+      ["decision", "Approve the merge", undefined],
+      ["decision", `${"x".repeat(89)}…`, undefined],
+      ["paused-blocker", "Paused one", "https://mindgraph.cloud/dashboard/projects/p?card=1"],
+    ]);
+    expect(bar.pendingDecisions).toBe(2);
+    expect(bar.lanes).toEqual([
+      { name: "Billing", state: "active", blockers: 1, url: "https://mindgraph.cloud/dashboard/projects/p?lane=b" },
+      { name: "Docs", state: "suspended", blockers: 0 },
+    ]);
+
+    const many = formatBarStatus({
+      connected: true,
+      dashboardUrl: "https://mindgraph.cloud",
+      blockers: Array.from({ length: 8 }, (_, i) => makeBlocker({ blocker_id: `b${i}`, question: `Q${i}` })),
+    });
+    expect(many.needsYou).toHaveLength(5);
+    expect(many.moreNeedsYou).toBe(3);
+
+    // Without a dashboard (a self-hosted server) nothing is linked.
+    expect(formatBarStatus({ connected: true, blockers: [makeBlocker({})] }).needsYou[0].url).toBeUndefined();
+    expect(formatBarStatus({ connected: false }).needsYou).toEqual([]);
   });
 });

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **"Needs you" in the bar panel.** The panel now lists the blockers and decisions waiting on you (up to five, most urgent first) and your lanes (up to four). Clicking a row opens its card on the MindGraph Cloud dashboard. `desktop bar-status --json` carries them as `needsYou`, `moreNeedsYou` and `lanes`; a link from the feed is kept only when it stays on the dashboard's own address. A self-hosted server has no work feed, so the panel looks the same there.
+
+### Changed
+
+- **Decisions and lanes are on by default.** The default widget selection was blockers only, so pending decisions never reached the bar. A saved selection (`desktop widgets`) is kept as it is.
+
 ## 0.36.0 (2026-11-29)
 
 ### Added
