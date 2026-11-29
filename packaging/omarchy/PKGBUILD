@@ -20,6 +20,8 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 mindgraph.desktop "$pkgdir/usr/share/applications/mindgraph.desktop"
   install -Dm644 mindgraph-shell.service "$pkgdir/usr/lib/systemd/user/mindgraph-shell.service"
+  install -Dm755 omarchy-memory-mindgraph "$pkgdir/usr/bin/omarchy-memory-mindgraph"
+  install -Dm644 50-mindgraph.jsonc "$pkgdir/usr/share/omarchy/menu.d/50-mindgraph.jsonc"
   # Omarchy loads third-party plugins only from ~/.config/omarchy/plugins;
   # `mindgraph-mcp desktop install-bar` copies this folder there per user.
   install -d "$pkgdir/usr/lib/mindgraph-mcp/omarchy-plugin"
