@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -100,6 +101,7 @@ export interface ShellFeedReset {
 export type ShellFeedResult = ShellSummarySnapshot | ShellFeedReset;
 
 export type ShellFeedFetcher = (cursor?: string) => Promise<ShellFeedResult>;
+export type ShellPresencePusher = (sessions: SessionPresenceRecord[]) => Promise<void>;
 export type BlockerNotifier = (alert: BlockerAlert) => void | Promise<void>;
 export type QuietModeCheck = () => boolean | Promise<boolean>;
 
@@ -160,12 +162,69 @@ export interface ShellDaemonState {
   pollingActive: boolean;
 }
 
+export interface SessionPresenceBinding {
+  objective_uid: string;
+  lane_id: string;
+  task_uid: string;
+  binding_mode: "auto_hook" | "explicit_user" | "suggested" | "unassigned";
+  binding_kind: "local_task" | "board_story_readonly" | "objective_only";
+}
+
+export interface SessionPresenceRecord {
+  session_key: string;
+  mindgraph_session_uid: string;
+  binding: SessionPresenceBinding;
+  harness: string;
+  host_label: string;
+  repo_id: string;
+  branch: string;
+  state: string;
+  alignment: "on_track" | "drifted" | "blocked" | "ready_to_close" | "unassigned";
+  drift_note: string;
+  needs_attention: string;
+  blocker: string;
+  goal_inferred: string;
+  last_done: string;
+  next_step: string;
+  summary: string;
+  details: string[];
+  ctx_used: number | null;
+  wk_left: number | null;
+  digest: string;
+  observed_at: number;
+}
+
+export interface ShellPresenceResponse {
+  connected: boolean;
+  updatedAt: string | null;
+  sessions: SessionPresenceRecord[];
+}
+
+export interface ShellPublishPresenceResult {
+  accepted: number;
+  updatedAt: string;
+  cloudSynced: boolean;
+  cloudError?: string;
+}
+
+export interface ShellWorkTargetsResponse {
+  connected: boolean;
+  syncedAt: string | null;
+  objectives: ObjectiveSummary[];
+  lanes: LaneSummary[];
+  tasks: TaskSummary[];
+  decisions: DecisionSummary[];
+}
+
 export type ShellRpcMethod =
   | "ping"
   | "get_summary"
   | "get_preferences"
   | "set_preferences"
   | "dismiss_blocker"
+  | "list_work_targets"
+  | "publish_session_presence"
+  | "get_session_presence"
   | "sync"
   | "disconnect";
 
@@ -196,6 +255,7 @@ export interface ShellDaemonOptions {
   env?: NodeJS.ProcessEnv;
   socketPath?: string;
   fetchFeed?: ShellFeedFetcher;
+  pushPresence?: ShellPresencePusher;
   notify?: BlockerNotifier;
   quietMode?: QuietModeCheck;
   pollIntervalMs?: number;
@@ -315,6 +375,79 @@ export class ShellFeedUnsupportedError extends Error {
 /** How long the daemon waits before asking a feed-less server again. */
 export const FEED_UNSUPPORTED_RECHECK_MS = 60 * 60_000;
 
+const VALID_BINDING_MODES = new Set(["auto_hook", "explicit_user", "suggested", "unassigned"]);
+const VALID_BINDING_KINDS = new Set(["local_task", "board_story_readonly", "objective_only"]);
+const VALID_ALIGNMENTS = new Set(["on_track", "drifted", "blocked", "ready_to_close", "unassigned"]);
+
+function boundedString(value: unknown, maxLen: number): string {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, " ").trim();
+  return cleaned.length <= maxLen ? cleaned : cleaned.slice(0, maxLen);
+}
+
+function boundedPercent(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (value < 0 || value > 100) return null;
+  return Math.round(value);
+}
+
+function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
+  if (!isRecord(raw)) return null;
+  const sessionKey = boundedString(raw.session_key, 128);
+  if (!sessionKey) return null;
+  const rawBinding = isRecord(raw.binding) ? raw.binding : {};
+  const modeStr = boundedString(rawBinding.binding_mode, 32);
+  const kindStr = boundedString(rawBinding.binding_kind, 32);
+  const alignStr = boundedString(raw.alignment, 32);
+  const detailsRaw = Array.isArray(raw.details) ? raw.details : [];
+  const details: string[] = [];
+  for (const item of detailsRaw.slice(0, 4)) {
+    const s = boundedString(item, 120);
+    if (s) details.push(s);
+  }
+  const observedAt =
+    typeof raw.observed_at === "number" && Number.isFinite(raw.observed_at) && raw.observed_at > 0
+      ? Math.floor(raw.observed_at)
+      : Math.floor(Date.now() / 1000);
+
+  // Explicitly construct allowlisted fields only (never carries raw `cwd` paths).
+  return {
+    session_key: sessionKey,
+    mindgraph_session_uid: boundedString(raw.mindgraph_session_uid, 96),
+    binding: {
+      objective_uid: boundedString(rawBinding.objective_uid, 96),
+      lane_id: boundedString(rawBinding.lane_id, 96),
+      task_uid: boundedString(rawBinding.task_uid, 96),
+      binding_mode: (VALID_BINDING_MODES.has(modeStr)
+        ? modeStr
+        : "unassigned") as SessionPresenceBinding["binding_mode"],
+      binding_kind: (VALID_BINDING_KINDS.has(kindStr)
+        ? kindStr
+        : "objective_only") as SessionPresenceBinding["binding_kind"],
+    },
+    harness: boundedString(raw.harness, 32),
+    host_label: boundedString(raw.host_label, 48),
+    repo_id: boundedString(raw.repo_id, 160),
+    branch: boundedString(raw.branch, 64),
+    state: boundedString(raw.state, 24) || "idle",
+    alignment: (VALID_ALIGNMENTS.has(alignStr)
+      ? alignStr
+      : "unassigned") as SessionPresenceRecord["alignment"],
+    drift_note: boundedString(raw.drift_note, 140),
+    needs_attention: boundedString(raw.needs_attention, 24) || "none",
+    blocker: boundedString(raw.blocker, 160),
+    goal_inferred: boundedString(raw.goal_inferred, 120),
+    last_done: boundedString(raw.last_done, 120),
+    next_step: boundedString(raw.next_step, 120),
+    summary: boundedString(raw.summary, 500),
+    details,
+    ctx_used: boundedPercent(raw.ctx_used),
+    wk_left: boundedPercent(raw.wk_left),
+    digest: boundedString(raw.digest, 32),
+    observed_at: observedAt,
+  };
+}
+
 async function defaultFetchFeed(
   env: NodeJS.ProcessEnv,
   cursor?: string,
@@ -358,6 +491,49 @@ async function defaultFetchFeed(
   }
   const payload = (await response.json()) as ShellFeedResult;
   return payload;
+}
+
+function clonePresenceRecords(sessions: SessionPresenceRecord[]): SessionPresenceRecord[] {
+  return sessions.map((s) => ({
+    ...s,
+    binding: { ...s.binding },
+    details: [...s.details],
+  }));
+}
+
+function hashPresencePayload(sessions: SessionPresenceRecord[]): string {
+  const normalized = sessions.map(({ observed_at: _observedAt, ...rest }) => rest);
+  return crypto.createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+}
+
+async function defaultPushPresence(
+  env: NodeJS.ProcessEnv,
+  sessions: SessionPresenceRecord[],
+): Promise<void> {
+  const auth = await getValidDesktopToken(env);
+  if (!auth) {
+    return;
+  }
+  const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
+  const url = new URL(`${base}/v1/work-dashboard/sessions`);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${auth.token}`,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (auth.orgId) {
+    headers["X-MindGraph-Org"] = auth.orgId;
+  }
+  const response = await fetch(url, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ sessions }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Session presence sync failed (HTTP ${response.status}).`);
+  }
 }
 
 async function isSocketAlive(sockPath: string): Promise<boolean> {
@@ -416,6 +592,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
   const fetchFeed: ShellFeedFetcher =
     opts.fetchFeed ?? ((cursor) => defaultFetchFeed(env, cursor));
+  const pushPresence: ShellPresencePusher =
+    opts.pushPresence ?? ((sessions) => defaultPushPresence(env, sessions));
   const notify: BlockerNotifier = opts.notify ?? defaultNotifyBlocker;
   const checkQuietMode: QuietModeCheck = opts.quietMode ?? (() => false);
   const readConnectionStatus =
@@ -428,6 +606,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let running = false;
   let disconnected = false;
   let snapshot: ShellSummarySnapshot | undefined;
+  let sessionPresence: SessionPresenceRecord[] = [];
+  let presenceUpdatedAt: string | null = null;
+  let lastPushedPresenceHash: string | null = null;
   let runtime: ShellRuntimeState = loadShellRuntimeState(env);
   let syncQueue: Promise<unknown> = Promise.resolve();
   // Which server said it has no work feed, and when to ask it again.
@@ -466,18 +647,38 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (!status.connected) {
       // Credentials were removed externally; clear cached in-memory snapshot immediately.
       snapshot = undefined;
+      sessionPresence = [];
+      presenceUpdatedAt = null;
+      lastPushedPresenceHash = null;
     }
     return status;
   }
 
   function clearOnDisconnect(): void {
+    const shouldClearUpstream =
+      !disconnected &&
+      lastPushedPresenceHash !== null &&
+      sessionPresence.length > 0 &&
+      readConnectionStatus().connected;
     disconnected = true;
     snapshot = undefined;
     feedUnsupported = undefined;
     feedAvailable = false;
+    sessionPresence = [];
+    presenceUpdatedAt = null;
+    lastPushedPresenceHash = null;
     stopPolling();
     clearShellRuntimeState(env);
     runtime = { v: 1, notifiedEpisodes: [], dismissedEpisodes: [] };
+    if (shouldClearUpstream) {
+      try {
+        void pushPresence([]).catch(() => {
+          // Best-effort upstream wipe; never block or fail local disconnect.
+        });
+      } catch {
+        // Best-effort upstream wipe; ignore synchronous errors.
+      }
+    }
   }
 
   function filterBlockersForConnection(
@@ -801,6 +1002,98 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               dismissedEpisodes: [...runtime.dismissedEpisodes],
             },
           };
+        }
+
+        case "list_work_targets": {
+          const status = currentConnection();
+          const result: ShellWorkTargetsResponse = !status.connected
+            ? {
+                connected: false,
+                syncedAt: null,
+                objectives: [],
+                lanes: [],
+                tasks: [],
+                decisions: [],
+              }
+            : {
+                connected: true,
+                syncedAt: snapshot?.syncedAt ?? null,
+                objectives: snapshot ? snapshot.objectives.map((item) => ({ ...item })) : [],
+                lanes: snapshot ? snapshot.lanes.map((item) => ({ ...item })) : [],
+                tasks: snapshot ? snapshot.tasks.map((item) => ({ ...item })) : [],
+                decisions: snapshot ? snapshot.decisions.map((item) => ({ ...item })) : [],
+              };
+          return { id, ok: true, result };
+        }
+
+        case "publish_session_presence": {
+          const status = currentConnection();
+          if (!status.connected) {
+            return {
+              id,
+              ok: false,
+              error: {
+                code: "not_connected",
+                message: "MindGraph is not connected; session presence was not stored.",
+              },
+            };
+          }
+          if (!Array.isArray(params.sessions)) {
+            return {
+              id,
+              ok: false,
+              error: {
+                code: "invalid_params",
+                message: "publish_session_presence requires a sessions array.",
+              },
+            };
+          }
+          const sanitized: SessionPresenceRecord[] = [];
+          for (const item of params.sessions.slice(0, 64)) {
+            const rec = sanitizeSessionPresence(item);
+            if (rec) sanitized.push(rec);
+          }
+          const updatedAt = new Date().toISOString();
+          sessionPresence = sanitized;
+          presenceUpdatedAt = updatedAt;
+
+          const payloadHash = hashPresencePayload(sanitized);
+          let cloudSynced = true;
+          let cloudError: string | undefined;
+
+          if (payloadHash !== lastPushedPresenceHash) {
+            try {
+              await pushPresence(clonePresenceRecords(sanitized));
+              if (!disconnected) {
+                lastPushedPresenceHash = payloadHash;
+              }
+            } catch (error) {
+              cloudSynced = false;
+              cloudError =
+                boundedString(error instanceof Error ? error.message : String(error), 200) ||
+                "Upstream presence sync failed.";
+            }
+          }
+
+          const result: ShellPublishPresenceResult = {
+            accepted: sanitized.length,
+            updatedAt,
+            cloudSynced,
+            ...(cloudError ? { cloudError } : {}),
+          };
+          return { id, ok: true, result };
+        }
+
+        case "get_session_presence": {
+          const status = currentConnection();
+          const result: ShellPresenceResponse = !status.connected
+            ? { connected: false, updatedAt: null, sessions: [] }
+            : {
+                connected: true,
+                updatedAt: presenceUpdatedAt,
+                sessions: clonePresenceRecords(sessionPresence),
+              };
+          return { id, ok: true, result };
         }
 
         case "sync": {
