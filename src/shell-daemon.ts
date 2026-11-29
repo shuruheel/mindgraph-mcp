@@ -10,7 +10,7 @@ import {
   type DesktopConnectionStatus,
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
-import { mindgraphDataDir, mindgraphRuntimeDir } from "./hook-env.js";
+import { mindgraphConfigDir, mindgraphRuntimeDir } from "./hook-env.js";
 import {
   WIDGET_KINDS,
   blockerEpisodeKey,
@@ -476,27 +476,53 @@ export const PRESENCE_KEEPALIVE_MS = 60_000;
 
 const DEVICE_FILENAME = "device.json";
 const DEVICE_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+const SAFE_PATH_SEGMENT_RE = /^[a-zA-Z0-9._:@-]{1,128}$/;
 
 function sanitizeDeviceIdValue(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("..") || !DEVICE_ID_RE.test(trimmed)) return null;
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    !DEVICE_ID_RE.test(trimmed)
+  ) {
+    return null;
+  }
   return trimmed;
 }
 
+function sanitizePathSegmentId(raw: unknown, maxLen = 128): string {
+  const cleaned = boundedString(raw, maxLen);
+  if (
+    !cleaned ||
+    cleaned === "." ||
+    cleaned === ".." ||
+    cleaned.includes("..") ||
+    cleaned.includes("/") ||
+    cleaned.includes("\\") ||
+    !SAFE_PATH_SEGMENT_RE.test(cleaned)
+  ) {
+    return "";
+  }
+  return cleaned;
+}
+
 export function deviceIdentityPath(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(mindgraphDataDir(env), DEVICE_FILENAME);
+  return path.join(mindgraphConfigDir(env).dir, DEVICE_FILENAME);
 }
 
 /**
  * Loads or generates a stable local device identity persisted at
  * `~/.mindgraph/device.json` (mode `0600`). Allows `MINDGRAPH_DEVICE_ID`
- * override when valid.
+ * override when valid. Refuses to follow symlinks.
  */
 export function loadOrCreateDeviceIdentity(
   env: NodeJS.ProcessEnv = process.env,
 ): LocalDeviceIdentity {
-  const hostRaw = (os.hostname() || "desktop").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 32) || "desktop";
+  const hostRaw =
+    (os.hostname() || "desktop").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 32) || "desktop";
   const envOverride = sanitizeDeviceIdValue(env.MINDGRAPH_DEVICE_ID);
   if (envOverride) {
     return {
@@ -507,42 +533,75 @@ export function loadOrCreateDeviceIdentity(
   }
 
   const filePath = deviceIdentityPath(env);
+  let targetIsSymlink = false;
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
-    const existingId = sanitizeDeviceIdValue(parsed.device_id);
-    if (existingId) {
-      return {
-        device_id: existingId,
-        display_name: boundedString(parsed.display_name, 64) || hostRaw,
-        platform: boundedString(parsed.platform, 32) || process.platform,
-      };
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      targetIsSymlink = true;
+    } else if (st.isFile()) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+      const existingId = sanitizeDeviceIdValue(parsed.device_id);
+      if (existingId) {
+        return {
+          device_id: existingId,
+          display_name: boundedString(parsed.display_name, 64) || hostRaw,
+          platform: boundedString(parsed.platform, 32) || process.platform,
+        };
+      }
     }
   } catch {
     // File missing or corrupt — generate fresh stable identity below.
   }
 
   const suffix = crypto.randomBytes(4).toString("hex");
-  const slug = hostRaw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "device";
+  const slug =
+    hostRaw
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "device";
   const identity: LocalDeviceIdentity = {
     device_id: `${slug}-${suffix}`,
     display_name: hostRaw,
     platform: process.platform,
   };
 
+  if (targetIsSymlink) {
+    // Never follow or overwrite a planted symlink at device.json.
+    return identity;
+  }
+
+  let tmp: string | undefined;
   try {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    // Re-check symlink before creating temp file / renaming.
+    try {
+      if (fs.lstatSync(filePath).isSymbolicLink()) {
+        return identity;
+      }
+    } catch {
+      // ENOENT is expected on first run.
+    }
+    tmp = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     const fd = fs.openSync(tmp, "wx", 0o600);
     try {
-      fs.writeSync(fd, `${JSON.stringify(identity, null, 2)}\n`);
+      fs.writeFileSync(fd, `${JSON.stringify(identity, null, 2)}\n`, "utf8");
+      fs.fchmodSync(fd, 0o600);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
     fs.renameSync(tmp, filePath);
-    fs.chmodSync(filePath, 0o600);
+    tmp = undefined;
   } catch {
+    if (tmp) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
     // Best-effort persistence (e.g., read-only filesystem); still return generated identity.
   }
 
@@ -604,20 +663,31 @@ function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
       ? Math.floor(raw.observed_at)
       : Math.floor(Date.now() / 1000);
 
+  const objUid = boundedString(rawBinding.objective_uid, 96);
+  const laneId = boundedString(rawBinding.lane_id, 96);
+  const taskUid = boundedString(rawBinding.task_uid, 96);
+  const defaultBindingKind: SessionPresenceBinding["binding_kind"] = taskUid
+    ? "ticket_observing"
+    : laneId
+      ? "theme_lane"
+      : objUid
+        ? "objective_only"
+        : "unassigned";
+
   // Explicitly construct allowlisted fields only (never carries raw `cwd` paths).
   return {
     session_key: sessionKey,
     mindgraph_session_uid: boundedString(raw.mindgraph_session_uid, 96),
     binding: {
-      objective_uid: boundedString(rawBinding.objective_uid, 96),
-      lane_id: boundedString(rawBinding.lane_id, 96),
-      task_uid: boundedString(rawBinding.task_uid, 96),
+      objective_uid: objUid,
+      lane_id: laneId,
+      task_uid: taskUid,
       binding_mode: (VALID_BINDING_MODES.has(modeStr)
         ? modeStr
         : "unassigned") as SessionPresenceBinding["binding_mode"],
       binding_kind: (VALID_BINDING_KINDS.has(kindStr)
         ? kindStr
-        : "objective_only") as SessionPresenceBinding["binding_kind"],
+        : defaultBindingKind) as SessionPresenceBinding["binding_kind"],
     },
     harness: boundedString(raw.harness, 32),
     host_label: boundedString(raw.host_label, 48),
@@ -705,6 +775,16 @@ function hashPresencePayload(sessions: SessionPresenceRecord[]): string {
   return crypto.createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
 }
 
+class ShellRpcStatusError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ShellRpcStatusError";
+  }
+}
+
 async function defaultPushPresence(
   env: NodeJS.ProcessEnv,
   sessions: SessionPresenceRecord[],
@@ -712,7 +792,7 @@ async function defaultPushPresence(
 ): Promise<void> {
   const auth = await getValidDesktopToken(env);
   if (!auth) {
-    return;
+    throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
   }
   const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
   const headers: Record<string, string> = {
@@ -761,13 +841,35 @@ async function defaultPushPresence(
   throw new Error(`Session presence sync failed (HTTP ${deviceResp.status}).`);
 }
 
-function stripCwdFromObject(value: unknown): Record<string, unknown> {
-  if (!isRecord(value)) return {};
+const SENSITIVE_PATH_KEYS = new Set([
+  "cwd",
+  "working_dir",
+  "workingdir",
+  "home_dir",
+  "homedir",
+  "work_dir",
+  "workdir",
+  "repo_path",
+  "repopath",
+]);
+
+function stripSensitiveValue(value: unknown, depth = 0): unknown {
+  if (depth > 16) return null;
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSensitiveValue(item, depth + 1));
+  }
+  if (isRecord(value)) {
+    return stripCwdFromObject(value, depth + 1);
+  }
+  return value;
+}
+
+function stripCwdFromObject(value: unknown, depth = 0): Record<string, unknown> {
+  if (!isRecord(value) || depth > 16) return {};
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
-    const lower = k.toLowerCase();
-    if (lower === "cwd" || lower === "working_dir" || lower === "home_dir") continue;
-    out[k] = isRecord(v) ? stripCwdFromObject(v) : v;
+    if (SENSITIVE_PATH_KEYS.has(k.toLowerCase())) continue;
+    out[k] = stripSensitiveValue(v, depth + 1);
   }
   return out;
 }
@@ -780,7 +882,7 @@ async function authedCloudJsonRequest(
 ): Promise<{ status: number; data: Record<string, unknown> }> {
   const auth = await getValidDesktopToken(env);
   if (!auth) {
-    throw new Error("MindGraph is not connected.");
+    throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
   }
   const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
   const headers: Record<string, string> = {
@@ -830,16 +932,18 @@ async function defaultBindSessionTarget(
     },
   );
   if (status === 409) {
-    return { conflict: true, status, ...data };
+    return { ...data, conflict: true, status };
   }
   if (status < 200 || status >= 300) {
-    throw new Error(
+    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
+    throw new ShellRpcStatusError(
+      code,
       typeof data.error === "string"
         ? data.error
         : `Session binding update failed (HTTP ${status}).`,
     );
   }
-  return { conflict: false, ...data };
+  return { ...data, conflict: false };
 }
 
 async function defaultEnqueueSessionCommand(
@@ -862,7 +966,9 @@ async function defaultEnqueueSessionCommand(
     },
   );
   if (status < 200 || status >= 300) {
-    throw new Error(
+    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
+    throw new ShellRpcStatusError(
+      code,
       typeof data.error === "string" ? data.error : `Enqueue command failed (HTTP ${status}).`,
     );
   }
@@ -884,11 +990,13 @@ async function defaultPollDeviceCommands(
     "GET",
     `/v1/work-dashboard/devices/${encodeURIComponent(device.device_id)}/commands${qs}`,
   );
-  if (status === 404) {
+  if (status === 404 || status === 405 || status === 501) {
     return { device_id: device.device_id, commands: [], expired_count: 0 };
   }
   if (status < 200 || status >= 300) {
-    throw new Error(
+    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
+    throw new ShellRpcStatusError(
+      code,
       typeof data.error === "string" ? data.error : `Poll device commands failed (HTTP ${status}).`,
     );
   }
@@ -914,7 +1022,9 @@ async function defaultAckDeviceCommand(
     },
   );
   if (status < 200 || status >= 300) {
-    throw new Error(
+    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
+    throw new ShellRpcStatusError(
+      code,
       typeof data.error === "string" ? data.error : `Ack device command failed (HTTP ${status}).`,
     );
   }
@@ -936,7 +1046,9 @@ async function defaultPromoteSessionTicket(
     },
   );
   if (status < 200 || status >= 300) {
-    throw new Error(
+    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
+    throw new ShellRpcStatusError(
+      code,
       typeof data.error === "string" ? data.error : `Promote ticket failed (HTTP ${status}).`,
     );
   }
@@ -1035,6 +1147,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let cachedDeviceCommands: ExecutionCommandRecord[] = [];
   let runtime: ShellRuntimeState = loadShellRuntimeState(env);
   let syncQueue: Promise<unknown> = Promise.resolve();
+  let presenceQueue: Promise<void> = Promise.resolve();
+  let presencePushInFlight = false;
   // Which server said it has no work feed, and when to ask it again.
   let feedUnsupported: { baseUrl: string | undefined; recheckAt: number } | undefined;
   let feedAvailable = false;
@@ -1075,6 +1189,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       presenceUpdatedAt = null;
       lastPushedPresenceHash = null;
       lastPushedPresenceAtMs = 0;
+      cachedDeviceCommands = [];
     }
     return status;
   }
@@ -1082,8 +1197,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   function clearOnDisconnect(): void {
     const shouldClearUpstream =
       !disconnected &&
-      lastPushedPresenceHash !== null &&
-      sessionPresence.length > 0 &&
+      (presencePushInFlight || (lastPushedPresenceHash !== null && sessionPresence.length > 0)) &&
       readConnectionStatus().connected;
     disconnected = true;
     snapshot = undefined;
@@ -1098,13 +1212,15 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     clearShellRuntimeState(env);
     runtime = { v: 1, notifiedEpisodes: [], dismissedEpisodes: [] };
     if (shouldClearUpstream) {
-      try {
-        void pushPresence([]).catch(() => {
-          // Best-effort upstream wipe; never block or fail local disconnect.
+      presenceQueue = presenceQueue
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            await pushPresence([]);
+          } catch {
+            // Best-effort upstream wipe; never block or fail local disconnect.
+          }
         });
-      } catch {
-        // Best-effort upstream wipe; ignore synchronous errors.
-      }
     }
   }
 
@@ -1491,23 +1607,36 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           let cloudSynced = true;
           let cloudError: string | undefined;
 
-          const leaseKeepaliveDue =
-            sanitized.length > 0 && nowMs - lastPushedPresenceAtMs >= PRESENCE_KEEPALIVE_MS;
-
-          if (payloadHash !== lastPushedPresenceHash || leaseKeepaliveDue) {
-            try {
-              await pushPresence(clonePresenceRecords(sanitized));
-              if (!disconnected) {
-                lastPushedPresenceHash = payloadHash;
-                lastPushedPresenceAtMs = nowMs;
+          const pushTask = presenceQueue
+            .catch(() => undefined)
+            .then(async () => {
+              if (disconnected) {
+                cloudSynced = false;
+                cloudError = "MindGraph disconnected during presence sync.";
+                return;
               }
-            } catch (error) {
-              cloudSynced = false;
-              cloudError =
-                boundedString(error instanceof Error ? error.message : String(error), 200) ||
-                "Upstream presence sync failed.";
-            }
-          }
+              const leaseKeepaliveDue =
+                sanitized.length > 0 && nowMs - lastPushedPresenceAtMs >= PRESENCE_KEEPALIVE_MS;
+              if (payloadHash !== lastPushedPresenceHash || leaseKeepaliveDue) {
+                presencePushInFlight = true;
+                try {
+                  await pushPresence(clonePresenceRecords(sanitized));
+                  if (!disconnected) {
+                    lastPushedPresenceHash = payloadHash;
+                    lastPushedPresenceAtMs = nowMs;
+                  }
+                } catch (error) {
+                  cloudSynced = false;
+                  cloudError =
+                    boundedString(error instanceof Error ? error.message : String(error), 200) ||
+                    "Upstream presence sync failed.";
+                } finally {
+                  presencePushInFlight = false;
+                }
+              }
+            });
+          presenceQueue = pushTask;
+          await pushTask;
 
           const result: ShellPublishPresenceResult = {
             accepted: sanitized.length,
@@ -1539,18 +1668,19 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
         case "bind_session_target": {
           const status = currentConnection();
-          if (!status.connected) {
+          if (!status.connected || status.authMode === "loopback") {
             return {
               id,
               ok: false,
               error: { code: "not_connected", message: "MindGraph is not connected." },
             };
           }
-          const sessionId = boundedString(params.session_id, 128);
+          const sessionId = sanitizePathSegmentId(params.session_id, 128);
           const expectedVersion =
             typeof params.expected_binding_version === "number" &&
-            Number.isFinite(params.expected_binding_version)
-              ? Math.floor(params.expected_binding_version)
+            Number.isInteger(params.expected_binding_version) &&
+            params.expected_binding_version >= 1
+              ? params.expected_binding_version
               : NaN;
           if (!sessionId || !Number.isFinite(expectedVersion)) {
             return {
@@ -1558,7 +1688,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               ok: false,
               error: {
                 code: "invalid_params",
-                message: "bind_session_target requires session_id and expected_binding_version.",
+                message:
+                  "bind_session_target requires valid session_id and positive integer expected_binding_version.",
               },
             };
           }
@@ -1590,14 +1721,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
         case "enqueue_session_command": {
           const status = currentConnection();
-          if (!status.connected) {
+          if (!status.connected || status.authMode === "loopback") {
             return {
               id,
               ok: false,
               error: { code: "not_connected", message: "MindGraph is not connected." },
             };
           }
-          const sessionId = boundedString(params.session_id, 128);
+          const sessionId = sanitizePathSegmentId(params.session_id, 128);
           const commandType = boundedString(params.command_type, 32);
           const idempotencyKey =
             boundedString(params.idempotency_key, 128) || `cmd-${crypto.randomUUID()}`;
@@ -1611,7 +1742,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               error: {
                 code: "invalid_params",
                 message:
-                  "enqueue_session_command requires session_id and valid command_type.",
+                  "enqueue_session_command requires valid session_id and valid command_type.",
               },
             };
           }
@@ -1621,14 +1752,17 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
             payload: stripCwdFromObject(params.payload ?? {}),
             idempotency_key: idempotencyKey,
             expires_in_seconds:
-              typeof params.expires_in_seconds === "number" ? params.expires_in_seconds : undefined,
+              typeof params.expires_in_seconds === "number" &&
+              Number.isFinite(params.expires_in_seconds)
+                ? params.expires_in_seconds
+                : undefined,
           });
           return { id, ok: true, result };
         }
 
         case "poll_device_commands": {
           const status = currentConnection();
-          if (!status.connected) {
+          if (!status.connected || status.authMode === "loopback") {
             return {
               id,
               ok: true,
@@ -1641,9 +1775,19 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
             };
           }
           const polled = await pollDeviceCommands(Boolean(params.include_recent));
-          if (!disconnected) {
-            cachedDeviceCommands = polled.commands.map((c) => ({ ...c }));
+          if (disconnected) {
+            return {
+              id,
+              ok: true,
+              result: {
+                connected: false,
+                device_id: deviceIdentity.device_id,
+                commands: [],
+                expired_count: 0,
+              },
+            };
           }
+          cachedDeviceCommands = polled.commands.map((c) => ({ ...c }));
           return {
             id,
             ok: true,
@@ -1658,14 +1802,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
         case "ack_device_command": {
           const status = currentConnection();
-          if (!status.connected) {
+          if (!status.connected || status.authMode === "loopback") {
             return {
               id,
               ok: false,
               error: { code: "not_connected", message: "MindGraph is not connected." },
             };
           }
-          const commandId = boundedString(params.command_id, 128);
+          const commandId = sanitizePathSegmentId(params.command_id, 128);
           const ackStatus = boundedString(params.status, 32);
           if (
             !commandId ||
@@ -1676,7 +1820,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               ok: false,
               error: {
                 code: "invalid_params",
-                message: "ack_device_command requires command_id and valid status.",
+                message: "ack_device_command requires valid command_id and valid status.",
               },
             };
           }
@@ -1691,14 +1835,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
         case "promote_session_to_ticket": {
           const status = currentConnection();
-          if (!status.connected) {
+          if (!status.connected || status.authMode === "loopback") {
             return {
               id,
               ok: false,
               error: { code: "not_connected", message: "MindGraph is not connected." },
             };
           }
-          const sessionId = boundedString(params.session_id, 128);
+          const sessionId = sanitizePathSegmentId(params.session_id, 128);
           const projectUid = boundedString(params.project_uid, 96);
           if (!sessionId || !projectUid) {
             return {
@@ -1706,16 +1850,21 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               ok: false,
               error: {
                 code: "invalid_params",
-                message: "promote_session_to_ticket requires session_id and project_uid.",
+                message: "promote_session_to_ticket requires valid session_id and project_uid.",
               },
             };
           }
           const result = await promoteSessionTicket({
             session_id: sessionId,
             project_uid: projectUid,
-            title: typeof params.title === "string" ? boundedString(params.title, 160) : undefined,
+            title:
+              typeof params.title === "string"
+                ? boundedString(params.title, 160) || undefined
+                : undefined,
             lane_id:
-              typeof params.lane_id === "string" ? boundedString(params.lane_id, 96) : undefined,
+              typeof params.lane_id === "string"
+                ? boundedString(params.lane_id, 96) || undefined
+                : undefined,
           });
           return { id, ok: true, result };
         }
@@ -1741,12 +1890,24 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           };
       }
     } catch (error) {
+      if (error instanceof ShellRpcStatusError) {
+        return {
+          id,
+          ok: false,
+          error: {
+            code: error.code,
+            message: boundedString(error.message, 240) || "Request failed.",
+          },
+        };
+      }
       return {
         id,
         ok: false,
         error: {
           code: "internal_error",
-          message: error instanceof Error ? error.message : String(error),
+          message:
+            boundedString(error instanceof Error ? error.message : String(error), 240) ||
+            "Internal error.",
         },
       };
     }

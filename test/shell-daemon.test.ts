@@ -1323,21 +1323,35 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       if (!okBind.ok) throw new Error("expected ok");
       expect(okBind.result.conflict).toBe(false);
 
-      // 3. Enqueue steer command strips cwd and defaults TTL to 600s.
+      // 3. Enqueue steer command strips cwd recursively (including inside arrays) and defaults TTL to 600s.
       const enqRes = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
         id: "p2-cmd-1",
         method: "enqueue_session_command",
         params: {
           session_id: "sophia:claude:s1",
           command_type: "steer",
-          payload: { prompt: "Focus on unit tests", cwd: "/home/secret/path" },
+          payload: {
+            prompt: "Focus on unit tests",
+            cwd: "/home/secret/path",
+            steps: [{ name: "test", cwd: "/home/nested/secret", workingDir: "/tmp/x" }],
+          },
           idempotency_key: "idem-p2-1",
         },
       });
       expect(enqRes.ok).toBe(true);
       const enqReq = requests.find((r) => r.method === "POST" && r.url.endsWith("/commands"));
       expect(enqReq?.body?.expires_in_seconds).toBe(600);
-      expect("cwd" in ((enqReq?.body?.payload as Record<string, unknown>) ?? {})).toBe(false);
+      expect(JSON.stringify(enqReq?.body?.payload ?? {})).not.toContain("secret");
+      expect(JSON.stringify(enqReq?.body?.payload ?? {})).not.toContain("workingDir");
+
+      // Dot-segment path traversal on session_id is rejected with invalid_params.
+      const badSid = await queryShellDaemon<Record<string, unknown>>(daemon.socketPath, {
+        id: "p2-bad-sid",
+        method: "bind_session_target",
+        params: { session_id: "..", expected_binding_version: 1 },
+      });
+      expect(badSid.ok).toBe(false);
+      if (!badSid.ok) expect(badSid.error.code).toBe("invalid_params");
 
       // 4. Poll + Ack device command.
       const pollRes = await queryShellDaemon<{ commands: Array<{ command_id: string }> }>(
