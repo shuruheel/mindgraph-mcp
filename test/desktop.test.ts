@@ -3,7 +3,7 @@ import path from "node:path";
 import { parse } from "jsonc-parser";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runOff, runOn, type ConsentIo } from "../src/consent-cli.js";
-import { runDesktop } from "../src/desktop.js";
+import { isCloudApiUrl, runDesktop } from "../src/desktop.js";
 import { configureSelectedAgents, selectCodingApps } from "../src/desktop-agent.js";
 import { sessionConsent } from "../src/session-consent.js";
 import { loadConsentStore, writeConsent } from "../src/consent.js";
@@ -405,4 +405,13 @@ it("manages desktop widgets and blocker notification muting via CLI flags withou
     enabledWidgets: ["objectives", "lanes"],
     notifyBlockers: true,
   });
+});
+
+it("tells cloud API hosts apart from self-hosted servers", () => {
+  expect(isCloudApiUrl("https://api.mindgraph.cloud")).toBe(true);
+  expect(isCloudApiUrl("https://mindgraph.cloud/")).toBe(true);
+  expect(isCloudApiUrl(undefined)).toBe(true);
+  expect(isCloudApiUrl("http://127.0.0.1:18790")).toBe(false);
+  expect(isCloudApiUrl("https://mindgraph.example.org")).toBe(false);
+  expect(isCloudApiUrl("https://mindgraph.cloud.example.org")).toBe(false);
 });

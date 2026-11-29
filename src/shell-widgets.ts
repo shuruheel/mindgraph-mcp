@@ -248,6 +248,8 @@ export function formatBarStatus(opts: {
   blockers?: BlockerSummary[];
   decisionsCount?: number;
   lanesCount?: number;
+  /** The connected server has no work feed, as with a self-hosted server. */
+  feedUnsupported?: boolean;
 }): OmarchyBarStatus {
   if (!opts.connected) {
     return {
@@ -295,8 +297,9 @@ export function formatBarStatus(opts: {
   }
   return {
     text: "MindGraph",
-    tooltip:
-      pausedBlockers.length > 0
+    tooltip: opts.feedUnsupported
+      ? "Connected · memory only. Lanes, blockers and decisions need MindGraph Cloud."
+      : pausedBlockers.length > 0
         ? `Connected · ${pausedBlockers.length} blocker(s) in paused lane(s).`
         : `Connected · ${opts.lanesCount ?? 0} lane(s) active.`,
     class: "idle",

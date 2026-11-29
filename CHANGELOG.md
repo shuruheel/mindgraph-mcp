@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Self-hosted servers on the Omarchy desktop.** The standalone `mindgraph-server` serves memory but not the work dashboard, ontology tools or repository recognition, which only MindGraph Cloud runs.
+  - The shell daemon now treats a 404, 405 or 501 from `/v1/work-dashboard/feed` as "this server has no work feed". It asks again after an hour (or at once if the connection changes), instead of failing every poll. `get_summary` reports `feed: "unsupported"`, and the bar tooltip says the connection is memory only.
+  - A loopback server connected without an API key no longer fails the feed sync with "MindGraph is not connected".
+  - `desktop dashboard` no longer opens `mindgraph.cloud` when the desktop uses another server; it says the dashboard is part of MindGraph Cloud.
+  - A 404 from `/v1/ontology/tools` counts as an empty manifest for the usual five minutes rather than a failure retried every cooldown. A server that has already served a manifest still keeps it through failures.
+
 ## 0.35.0 (2026-11-29)
 
 Completes Tier 1 Omarchy desktop integration — PKCE device sign-in, zero-touch Git repository-to-Space recognition, multi-app/multi-account onboarding (`codex`, `claude`, `agy`, `opencode`), background shell widget daemon, and native Quickshell bar plugin — alongside Work Dashboard Story Revision v1 contract and write fencing.

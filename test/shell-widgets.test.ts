@@ -144,6 +144,14 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
     expect(loadShellRuntimeState(env).dismissedEpisodes).toEqual([]);
   });
 
+  it("formatBarStatus says when the server has no work feed", () => {
+    const bar = formatBarStatus({ connected: true, feedUnsupported: true });
+    expect(bar.class).toBe("idle");
+    expect(bar.connected).toBe(true);
+    expect(bar.tooltip).toContain("memory only");
+    expect(formatBarStatus({ connected: true }).tooltip).toBe("Connected · 0 lane(s) active.");
+  });
+
   it("formatBarStatus produces Waybar/omarchy-shell payloads without inflating paused-lane blockers", () => {
     expect(formatBarStatus({ connected: false }).class).toBe("signed-out");
 

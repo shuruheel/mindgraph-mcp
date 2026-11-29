@@ -124,7 +124,11 @@ export interface ShellSummaryResponse {
   dismissedEpisodes: string[];
   widgets: ShellSummaryWidgets;
   counts: Record<WidgetKind, number>;
+  /** `unsupported` when the connected server has no work feed (a self-hosted server). */
+  feed: ShellFeedSupport;
 }
+
+export type ShellFeedSupport = "unknown" | "available" | "unsupported";
 
 export interface ShellPingResponse {
   connected: boolean;
@@ -141,6 +145,7 @@ export interface ShellSyncResult {
   syncedAt: string | null;
   alertsDelivered: number;
   openBlockers: number;
+  feed?: ShellFeedSupport;
 }
 
 export interface ShellDaemonState {
@@ -296,25 +301,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * The connected server has no work feed. The standalone `mindgraph-server`
+ * serves memory but not the work dashboard, which only MindGraph Cloud runs.
+ */
+export class ShellFeedUnsupportedError extends Error {
+  constructor(status: number) {
+    super(`This MindGraph server has no work feed (HTTP ${status}).`);
+    this.name = "ShellFeedUnsupportedError";
+  }
+}
+
+/** How long the daemon waits before asking a feed-less server again. */
+export const FEED_UNSUPPORTED_RECHECK_MS = 60 * 60_000;
+
 async function defaultFetchFeed(
   env: NodeJS.ProcessEnv,
   cursor?: string,
 ): Promise<ShellFeedResult> {
   const auth = await getValidDesktopToken(env);
-  if (!auth) {
+  // A loopback server may run without an API key; it is still connected.
+  const status = auth ? undefined : desktopConnectionStatus(env);
+  const baseUrl = auth?.baseUrl ?? (status?.authMode === "loopback" ? status.baseUrl : undefined);
+  if (!baseUrl) {
     throw new Error("MindGraph is not connected.");
   }
-  const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
+  const base = assertEvalBaseUrl(baseUrl, env).replace(/\/+$/, "");
   const url = new URL(`${base}/v1/work-dashboard/feed`);
   if (cursor) {
     url.searchParams.set("cursor", cursor);
   }
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${auth.token}`,
     Accept: "application/json",
   };
-  if (auth.orgId) {
-    headers["X-MindGraph-Org"] = auth.orgId;
+  if (auth) {
+    headers.Authorization = `Bearer ${auth.token}`;
+  }
+  const orgId = auth?.orgId ?? status?.orgId;
+  if (orgId) {
+    headers["X-MindGraph-Org"] = orgId;
   }
   const response = await fetch(url, {
     method: "GET",
@@ -324,6 +349,9 @@ async function defaultFetchFeed(
   });
   if (response.status === 410) {
     return { reset: true };
+  }
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
+    throw new ShellFeedUnsupportedError(response.status);
   }
   if (!response.ok) {
     throw new Error(`Shell feed sync failed (HTTP ${response.status}).`);
@@ -402,6 +430,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let snapshot: ShellSummarySnapshot | undefined;
   let runtime: ShellRuntimeState = loadShellRuntimeState(env);
   let syncQueue: Promise<unknown> = Promise.resolve();
+  // Which server said it has no work feed, and when to ask it again.
+  let feedUnsupported: { baseUrl: string | undefined; recheckAt: number } | undefined;
+  let feedAvailable = false;
+
+  function feedSupport(status: DesktopConnectionStatus): ShellFeedSupport {
+    if (feedUnsupported && feedUnsupported.baseUrl === status.baseUrl) return "unsupported";
+    return feedAvailable ? "available" : "unknown";
+  }
 
   function stopPolling(): void {
     if (pollTimer) {
@@ -437,6 +473,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   function clearOnDisconnect(): void {
     disconnected = true;
     snapshot = undefined;
+    feedUnsupported = undefined;
+    feedAvailable = false;
     stopPolling();
     clearShellRuntimeState(env);
     runtime = { v: 1, notifiedEpisodes: [], dismissedEpisodes: [] };
@@ -470,6 +508,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         dismissedEpisodes: [],
         widgets: emptyWidgets(),
         counts: emptyCounts(),
+        feed: "unknown",
       };
     }
 
@@ -519,6 +558,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       dismissedEpisodes: [...runtime.dismissedEpisodes],
       widgets,
       counts,
+      feed: feedSupport(status),
     };
   }
 
@@ -541,8 +581,40 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     runtime = loadShellRuntimeState(env);
     const previousCursor = snapshot?.cursor ?? runtime.cursor;
 
+    const unsupportedResult: ShellSyncResult = {
+      synced: false,
+      connected: true,
+      resynced: false,
+      cursor: null,
+      syncedAt: null,
+      alertsDelivered: 0,
+      openBlockers: 0,
+      feed: "unsupported",
+    };
+    if (
+      feedUnsupported &&
+      feedUnsupported.baseUrl === liveStatus.baseUrl &&
+      Date.now() < feedUnsupported.recheckAt
+    ) {
+      return unsupportedResult;
+    }
+
     let resynced = false;
-    let feedResult = await fetchFeed(previousCursor);
+    let feedResult: ShellFeedResult;
+    try {
+      feedResult = await fetchFeed(previousCursor);
+    } catch (error) {
+      if (!(error instanceof ShellFeedUnsupportedError)) throw error;
+      feedUnsupported = {
+        baseUrl: liveStatus.baseUrl,
+        recheckAt: Date.now() + FEED_UNSUPPORTED_RECHECK_MS,
+      };
+      feedAvailable = false;
+      snapshot = undefined;
+      return unsupportedResult;
+    }
+    feedUnsupported = undefined;
+    feedAvailable = true;
     let nextSnapshot: ShellSummarySnapshot;
 
     if (isFeedReset(feedResult)) {
@@ -614,6 +686,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       syncedAt: nextSnapshot.syncedAt,
       alertsDelivered: evaluation.alerts.length,
       openBlockers: evaluation.openBlockers.length,
+      feed: "available",
     };
   }
 
