@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,8 +14,10 @@ import {
   ShellFeedUnsupportedError,
   queryShellDaemon,
   shellSocketPath,
+  type SessionPresenceRecord,
   type ShellDaemon,
   type ShellPingResponse,
+  type ShellPublishPresenceResult,
   type ShellSummaryResponse,
   type ShellSummarySnapshot,
   type ShellSyncResult,
@@ -773,5 +776,356 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     if (!afterDisc.ok) throw new Error("expected ok");
     expect(afterDisc.result.connected).toBe(false);
     expect(afterDisc.result.sessions).toEqual([]);
+  });
+
+  it("forwards sanitized session presence upstream, deduplicates unchanged payloads, and pushes on change", async () => {
+    saveDeviceAuth(makeDeviceAuth(), env);
+    const pushedPayloads: SessionPresenceRecord[][] = [];
+
+    const daemon = track(
+      createShellDaemon({
+        env,
+        notify: () => {},
+        fetchFeed: async () => makeFullSnapshot(),
+        pushPresence: async (sessions) => {
+          pushedPayloads.push(sessions);
+        },
+      }),
+    );
+
+    await daemon.start();
+
+    const baseSession = {
+      session_key: "azdaha:claude:sess-sync",
+      mindgraph_session_uid: "s_sync",
+      cwd: "/home/secret/must-never-leave",
+      binding: {
+        objective_uid: "obj-1",
+        lane_id: "lane-1",
+        task_uid: "t-1",
+        binding_mode: "explicit_user",
+        binding_kind: "local_task",
+      },
+      harness: "claude",
+      host_label: "azdaha",
+      repo_id: "github.com/shuruheel/mindgraph-cloud",
+      branch: "feat/presence",
+      state: "working",
+      alignment: "on_track",
+      needs_attention: "none",
+      goal_inferred: "Sync coding session presence",
+      summary: "Forwarding sanitized presence upstream.",
+      details: ["Edited src/shell-daemon.ts"],
+      ctx_used: 42,
+      wk_left: 75,
+      digest: "hash001",
+      observed_at: 1795932100,
+    };
+
+    const first = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+      id: "sync-pub-1",
+      method: "publish_session_presence",
+      params: { sessions: [baseSession] },
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error("expected ok");
+    expect(first.result.accepted).toBe(1);
+    expect(first.result.cloudSynced).toBe(true);
+    expect(first.result.cloudError).toBeUndefined();
+    expect(pushedPayloads).toHaveLength(1);
+    expect(pushedPayloads[0]).toHaveLength(1);
+    expect(pushedPayloads[0][0].session_key).toBe("azdaha:claude:sess-sync");
+    expect("cwd" in (pushedPayloads[0][0] as unknown as Record<string, unknown>)).toBe(false);
+
+    // Identical payload with only observed_at bumped skips redundant upstream push.
+    const second = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+      id: "sync-pub-2",
+      method: "publish_session_presence",
+      params: { sessions: [{ ...baseSession, observed_at: 1795932160 }] },
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok) throw new Error("expected ok");
+    expect(second.result.accepted).toBe(1);
+    expect(second.result.cloudSynced).toBe(true);
+    expect(pushedPayloads).toHaveLength(1);
+
+    // Meaningful change triggers a new upstream push.
+    const third = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+      id: "sync-pub-3",
+      method: "publish_session_presence",
+      params: { sessions: [{ ...baseSession, state: "idle", observed_at: 1795932200 }] },
+    });
+    expect(third.ok).toBe(true);
+    if (!third.ok) throw new Error("expected ok");
+    expect(third.result.cloudSynced).toBe(true);
+    expect(pushedPayloads).toHaveLength(2);
+    expect(pushedPayloads[1][0].state).toBe("idle");
+  });
+
+  it("keeps local session presence intact when upstream push fails and retries on next publish", async () => {
+    saveDeviceAuth(makeDeviceAuth(), env);
+    let attempts = 0;
+
+    const daemon = track(
+      createShellDaemon({
+        env,
+        notify: () => {},
+        fetchFeed: async () => makeFullSnapshot(),
+        pushPresence: async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error("Session presence sync failed (HTTP 404).");
+          }
+        },
+      }),
+    );
+
+    await daemon.start();
+
+    const sessionPayload = {
+      session_key: "azdaha:codex:sess-404",
+      harness: "codex",
+      host_label: "azdaha",
+      repo_id: "github.com/shuruheel/mindgraph-mcp",
+      branch: "main",
+      state: "working",
+      alignment: "on_track",
+      summary: "Cloud endpoint not deployed yet.",
+      observed_at: 1795932300,
+    };
+
+    const failedPub = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+      id: "fail-pub-1",
+      method: "publish_session_presence",
+      params: { sessions: [sessionPayload] },
+    });
+    expect(failedPub.ok).toBe(true);
+    if (!failedPub.ok) throw new Error("expected ok");
+    expect(failedPub.result.accepted).toBe(1);
+    expect(failedPub.result.cloudSynced).toBe(false);
+    expect(failedPub.result.cloudError).toContain("HTTP 404");
+
+    // Local HUD/widgets still read back the session despite upstream failure.
+    const readBack = await queryShellDaemon<{
+      connected: boolean;
+      sessions: SessionPresenceRecord[];
+    }>(daemon.socketPath, { id: "fail-get-1", method: "get_session_presence" });
+    expect(readBack.ok).toBe(true);
+    if (!readBack.ok) throw new Error("expected ok");
+    expect(readBack.result.connected).toBe(true);
+    expect(readBack.result.sessions).toHaveLength(1);
+    expect(readBack.result.sessions[0].session_key).toBe("azdaha:codex:sess-404");
+
+    // Because the first push failed, the dedupe hash was not recorded and the same payload retries.
+    const retryPub = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+      id: "fail-pub-2",
+      method: "publish_session_presence",
+      params: { sessions: [{ ...sessionPayload, observed_at: 1795932360 }] },
+    });
+    expect(retryPub.ok).toBe(true);
+    if (!retryPub.ok) throw new Error("expected ok");
+    expect(retryPub.result.cloudSynced).toBe(true);
+    expect(retryPub.result.cloudError).toBeUndefined();
+    expect(attempts).toBe(2);
+  });
+
+  it("clears local presence, issues best-effort upstream wipe, and resets dedupe hash on disconnect", async () => {
+    saveDeviceAuth(makeDeviceAuth(), env);
+    const pushedPayloads: SessionPresenceRecord[][] = [];
+
+    const daemon = track(
+      createShellDaemon({
+        env,
+        notify: () => {},
+        fetchFeed: async () => makeFullSnapshot(),
+        pushPresence: async (sessions) => {
+          pushedPayloads.push(sessions);
+        },
+      }),
+    );
+
+    await daemon.start();
+    await daemon.syncNow();
+
+    const sessionPayload = {
+      session_key: "azdaha:claude:sess-disc",
+      harness: "claude",
+      host_label: "azdaha",
+      repo_id: "github.com/shuruheel/mindgraph-cloud",
+      branch: "main",
+      state: "working",
+      alignment: "on_track",
+      summary: "Before disconnect",
+      observed_at: 1795932400,
+    };
+
+    const first = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+      id: "disc-pub-1",
+      method: "publish_session_presence",
+      params: { sessions: [sessionPayload] },
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error("expected ok");
+    expect(first.result.cloudSynced).toBe(true);
+    expect(pushedPayloads).toHaveLength(1);
+
+    // Disconnect wipes local presence, best-effort pushes [], and resets dedupe hash.
+    const disc = await queryShellDaemon<{ disconnected: boolean }>(daemon.socketPath, {
+      id: "disc-cmd",
+      method: "disconnect",
+    });
+    expect(disc).toEqual({ id: "disc-cmd", ok: true, result: { disconnected: true } });
+    expect(pushedPayloads).toHaveLength(2);
+    expect(pushedPayloads[1]).toEqual([]);
+
+    const afterDisc = await queryShellDaemon<{ connected: boolean; sessions: unknown[] }>(
+      daemon.socketPath,
+      { id: "disc-get", method: "get_session_presence" },
+    );
+    expect(afterDisc.ok).toBe(true);
+    if (!afterDisc.ok) throw new Error("expected ok");
+    expect(afterDisc.result.connected).toBe(false);
+    expect(afterDisc.result.sessions).toEqual([]);
+
+    // Reconnect (credentials still valid in env) and republish identical session:
+    // dedupe hash was cleared on disconnect, so upstream push runs again.
+    await daemon.syncNow();
+    const afterReconnect = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+      id: "disc-pub-2",
+      method: "publish_session_presence",
+      params: { sessions: [{ ...sessionPayload, observed_at: 1795932500 }] },
+    });
+    expect(afterReconnect.ok).toBe(true);
+    if (!afterReconnect.ok) throw new Error("expected ok");
+    expect(afterReconnect.result.cloudSynced).toBe(true);
+    expect(pushedPayloads).toHaveLength(3);
+    expect(pushedPayloads[2]).toHaveLength(1);
+    expect(pushedPayloads[2][0].session_key).toBe("azdaha:claude:sess-disc");
+  });
+
+  it("defaultPushPresence sends authenticated PUT /v1/work-dashboard/sessions and handles HTTP 404 gracefully", async () => {
+    let responseStatus = 200;
+    const received: Array<{
+      method: string;
+      url: string;
+      authorization: string | undefined;
+      orgHeader: string | undefined;
+      contentType: string | undefined;
+      accept: string | undefined;
+      body: { sessions: Array<Record<string, unknown>> };
+    }> = [];
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const text = Buffer.concat(chunks).toString("utf8");
+      received.push({
+        method: req.method || "",
+        url: req.url || "",
+        authorization: req.headers.authorization,
+        orgHeader: req.headers["x-mindgraph-org"] as string | undefined,
+        contentType: req.headers["content-type"],
+        accept: req.headers.accept,
+        body: JSON.parse(text) as { sessions: Array<Record<string, unknown>> },
+      });
+      res.writeHead(responseStatus, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: responseStatus < 400 }));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      saveDeviceAuth(
+        makeDeviceAuth({
+          baseUrl: `http://127.0.0.1:${port}`,
+          accessToken: "atk_presence_test",
+          orgId: "org_presence",
+        }),
+        env,
+      );
+
+      const daemon = track(
+        createShellDaemon({
+          env,
+          notify: () => {},
+          fetchFeed: async () => makeFullSnapshot(),
+        }),
+      );
+      await daemon.start();
+
+      const okRes = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+        id: "http-pub-1",
+        method: "publish_session_presence",
+        params: {
+          sessions: [
+            {
+              session_key: "sophia:claude:s1",
+              cwd: "/home/shuruheel/private",
+              harness: "claude",
+              host_label: "sophia",
+              repo_id: "github.com/shuruheel/mindgraph-mcp",
+              branch: "feat/session-presence-sync",
+              state: "working",
+              alignment: "on_track",
+              observed_at: 1795932600,
+            },
+          ],
+        },
+      });
+      expect(okRes.ok).toBe(true);
+      if (!okRes.ok) throw new Error("expected ok");
+      expect(okRes.result.accepted).toBe(1);
+      expect(okRes.result.cloudSynced).toBe(true);
+
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({
+        method: "PUT",
+        url: "/v1/work-dashboard/sessions",
+        authorization: "Bearer atk_presence_test",
+        orgHeader: "org_presence",
+        contentType: "application/json",
+        accept: "application/json",
+      });
+      expect(received[0].body.sessions).toHaveLength(1);
+      expect(received[0].body.sessions[0].session_key).toBe("sophia:claude:s1");
+      expect("cwd" in received[0].body.sessions[0]).toBe(false);
+
+      // Simulate undeployed cloud endpoint returning 404.
+      responseStatus = 404;
+      const errRes = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+        id: "http-pub-2",
+        method: "publish_session_presence",
+        params: {
+          sessions: [
+            {
+              session_key: "sophia:claude:s1",
+              harness: "claude",
+              host_label: "sophia",
+              repo_id: "github.com/shuruheel/mindgraph-mcp",
+              branch: "feat/session-presence-sync",
+              state: "idle",
+              alignment: "on_track",
+              observed_at: 1795932700,
+            },
+          ],
+        },
+      });
+      expect(errRes.ok).toBe(true);
+      if (!errRes.ok) throw new Error("expected ok");
+      expect(errRes.result.accepted).toBe(1);
+      expect(errRes.result.cloudSynced).toBe(false);
+      expect(errRes.result.cloudError).toContain("HTTP 404");
+
+      const readBack = await queryShellDaemon<{
+        connected: boolean;
+        sessions: SessionPresenceRecord[];
+      }>(daemon.socketPath, { id: "http-get-1", method: "get_session_presence" });
+      expect(readBack.ok).toBe(true);
+      if (!readBack.ok) throw new Error("expected ok");
+      expect(readBack.result.sessions[0].state).toBe("idle");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -100,6 +101,7 @@ export interface ShellFeedReset {
 export type ShellFeedResult = ShellSummarySnapshot | ShellFeedReset;
 
 export type ShellFeedFetcher = (cursor?: string) => Promise<ShellFeedResult>;
+export type ShellPresencePusher = (sessions: SessionPresenceRecord[]) => Promise<void>;
 export type BlockerNotifier = (alert: BlockerAlert) => void | Promise<void>;
 export type QuietModeCheck = () => boolean | Promise<boolean>;
 
@@ -198,6 +200,13 @@ export interface ShellPresenceResponse {
   sessions: SessionPresenceRecord[];
 }
 
+export interface ShellPublishPresenceResult {
+  accepted: number;
+  updatedAt: string;
+  cloudSynced: boolean;
+  cloudError?: string;
+}
+
 export interface ShellWorkTargetsResponse {
   connected: boolean;
   syncedAt: string | null;
@@ -246,6 +255,7 @@ export interface ShellDaemonOptions {
   env?: NodeJS.ProcessEnv;
   socketPath?: string;
   fetchFeed?: ShellFeedFetcher;
+  pushPresence?: ShellPresencePusher;
   notify?: BlockerNotifier;
   quietMode?: QuietModeCheck;
   pollIntervalMs?: number;
@@ -483,6 +493,49 @@ async function defaultFetchFeed(
   return payload;
 }
 
+function clonePresenceRecords(sessions: SessionPresenceRecord[]): SessionPresenceRecord[] {
+  return sessions.map((s) => ({
+    ...s,
+    binding: { ...s.binding },
+    details: [...s.details],
+  }));
+}
+
+function hashPresencePayload(sessions: SessionPresenceRecord[]): string {
+  const normalized = sessions.map(({ observed_at: _observedAt, ...rest }) => rest);
+  return crypto.createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+}
+
+async function defaultPushPresence(
+  env: NodeJS.ProcessEnv,
+  sessions: SessionPresenceRecord[],
+): Promise<void> {
+  const auth = await getValidDesktopToken(env);
+  if (!auth) {
+    return;
+  }
+  const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
+  const url = new URL(`${base}/v1/work-dashboard/sessions`);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${auth.token}`,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (auth.orgId) {
+    headers["X-MindGraph-Org"] = auth.orgId;
+  }
+  const response = await fetch(url, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ sessions }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Session presence sync failed (HTTP ${response.status}).`);
+  }
+}
+
 async function isSocketAlive(sockPath: string): Promise<boolean> {
   return new Promise((resolve) => {
     const probe = net.createConnection({ path: sockPath });
@@ -539,6 +592,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
   const fetchFeed: ShellFeedFetcher =
     opts.fetchFeed ?? ((cursor) => defaultFetchFeed(env, cursor));
+  const pushPresence: ShellPresencePusher =
+    opts.pushPresence ?? ((sessions) => defaultPushPresence(env, sessions));
   const notify: BlockerNotifier = opts.notify ?? defaultNotifyBlocker;
   const checkQuietMode: QuietModeCheck = opts.quietMode ?? (() => false);
   const readConnectionStatus =
@@ -553,6 +608,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let snapshot: ShellSummarySnapshot | undefined;
   let sessionPresence: SessionPresenceRecord[] = [];
   let presenceUpdatedAt: string | null = null;
+  let lastPushedPresenceHash: string | null = null;
   let runtime: ShellRuntimeState = loadShellRuntimeState(env);
   let syncQueue: Promise<unknown> = Promise.resolve();
   // Which server said it has no work feed, and when to ask it again.
@@ -593,20 +649,36 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       snapshot = undefined;
       sessionPresence = [];
       presenceUpdatedAt = null;
+      lastPushedPresenceHash = null;
     }
     return status;
   }
 
   function clearOnDisconnect(): void {
+    const shouldClearUpstream =
+      !disconnected &&
+      lastPushedPresenceHash !== null &&
+      sessionPresence.length > 0 &&
+      readConnectionStatus().connected;
     disconnected = true;
     snapshot = undefined;
     feedUnsupported = undefined;
     feedAvailable = false;
     sessionPresence = [];
     presenceUpdatedAt = null;
+    lastPushedPresenceHash = null;
     stopPolling();
     clearShellRuntimeState(env);
     runtime = { v: 1, notifiedEpisodes: [], dismissedEpisodes: [] };
+    if (shouldClearUpstream) {
+      try {
+        void pushPresence([]).catch(() => {
+          // Best-effort upstream wipe; never block or fail local disconnect.
+        });
+      } catch {
+        // Best-effort upstream wipe; ignore synchronous errors.
+      }
+    }
   }
 
   function filterBlockersForConnection(
@@ -981,16 +1053,35 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
             const rec = sanitizeSessionPresence(item);
             if (rec) sanitized.push(rec);
           }
+          const updatedAt = new Date().toISOString();
           sessionPresence = sanitized;
-          presenceUpdatedAt = new Date().toISOString();
-          return {
-            id,
-            ok: true,
-            result: {
-              accepted: sanitized.length,
-              updatedAt: presenceUpdatedAt,
-            },
+          presenceUpdatedAt = updatedAt;
+
+          const payloadHash = hashPresencePayload(sanitized);
+          let cloudSynced = true;
+          let cloudError: string | undefined;
+
+          if (payloadHash !== lastPushedPresenceHash) {
+            try {
+              await pushPresence(clonePresenceRecords(sanitized));
+              if (!disconnected) {
+                lastPushedPresenceHash = payloadHash;
+              }
+            } catch (error) {
+              cloudSynced = false;
+              cloudError =
+                boundedString(error instanceof Error ? error.message : String(error), 200) ||
+                "Upstream presence sync failed.";
+            }
+          }
+
+          const result: ShellPublishPresenceResult = {
+            accepted: sanitized.length,
+            updatedAt,
+            cloudSynced,
+            ...(cloudError ? { cloudError } : {}),
           };
+          return { id, ok: true, result };
         }
 
         case "get_session_presence": {
@@ -1000,11 +1091,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
             : {
                 connected: true,
                 updatedAt: presenceUpdatedAt,
-                sessions: sessionPresence.map((s) => ({
-                  ...s,
-                  binding: { ...s.binding },
-                  details: [...s.details],
-                })),
+                sessions: clonePresenceRecords(sessionPresence),
               };
           return { id, ok: true, result };
         }
