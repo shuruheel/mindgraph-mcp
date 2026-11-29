@@ -22,6 +22,19 @@ const signedOutRows: Record<string, MenuRow> = {
 const connectedRows: Record<string, MenuRow> = {
   mindgraph: { label: "MindGraph" },
   "mindgraph.dashboard": { label: "Dashboard", action: "mindgraph-mcp desktop dashboard" },
+  "mindgraph.remember": { label: "Save a note", action: "omarchy-launch-tui mindgraph-mcp desktop remember --from-menu" },
+  "mindgraph.recall": { label: "Search memory", action: "omarchy-launch-tui mindgraph-mcp desktop recall --from-menu" },
+  "mindgraph.resume": { label: "Continue next task", action: "omarchy-launch-tui mindgraph-mcp desktop resume --from-menu" },
+  "mindgraph.private": { label: "Private folders", action: "omarchy-launch-tui mindgraph-mcp desktop private --from-menu" },
+  "mindgraph.setup": { label: "Settings", action: "omarchy-launch-tui mindgraph-mcp desktop setup --from-menu" },
+};
+
+// Rows installed by 0.35.0 and earlier; kept so an upgrade replaces that block.
+// Its "Exclusions" row ran `desktop exclude` with no folder, which excluded
+// whatever folder the terminal opened in.
+const previousConnectedRows: Record<string, MenuRow> = {
+  mindgraph: { label: "MindGraph" },
+  "mindgraph.dashboard": { label: "Dashboard", action: "mindgraph-mcp desktop dashboard" },
   "mindgraph.resume": { label: "Resume work", action: "omarchy-launch-tui mindgraph-mcp desktop resume --from-menu" },
   "mindgraph.remember": { label: "Remember this", action: "omarchy-launch-tui mindgraph-mcp desktop remember --from-menu" },
   "mindgraph.recall": { label: "Recall", action: "omarchy-launch-tui mindgraph-mcp desktop recall --from-menu" },
@@ -34,6 +47,7 @@ const ALL_OWNED_IDS = new Set([
   ...Object.keys(defaultRows),
   ...Object.keys(signedOutRows),
   ...Object.keys(connectedRows),
+  ...Object.keys(previousConnectedRows),
 ]);
 
 // Omarchy strips whole-line comments and accepts trailing commas. Keeping a
@@ -60,12 +74,12 @@ function targetRowsFor(options?: { connected?: boolean }): Record<string, MenuRo
 }
 
 function legacyConnectedRows(): Record<string, MenuRow> {
-  const { "mindgraph.exclude": _omitted, ...legacy } = connectedRows;
+  const { "mindgraph.exclude": _omitted, ...legacy } = previousConnectedRows;
   return legacy;
 }
 
 function knownBlocks(): Array<{ text: string; includeParent: boolean; ids: string[] }> {
-  const rowSets = [defaultRows, legacyDefaultRows(), connectedRows, legacyConnectedRows(), signedOutRows];
+  const rowSets = [defaultRows, legacyDefaultRows(), connectedRows, previousConnectedRows, legacyConnectedRows(), signedOutRows];
   const blocks: Array<{ text: string; includeParent: boolean; ids: string[] }> = [];
   for (const rows of rowSets) {
     for (const includeParent of [true, false]) {

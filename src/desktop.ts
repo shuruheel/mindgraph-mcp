@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { createInterface } from "node:readline";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -90,6 +91,24 @@ export function desktopTerminal(): DesktopIo {
 }
 
 const NOTE_BYTES = 8192;
+/** How often the shell service asks MindGraph Cloud for work-feed changes. */
+export const SHELL_SYNC_INTERVAL_MS = 60_000;
+
+/**
+ * Sync the shell daemon now and then on an interval; returns a stop function.
+ * The daemon's own polling stops for good after a signed-out tick, so this
+ * drives `syncNow()`, which rechecks the connection on every call: a desktop
+ * that signs in after the service starts begins syncing on the next tick.
+ */
+export function startShellSync(
+  daemon: { syncNow(): Promise<unknown> },
+  intervalMs: number = SHELL_SYNC_INTERVAL_MS,
+): () => void {
+  const sync = () => { void daemon.syncNow().catch(() => undefined); };
+  sync();
+  const timer = setInterval(sync, intervalMs);
+  return () => clearInterval(timer);
+}
 
 // Keep line breaks, but render terminal controls from selections, paths and the API visibly.
 function display(text: string): string {
@@ -125,6 +144,7 @@ function memorySpace(repo: PinnedRepository): string {
 
 async function remember(io: DesktopIo, client: MindGraph, repo: PinnedRepository): Promise<void> {
   const memory = client.memory({ space_uid: memorySpace(repo) });
+  io.out(printable(`Save a note to ${displayPath(repo.root)}'s memory. Your coding agents can find it in later sessions.`));
   const input = await io.ask("Type a note, :selection for selected text, or :clipboard for copied text (Enter to close): ");
   if (!input.trim()) return;
   let note = input;
@@ -219,7 +239,8 @@ async function resume(io: DesktopIo, client: MindGraph, repo: PinnedRepository, 
 
 async function recall(io: DesktopIo, client: MindGraph, repo: PinnedRepository): Promise<void> {
   const memory = client.memory({ space_uid: memorySpace(repo) });
-  const query = (await io.ask("What would you like to recall? (Enter to close): ")).trim();
+  io.out(printable(`Search what MindGraph remembers about ${displayPath(repo.root)}: decisions, notes and earlier sessions.`));
+  const query = (await io.ask("Search for (Enter to close): ")).trim();
   if (!query) return;
   checkProject(repo, io);
   const result = await memory.context({ query, format: "text", max_tokens: 1200, node_limit: 8 });
@@ -429,6 +450,45 @@ async function runExclusion(action: "exclude" | "include", rest: string[], io: D
   io.out(printable(`Excluded origins: ${now.excludedRemotes.join(", ") || "none"}`));
 }
 
+// Private folders: list and change the folders and repositories MindGraph
+// never records or looks up. Opened from the menu, so it never acts on the
+// folder the terminal happens to start in.
+async function privateFolders(io: DesktopIo): Promise<void> {
+  humanSetup(io);
+  const show = () => {
+    const now = loadDesktopExclusions(io.env);
+    io.out(printable(`Private folders: ${now.excludedDirectories.map(displayPath).join(", ") || "none"}`));
+    io.out(printable(`Private repositories: ${now.excludedRemotes.join(", ") || "none"}`));
+    return now;
+  };
+  io.out("MindGraph never records or looks up anything in these folders and repositories.");
+  const now = show();
+  const options = ["Keep a folder private", "Keep a repository private (by its Git remote)"];
+  const listed = [...now.excludedDirectories.map(d => ({ kind: "dir" as const, value: d })),
+    ...now.excludedRemotes.map(r => ({ kind: "remote" as const, value: r }))];
+  if (listed.length) options.push("Stop keeping one private");
+  const choice = await pick(io, options, s => s, "What would you like to do?");
+  if (!choice) return;
+  if (choice === options[0]) {
+    const input = (await io.ask("Folder path (Enter to cancel): ")).trim();
+    if (!input) return;
+    const target = path.resolve(input.startsWith("~/") ? path.join(os.homedir(), input.slice(2)) : input);
+    if (!fs.statSync(target, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`No such folder: ${target}`);
+    addExcludedDirectory(target, io.env);
+  } else if (choice === options[1]) {
+    const input = (await io.ask("Git remote URL or host/org/repo (Enter to cancel): ")).trim();
+    if (!input) return;
+    addExcludedRemote(input, io.env);
+  } else {
+    const item = await pick(io, listed, i => i.kind === "dir" ? displayPath(i.value) : i.value, "Which one?");
+    if (!item) return;
+    if (item.kind === "dir") removeExcludedDirectory(item.value, io.env);
+    else removeExcludedRemote(item.value, io.env);
+  }
+  clearRuntimeConsentCache();
+  show();
+}
+
 // First run: connect once, choose the coding applications, and turn on
 // automatic recognition. No project or Space is chosen here.
 async function welcome(io: DesktopIo): Promise<void> {
@@ -460,7 +520,7 @@ async function welcome(io: DesktopIo): Promise<void> {
 
 export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   const [action, ...rest] = args;
-  const validActions = ["install-menu", "uninstall-menu", "install-bar", "uninstall-bar", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "bar-status", "recognition", "welcome", "exclude", "include"];
+  const validActions = ["install-menu", "uninstall-menu", "install-bar", "uninstall-bar", "private", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "bar-status", "recognition", "welcome", "exclude", "include"];
   const validStatusArgs = (action === "status" || action === "bar-status") && (rest.length === 0 || (rest.length === 1 && rest[0] === "--json"));
   const allowsRest = action === "status" || action === "bar-status" || action === "widgets" || action === "recognition" || action === "exclude" || action === "include";
   if (!validActions.includes(action) || (!allowsRest && rest.length !== 0) || ((action === "status" || action === "bar-status") && !validStatusArgs)) {
@@ -468,6 +528,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   }
   if (action === "recognition") { await runRecognition(rest, io); return; }
   if (action === "exclude" || action === "include") return runExclusion(action, rest, io);
+  if (action === "private") return privateFolders(io);
   if (action === "bar-status") {
     const refusal = evalHomeRefusal(io.env);
     if (refusal) throw new Error(refusal);
@@ -510,8 +571,9 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     const daemon = createShellDaemon({ env: io.env });
     await daemon.start();
     io.out(`MindGraph shell daemon listening on ${daemon.socketPath}`);
+    const stopSync = startShellSync(daemon);
     await new Promise<void>(resolve => {
-      const stop = () => { void daemon.stop().finally(resolve); };
+      const stop = () => { stopSync(); void daemon.stop().finally(resolve); };
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
     });
@@ -583,10 +645,11 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   const client = graphClient(saved, io.env);
   let repo: PinnedRepository | undefined;
   if (action === "setup" && (projects.length > 0 || hadDeviceAuth)) {
-    const options = ["Link a project", "Configure coding applications", "Automatic reconnect", "Disconnect"];
+    const options = ["Link a project", "Configure coding applications", "Automatic reconnect", "Private folders", "Disconnect"];
     const choice = await pick(io, options, s => s, "Desktop settings");
     if (!choice) return;
-    if (choice === options[3]) return disconnectDesktop(io);
+    if (choice === options[4]) return disconnectDesktop(io);
+    if (choice === options[3]) return privateFolders(io);
     if (choice === options[2]) return reconnectPreference(io);
     if (choice === options[1]) {
       let project: PinnedRepository | undefined;
@@ -621,7 +684,8 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   } else {
     const current = sessionConsent(io.cwd || process.cwd(), io.env);
     if (current.state === "on" && current.reason === "reconnected" && current.repo) projects.unshift(current.repo);
-    repo = await pick(io, projects, r => displayPath(r.root), "Choose a project");
+    const unique = projects.filter((p, i) => projects.findIndex(q => q.root === p.root) === i);
+    repo = unique.length === 1 ? unique[0] : await pick(io, unique, r => displayPath(r.root), "Choose a project");
     if (repo && !repo.space_uid && action !== "resume") repo = await linkProject(io, saved, client, repo.root);
   }
   if (!repo) return;

@@ -80,7 +80,10 @@ export function installBarPlugin(opts: {
   // A newly added plugin is unknown to the running shell until it rescans.
   if (!existed) (opts.rescan ?? rescanShell)();
   run(["plugin", "enable", BAR_PLUGIN_ID]);
-  return existed ? `Updated the MindGraph bar widget (${target}).` : `Added the MindGraph bar widget (${target}).`;
+  // The running shell keeps an already-loaded widget's code until it restarts.
+  return existed
+    ? `Updated the MindGraph bar widget (${target}). Run \`omarchy restart shell\` to load the new version.`
+    : `Added the MindGraph bar widget (${target}).`;
 }
 
 /** Disable and remove the bar widget. Leaves other plugins untouched. */

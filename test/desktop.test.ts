@@ -3,13 +3,14 @@ import path from "node:path";
 import { parse } from "jsonc-parser";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runOff, runOn, type ConsentIo } from "../src/consent-cli.js";
-import { barServer, isCloudApiUrl, runDesktop } from "../src/desktop.js";
+import { barServer, isCloudApiUrl, runDesktop, SHELL_SYNC_INTERVAL_MS, startShellSync } from "../src/desktop.js";
 import { configureSelectedAgents, selectCodingApps } from "../src/desktop-agent.js";
 import { sessionConsent } from "../src/session-consent.js";
 import { loadConsentStore, writeConsent } from "../src/consent.js";
 import { connection, graphClient, linkProject, setupConnection } from "../src/desktop-setup.js";
 import { loadHookEnv, mindgraphRuntimeDir } from "../src/hook-env.js";
 import { updateMenu } from "../src/omarchy-menu.js";
+import { loadDesktopExclusions } from "../src/checkout-recognition.js";
 import { git, makeWorkspace, makeRepo, tempDir } from "./fixtures/consent.js";
 
 let tmp: string;
@@ -54,7 +55,7 @@ afterEach(() => {
 });
 
 it("previews note, source and destination, and sends nothing on cancellation", async () => {
-  answers = ["1", "Pin the driver", source, ""];
+  answers = ["Pin the driver", source, ""];
   await runDesktop(["remember"], io);
   expect(shown.join("\n")).toContain(space);
   expect(shown.join("\n")).toContain(source);
@@ -65,7 +66,7 @@ it("keeps the source before a long selection and uses the same scoped key on rep
   const note = "Monitor settings ".repeat(100);
   respond(() => ({ contract: "memory.v1", scope: { space_uid: space }, uid: "n1" }));
   for (let i = 0; i < 2; i++) {
-    answers = ["1", note, source, "y"];
+    answers = [note, source, "y"];
     await runDesktop(["remember"], io);
   }
   expect(calls[0]).toEqual(calls[1]);
@@ -75,7 +76,7 @@ it("keeps the source before a long selection and uses the same scoped key on rep
 });
 
 it("refuses a changed project between preview and confirmation", async () => {
-  answers = ["1", "note", source, "y"];
+  answers = ["note", source, "y"];
   io.ask = async prompt => {
     if (prompt.startsWith("Save this note")) fs.unlinkSync(path.join(io.env.MINDGRAPH_HOME!, "hooks.json"));
     return answers.shift() ?? "";
@@ -87,7 +88,7 @@ it("refuses a changed project between preview and confirmation", async () => {
 it("reads only the selected Space and displays its cited context", async () => {
   respond(() => ({ contract: "memory.v1", scope: { space_uid: space }, include_org_space: false,
     context_text: "Pin the driver\nSource: " + source }));
-  answers = ["1", "driver"];
+  answers = ["driver"];
   await runDesktop(["recall"], io);
   expect(calls).toHaveLength(1);
   expect(calls[0]).toMatchObject({ route: "/memory/v1/context", body: { query: "driver", scope: { space_uid: space } } });
@@ -150,7 +151,7 @@ it("shows a verified task and reads its rationale from the selected Space", asyn
     return { contract: "memory.v1", scope: { space_uid: space }, include_org_space: false,
       graph: { nodes: [{ uid: "note" }] }, context_text: "Source: drivers/display.conf" };
   });
-  answers = ["1", ""];
+  answers = [""];
   await runDesktop(["resume"], io);
   expect(calls.map(c => c.route)).toEqual(["/reality/entity", "/agent/plan", "/memory/v1/context"]);
   expect(calls[2].body.scope.space_uid).toBe(space);
@@ -381,8 +382,11 @@ it("transitions Omarchy menu entries between signed-out and connected states whi
   updateMenu(true, tmp, { connected: true });
   const connectedParsed = parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true });
   expect(connectedParsed["mindgraph.dashboard"].action).toBe("mindgraph-mcp desktop dashboard");
-  expect(connectedParsed["mindgraph.disconnect"].label).toBe("Disconnect");
-  expect(connectedParsed["mindgraph.widgets"].label).toBe("Desktop widgets");
+  expect(connectedParsed["mindgraph.setup"].label).toBe("Settings");
+  expect(connectedParsed["mindgraph.private"].action).toBe("omarchy-launch-tui mindgraph-mcp desktop private --from-menu");
+  expect(connectedParsed["mindgraph.disconnect"]).toBeUndefined();
+  expect(connectedParsed["mindgraph.widgets"]).toBeUndefined();
+  expect(connectedParsed["mindgraph.exclude"]).toBeUndefined();
   expect(connectedParsed["mindgraph.connect"]).toBeUndefined();
   expect(connectedParsed["mindgraph.custom"].action).toBe("my-tool");
 
@@ -421,4 +425,69 @@ it("classifies the bar's server as Cloud, this computer or self-hosted", () => {
   expect(barServer("api_key", "https://api.mindgraph.cloud")).toEqual({ server: "cloud" });
   expect(barServer("loopback", "http://127.0.0.1:18790")).toEqual({ server: "local", serverHost: "127.0.0.1:18790" });
   expect(barServer("api_key", "https://mg.example.org")).toEqual({ server: "self-hosted", serverHost: "mg.example.org" });
+});
+
+it("replaces the 0.35.0 connected menu block, including its Exclusions row", () => {
+  const dir = path.join(tmp, "omarchy/extensions");
+  fs.mkdirSync(dir, { recursive: true });
+  const menu = path.join(dir, "omarchy-menu.jsonc");
+  const row = (id: string, label: string, action: string) => `  "${id}": ${JSON.stringify({ label, action })},`;
+  const tui = (a: string) => `omarchy-launch-tui mindgraph-mcp desktop ${a} --from-menu`;
+  const previous = [
+    "{", "", "  // MindGraph desktop menu",
+    '  "mindgraph": {"label":"MindGraph"},',
+    row("mindgraph.dashboard", "Dashboard", "mindgraph-mcp desktop dashboard"),
+    row("mindgraph.resume", "Resume work", tui("resume")),
+    row("mindgraph.remember", "Remember this", tui("remember")),
+    row("mindgraph.recall", "Recall", tui("recall")),
+    row("mindgraph.widgets", "Desktop widgets", tui("widgets")),
+    row("mindgraph.exclude", "Exclusions", tui("exclude")),
+    row("mindgraph.disconnect", "Disconnect", tui("disconnect")),
+    "  // End MindGraph desktop menu", "", "}", "",
+  ].join("\n");
+  fs.writeFileSync(menu, previous);
+  updateMenu(true, tmp, { connected: true });
+  const text = fs.readFileSync(menu, "utf8");
+  expect(text.match(/\/\/ MindGraph desktop menu/g)).toHaveLength(1);
+  const parsed = parse(text, [], { allowTrailingComma: true });
+  expect(parsed["mindgraph.exclude"]).toBeUndefined();
+  expect(parsed["mindgraph.remember"].label).toBe("Save a note");
+});
+
+it("private folders lists exclusions and never excludes the folder it opens in", async () => {
+  const client = path.join(tmp, "client-work");
+  fs.mkdirSync(client);
+  answers = ["1", client];
+  await runDesktop(["private"], io);
+  expect(loadDesktopExclusions(io.env).excludedDirectories).toEqual([client]);
+  expect(shown.join("\n")).toContain("Private folders: ");
+
+  answers = ["2", "github.com/acme/secret"];
+  await runDesktop(["private"], io);
+  expect(loadDesktopExclusions(io.env).excludedRemotes).toEqual(["github.com/acme/secret"]);
+
+  answers = ["3", "1"];
+  await runDesktop(["private"], io);
+  expect(loadDesktopExclusions(io.env)).toMatchObject({ excludedDirectories: [], excludedRemotes: ["github.com/acme/secret"] });
+
+  answers = [""];
+  await runDesktop(["private"], io);
+  expect(loadDesktopExclusions(io.env).excludedDirectories).not.toContain(io.cwd);
+});
+
+it("syncs the shell daemon at once and then every interval, surviving failed syncs", async () => {
+  vi.useFakeTimers();
+  try {
+    let calls = 0;
+    const daemon = { syncNow: () => { calls += 1; return calls === 2 ? Promise.reject(new Error("offline")) : Promise.resolve(); } };
+    const stop = startShellSync(daemon);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(SHELL_SYNC_INTERVAL_MS * 2);
+    expect(calls).toBe(3);
+    stop();
+    await vi.advanceTimersByTimeAsync(SHELL_SYNC_INTERVAL_MS * 2);
+    expect(calls).toBe(3);
+  } finally {
+    vi.useRealTimers();
+  }
 });
