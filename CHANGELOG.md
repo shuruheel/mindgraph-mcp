@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.36.0 (2026-11-29)
+
+### Added
+
+- **Shell daemon work target listing & sanitized session presence sync (`#101`).** Added `list_work_targets` and sanitized session presence RPCs in `shell-daemon`, forwarding sanitized presence upstream to MindGraph Cloud.
+- **Omarchy Tier 2 memory provider adapter & `menu.d` drop-in (`#106`).** Added `packaging/omarchy/omarchy-memory-mindgraph` (`/usr/bin/omarchy-memory-mindgraph`, implementing `connect`, `install`, `uninstall`, `uninstall-all`, `status`) and `packaging/omarchy/50-mindgraph.jsonc` (`/usr/share/omarchy/menu.d/50-mindgraph.jsonc`) for Omarchy's `Setup > Defaults > Memory`.
 
 ### Fixed
 
