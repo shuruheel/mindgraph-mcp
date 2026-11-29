@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.35.0 (2026-11-29)
+
+Completes Tier 1 Omarchy desktop integration — PKCE device sign-in, zero-touch Git repository-to-Space recognition, multi-app/multi-account onboarding (`codex`, `claude`, `agy`, `opencode`), background shell widget daemon, and native Quickshell bar plugin — alongside Work Dashboard Story Revision v1 contract and write fencing.
+
+### Added
+
+- **Work Dashboard Story Revision v1 & write fencing (`#95`).** Added Story Revision v1 contract helpers, write fencing, PKCE device-grant storage (`device-auth.json` with lock-serialized token refresh), and the Unix-socket desktop shell widget daemon (`mindgraph-mcp desktop shell-daemon`).
+- **Zero-touch Git repo recognition & exclusions (`#96`, `#97`, `#98`).** Added `POST /v1/checkouts/resolve` cloud recognition (`resolveRuntimeConsent()` with 3 s timeout, `redirect: "error"`, and cross-process mtime/size cache invalidation) gated strictly behind active `device-auth.json`, client-side `auto-link` (`desktop recognition [on|off]`), and `desktop exclude|include` CLI + Omarchy menu management. `mindgraph-mcp off` records `reconnectExcluded` under automatic recognition or active device auth.
+- **PKCE device auth end-to-end (`#98`).** `desktop setup` / `desktop welcome` uses `browserDeviceSignIn()` (`/dashboard/connect/device` → `/oauth/authorize` → `/oauth/device/callback`), transparently refreshes expiring bearer tokens in long-lived `desktop-agent` MCP sessions, fails open on hook credential errors, and keeps short-lived OAuth tokens out of `hooks.json`.
+- **Multi-app & multi-account onboarding (`#97`, `#98`).** Added checkbox-based app selection (`desktop welcome`), `agy` and `opencode` registration, and `discoverOmarchyAccountHomes()` multi-account fan-out for `claude` and `codex`.
+- **Omarchy packaging & Quickshell plugin (`#96`, `#98`).** Added `mindgraph-shell.service` systemd user unit, pacman `mindgraph-mcp-omarchy.install` auto-enable hook, `desktop bar-status --json` (`get_summary` RPC over `shell.sock`), `/v1/work-dashboard/feed` sync with `X-MindGraph-Org`, and the Quickshell bar widget/panel plugin (`packaging/omarchy/quickshell/`).
+
 ## 0.34.0 (2026-11-24)
 
 Adds the opt-in, consented, shadow-first per-turn Session Curator hook (`POST /curator/turn`) on Claude Code `Stop`, `PreCompact`, and `SessionEnd` hooks, with coding-session write throttling. Requires a server with `/curator/turn` (`mindgraph-rs` #280, `mindgraph-cloud` #357).
