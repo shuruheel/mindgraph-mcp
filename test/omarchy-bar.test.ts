@@ -65,7 +65,9 @@ describe("Omarchy bar plugin", () => {
     fs.mkdirSync(path.join(plugins, BAR_PLUGIN_ID), { recursive: true });
     fs.writeFileSync(path.join(plugins, BAR_PLUGIN_ID, "Stale.qml"), "old");
     fs.mkdirSync(path.join(plugins, "someone.else"));
-    expect(installBarPlugin({ home, source: repoPlugin, run, rescan })).toContain("Updated");
+    const out = installBarPlugin({ home, source: repoPlugin, run, rescan });
+    expect(out).toContain("Updated");
+    expect(out).toContain("omarchy restart shell");
     expect(fs.existsSync(path.join(plugins, BAR_PLUGIN_ID, "Stale.qml"))).toBe(false);
     expect(fs.existsSync(path.join(plugins, "someone.else"))).toBe(true);
     expect(rescans).toBe(0);

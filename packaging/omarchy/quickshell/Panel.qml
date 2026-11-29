@@ -23,7 +23,7 @@ Panel {
   readonly property var actions: !root.connected
     ? ["connect"]
     : (root.server === "cloud" ? ["dashboard"] : []).concat(
-        ["resume", "remember", "recall", "exclude", "setup", "disconnect"])
+        ["remember", "recall", "setup"])
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight

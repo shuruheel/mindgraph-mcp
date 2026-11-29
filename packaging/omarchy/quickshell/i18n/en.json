@@ -5,11 +5,8 @@
   "status.selfHosted": "Your server",
   "status.connected": "Connected",
   "action.dashboard": "Open dashboard",
-  "action.resume": "Resume work",
-  "action.remember": "Remember this",
-  "action.recall": "Recall",
-  "action.exclude": "Manage exclusions",
-  "action.setup": "Configure apps",
-  "action.disconnect": "Disconnect",
+  "action.remember": "Save a note",
+  "action.recall": "Search memory",
+  "action.setup": "Settings",
   "action.connect": "Connect MindGraph"
 }
