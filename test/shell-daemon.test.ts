@@ -353,6 +353,7 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     const daemon = track(
       createShellDaemon({
         env,
+        notify: () => {},
         fetchFeed: async () => {
           calls += 1;
           if (!supported) throw new ShellFeedUnsupportedError(404);
