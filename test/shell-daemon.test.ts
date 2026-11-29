@@ -688,4 +688,90 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       expect(invalidDismiss.error.code).toBe("invalid_params");
     }
   });
+
+  it("publishes sanitized session presence, lists work targets, and clears presence on disconnect", async () => {
+    saveDeviceAuth(makeDeviceAuth(), env);
+    const daemon = track(
+      createShellDaemon({
+        env,
+        notify: () => {},
+        fetchFeed: async () => makeFullSnapshot(),
+      }),
+    );
+
+    await daemon.start();
+    await daemon.syncNow();
+
+    const targets = await queryShellDaemon<{
+      connected: boolean;
+      objectives: Array<{ objective_id: string }>;
+      lanes: Array<{ lane_id: string }>;
+      tasks: Array<{ task_uid: string }>;
+    }>(daemon.socketPath, { id: "wt-1", method: "list_work_targets" });
+    expect(targets.ok).toBe(true);
+    if (!targets.ok) throw new Error("expected ok");
+    expect(targets.result.connected).toBe(true);
+    expect(targets.result.objectives).toHaveLength(1);
+    expect(targets.result.lanes).toHaveLength(1);
+    expect(targets.result.tasks).toHaveLength(1);
+
+    const pub = await queryShellDaemon<{ accepted: number; updatedAt: string }>(daemon.socketPath, {
+      id: "pub-1",
+      method: "publish_session_presence",
+      params: {
+        sessions: [
+          {
+            session_key: "azdaha:claude:sess-1",
+            mindgraph_session_uid: "s_123",
+            cwd: "/home/secret/private-path",
+            binding: {
+              objective_uid: "obj-1",
+              lane_id: "lane-1",
+              task_uid: "t-1",
+              binding_mode: "explicit_user",
+              binding_kind: "local_task",
+            },
+            harness: "claude",
+            host_label: "azdaha",
+            repo_id: "github.com/shuruheel/mindgraph-cloud",
+            branch: "main",
+            state: "working",
+            alignment: "on_track",
+            needs_attention: "none",
+            goal_inferred: "Ship citation fallback",
+            summary: "Implementing citation fallback behavior.",
+            details: ["Edited src/citations.ts"],
+            ctx_used: 34,
+            wk_left: 88,
+            digest: "abc123",
+            observed_at: 1795932100,
+          },
+        ],
+      },
+    });
+    expect(pub.ok).toBe(true);
+    if (!pub.ok) throw new Error("expected ok");
+    expect(pub.result.accepted).toBe(1);
+
+    const readBack = await queryShellDaemon<{
+      connected: boolean;
+      sessions: Array<Record<string, unknown>>;
+    }>(daemon.socketPath, { id: "pres-1", method: "get_session_presence" });
+    expect(readBack.ok).toBe(true);
+    if (!readBack.ok) throw new Error("expected ok");
+    expect(readBack.result.sessions).toHaveLength(1);
+    expect(readBack.result.sessions[0].session_key).toBe("azdaha:claude:sess-1");
+    expect("cwd" in readBack.result.sessions[0]).toBe(false);
+
+    // Disconnect wipes presence and work targets immediately.
+    await queryShellDaemon(daemon.socketPath, { id: "disc-pres", method: "disconnect" });
+    const afterDisc = await queryShellDaemon<{ connected: boolean; sessions: unknown[] }>(
+      daemon.socketPath,
+      { id: "pres-2", method: "get_session_presence" },
+    );
+    expect(afterDisc.ok).toBe(true);
+    if (!afterDisc.ok) throw new Error("expected ok");
+    expect(afterDisc.result.connected).toBe(false);
+    expect(afterDisc.result.sessions).toEqual([]);
+  });
 });
