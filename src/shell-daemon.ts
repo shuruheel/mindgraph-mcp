@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import {
   desktopConnectionStatus,
@@ -9,7 +10,7 @@ import {
   type DesktopConnectionStatus,
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
-import { mindgraphRuntimeDir } from "./hook-env.js";
+import { mindgraphDataDir, mindgraphRuntimeDir } from "./hook-env.js";
 import {
   WIDGET_KINDS,
   blockerEpisodeKey,
@@ -65,6 +66,13 @@ export interface UpdateSummary {
 export interface TaskSummary {
   task_uid: string;
   title: string;
+  objective_id?: string | null;
+  lane_id?: string | null;
+  status?: string;
+  repo_id?: string | null;
+  branch_or_pr?: string | null;
+  claimed_by_session_id?: string | null;
+  claimed_by_executor?: "cloud_agent" | "device_session" | null;
   worker_or_checkout?: string;
   next_step?: string;
   destination_url?: string;
@@ -73,12 +81,19 @@ export interface TaskSummary {
 
 export interface LaneSummary {
   lane_id: string;
-  objective_id?: string;
+  objective_id?: string | null;
+  objective_uids?: string[];
   name: string;
   state: "active" | "suspended";
   latest_delivery?: string;
   blocker_count?: number;
   lane_url: string;
+}
+
+export interface LocalDeviceIdentity {
+  device_id: string;
+  display_name: string;
+  platform: string;
 }
 
 export interface ShellSummarySnapshot {
@@ -166,8 +181,20 @@ export interface SessionPresenceBinding {
   objective_uid: string;
   lane_id: string;
   task_uid: string;
-  binding_mode: "auto_hook" | "explicit_user" | "suggested" | "unassigned";
-  binding_kind: "local_task" | "board_story_readonly" | "objective_only";
+  binding_mode:
+    | "cockpit_assigned"
+    | "auto_hook"
+    | "explicit_user"
+    | "suggested"
+    | "unassigned";
+  binding_kind:
+    | "ticket_claim"
+    | "ticket_observing"
+    | "theme_lane"
+    | "local_task"
+    | "board_story_readonly"
+    | "objective_only"
+    | "unassigned";
 }
 
 export interface SessionPresenceRecord {
@@ -178,12 +205,15 @@ export interface SessionPresenceRecord {
   host_label: string;
   repo_id: string;
   branch: string;
+  pr_url?: string;
   state: string;
   alignment: "on_track" | "drifted" | "blocked" | "ready_to_close" | "unassigned";
+  drift_state?: "aligned" | "drifting" | "topic_shifted" | "unknown";
   drift_note: string;
   needs_attention: string;
   blocker: string;
   goal_inferred: string;
+  current_step?: string;
   last_done: string;
   next_step: string;
   summary: string;
@@ -196,12 +226,14 @@ export interface SessionPresenceRecord {
 
 export interface ShellPresenceResponse {
   connected: boolean;
+  deviceId?: string;
   updatedAt: string | null;
   sessions: SessionPresenceRecord[];
 }
 
 export interface ShellPublishPresenceResult {
   accepted: number;
+  deviceId?: string;
   updatedAt: string;
   cloudSynced: boolean;
   cloudError?: string;
@@ -209,6 +241,7 @@ export interface ShellPublishPresenceResult {
 
 export interface ShellWorkTargetsResponse {
   connected: boolean;
+  deviceId?: string;
   syncedAt: string | null;
   objectives: ObjectiveSummary[];
   lanes: LaneSummary[];
@@ -375,9 +408,102 @@ export class ShellFeedUnsupportedError extends Error {
 /** How long the daemon waits before asking a feed-less server again. */
 export const FEED_UNSUPPORTED_RECHECK_MS = 60 * 60_000;
 
-const VALID_BINDING_MODES = new Set(["auto_hook", "explicit_user", "suggested", "unassigned"]);
-const VALID_BINDING_KINDS = new Set(["local_task", "board_story_readonly", "objective_only"]);
+/** Renew server-side 180s device leases every 60s even when telemetry is unchanged. */
+export const PRESENCE_KEEPALIVE_MS = 60_000;
+
+const DEVICE_FILENAME = "device.json";
+const DEVICE_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+
+function sanitizeDeviceIdValue(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("..") || !DEVICE_ID_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function deviceIdentityPath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(mindgraphDataDir(env), DEVICE_FILENAME);
+}
+
+/**
+ * Loads or generates a stable local device identity persisted at
+ * `~/.mindgraph/device.json` (mode `0600`). Allows `MINDGRAPH_DEVICE_ID`
+ * override when valid.
+ */
+export function loadOrCreateDeviceIdentity(
+  env: NodeJS.ProcessEnv = process.env,
+): LocalDeviceIdentity {
+  const hostRaw = (os.hostname() || "desktop").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 32) || "desktop";
+  const envOverride = sanitizeDeviceIdValue(env.MINDGRAPH_DEVICE_ID);
+  if (envOverride) {
+    return {
+      device_id: envOverride,
+      display_name: hostRaw,
+      platform: process.platform,
+    };
+  }
+
+  const filePath = deviceIdentityPath(env);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const existingId = sanitizeDeviceIdValue(parsed.device_id);
+    if (existingId) {
+      return {
+        device_id: existingId,
+        display_name: boundedString(parsed.display_name, 64) || hostRaw,
+        platform: boundedString(parsed.platform, 32) || process.platform,
+      };
+    }
+  } catch {
+    // File missing or corrupt — generate fresh stable identity below.
+  }
+
+  const suffix = crypto.randomBytes(4).toString("hex");
+  const slug = hostRaw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "device";
+  const identity: LocalDeviceIdentity = {
+    device_id: `${slug}-${suffix}`,
+    display_name: hostRaw,
+    platform: process.platform,
+  };
+
+  try {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeSync(fd, `${JSON.stringify(identity, null, 2)}\n`);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, filePath);
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Best-effort persistence (e.g., read-only filesystem); still return generated identity.
+  }
+
+  return identity;
+}
+
+const VALID_BINDING_MODES = new Set([
+  "cockpit_assigned",
+  "auto_hook",
+  "explicit_user",
+  "suggested",
+  "unassigned",
+]);
+const VALID_BINDING_KINDS = new Set([
+  "ticket_claim",
+  "ticket_observing",
+  "theme_lane",
+  "local_task",
+  "board_story_readonly",
+  "objective_only",
+  "unassigned",
+]);
 const VALID_ALIGNMENTS = new Set(["on_track", "drifted", "blocked", "ready_to_close", "unassigned"]);
+const VALID_DRIFT_STATES = new Set(["aligned", "drifting", "topic_shifted", "unknown"]);
 
 function boundedString(value: unknown, maxLen: number): string {
   if (typeof value !== "string") return "";
@@ -399,6 +525,11 @@ function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
   const modeStr = boundedString(rawBinding.binding_mode, 32);
   const kindStr = boundedString(rawBinding.binding_kind, 32);
   const alignStr = boundedString(raw.alignment, 32);
+  const driftStateStr = boundedString(raw.drift_state, 32);
+  const prUrlRaw = boundedString(raw.pr_url, 256);
+  const prUrl =
+    prUrlRaw.startsWith("https://") || prUrlRaw.startsWith("http://") ? prUrlRaw : undefined;
+  const currentStep = boundedString(raw.current_step, 160) || undefined;
   const detailsRaw = Array.isArray(raw.details) ? raw.details : [];
   const details: string[] = [];
   for (const item of detailsRaw.slice(0, 4)) {
@@ -429,14 +560,19 @@ function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
     host_label: boundedString(raw.host_label, 48),
     repo_id: boundedString(raw.repo_id, 160),
     branch: boundedString(raw.branch, 64),
+    ...(prUrl ? { pr_url: prUrl } : {}),
     state: boundedString(raw.state, 24) || "idle",
     alignment: (VALID_ALIGNMENTS.has(alignStr)
       ? alignStr
       : "unassigned") as SessionPresenceRecord["alignment"],
+    ...(VALID_DRIFT_STATES.has(driftStateStr)
+      ? { drift_state: driftStateStr as SessionPresenceRecord["drift_state"] }
+      : {}),
     drift_note: boundedString(raw.drift_note, 140),
     needs_attention: boundedString(raw.needs_attention, 24) || "none",
     blocker: boundedString(raw.blocker, 160),
     goal_inferred: boundedString(raw.goal_inferred, 120),
+    ...(currentStep ? { current_step: currentStep } : {}),
     last_done: boundedString(raw.last_done, 120),
     next_step: boundedString(raw.next_step, 120),
     summary: boundedString(raw.summary, 500),
@@ -509,13 +645,13 @@ function hashPresencePayload(sessions: SessionPresenceRecord[]): string {
 async function defaultPushPresence(
   env: NodeJS.ProcessEnv,
   sessions: SessionPresenceRecord[],
+  device: LocalDeviceIdentity,
 ): Promise<void> {
   const auth = await getValidDesktopToken(env);
   if (!auth) {
     return;
   }
   const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
-  const url = new URL(`${base}/v1/work-dashboard/sessions`);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${auth.token}`,
     "Content-Type": "application/json",
@@ -524,16 +660,42 @@ async function defaultPushPresence(
   if (auth.orgId) {
     headers["X-MindGraph-Org"] = auth.orgId;
   }
-  const response = await fetch(url, {
+
+  const deviceUrl = new URL(
+    `${base}/v1/work-dashboard/devices/${encodeURIComponent(device.device_id)}/sessions`,
+  );
+  const deviceResp = await fetch(deviceUrl, {
     method: "PUT",
     headers,
-    body: JSON.stringify({ sessions }),
+    body: JSON.stringify({
+      device: {
+        display_name: device.display_name,
+        platform: device.platform,
+      },
+      sessions,
+    }),
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   });
-  if (!response.ok) {
-    throw new Error(`Session presence sync failed (HTTP ${response.status}).`);
+  if (deviceResp.ok) {
+    return;
   }
+  // Backward-compatible fallback for older servers before Phase 1 deployment.
+  if (deviceResp.status === 404 || deviceResp.status === 405) {
+    const legacyUrl = new URL(`${base}/v1/work-dashboard/sessions`);
+    const legacyResp = await fetch(legacyUrl, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ sessions }),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (legacyResp.ok) {
+      return;
+    }
+    throw new Error(`Session presence sync failed (HTTP ${legacyResp.status}).`);
+  }
+  throw new Error(`Session presence sync failed (HTTP ${deviceResp.status}).`);
 }
 
 async function isSocketAlive(sockPath: string): Promise<boolean> {
@@ -590,10 +752,11 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     throw new Error(`Shell daemon requires an absolute Unix socket path, got: ${sockPath}`);
   }
 
+  const deviceIdentity = loadOrCreateDeviceIdentity(env);
   const fetchFeed: ShellFeedFetcher =
     opts.fetchFeed ?? ((cursor) => defaultFetchFeed(env, cursor));
   const pushPresence: ShellPresencePusher =
-    opts.pushPresence ?? ((sessions) => defaultPushPresence(env, sessions));
+    opts.pushPresence ?? ((sessions) => defaultPushPresence(env, sessions, deviceIdentity));
   const notify: BlockerNotifier = opts.notify ?? defaultNotifyBlocker;
   const checkQuietMode: QuietModeCheck = opts.quietMode ?? (() => false);
   const readConnectionStatus =
@@ -609,6 +772,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let sessionPresence: SessionPresenceRecord[] = [];
   let presenceUpdatedAt: string | null = null;
   let lastPushedPresenceHash: string | null = null;
+  let lastPushedPresenceAtMs = 0;
   let runtime: ShellRuntimeState = loadShellRuntimeState(env);
   let syncQueue: Promise<unknown> = Promise.resolve();
   // Which server said it has no work feed, and when to ask it again.
@@ -650,6 +814,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       sessionPresence = [];
       presenceUpdatedAt = null;
       lastPushedPresenceHash = null;
+      lastPushedPresenceAtMs = 0;
     }
     return status;
   }
@@ -667,6 +832,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     sessionPresence = [];
     presenceUpdatedAt = null;
     lastPushedPresenceHash = null;
+    lastPushedPresenceAtMs = 0;
     stopPolling();
     clearShellRuntimeState(env);
     runtime = { v: 1, notifiedEpisodes: [], dismissedEpisodes: [] };
@@ -1009,6 +1175,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           const result: ShellWorkTargetsResponse = !status.connected
             ? {
                 connected: false,
+                deviceId: deviceIdentity.device_id,
                 syncedAt: null,
                 objectives: [],
                 lanes: [],
@@ -1017,6 +1184,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               }
             : {
                 connected: true,
+                deviceId: deviceIdentity.device_id,
                 syncedAt: snapshot?.syncedAt ?? null,
                 objectives: snapshot ? snapshot.objectives.map((item) => ({ ...item })) : [],
                 lanes: snapshot ? snapshot.lanes.map((item) => ({ ...item })) : [],
@@ -1053,7 +1221,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
             const rec = sanitizeSessionPresence(item);
             if (rec) sanitized.push(rec);
           }
-          const updatedAt = new Date().toISOString();
+          const nowMs = Date.now();
+          const updatedAt = new Date(nowMs).toISOString();
           sessionPresence = sanitized;
           presenceUpdatedAt = updatedAt;
 
@@ -1061,11 +1230,15 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           let cloudSynced = true;
           let cloudError: string | undefined;
 
-          if (payloadHash !== lastPushedPresenceHash) {
+          const leaseKeepaliveDue =
+            sanitized.length > 0 && nowMs - lastPushedPresenceAtMs >= PRESENCE_KEEPALIVE_MS;
+
+          if (payloadHash !== lastPushedPresenceHash || leaseKeepaliveDue) {
             try {
               await pushPresence(clonePresenceRecords(sanitized));
               if (!disconnected) {
                 lastPushedPresenceHash = payloadHash;
+                lastPushedPresenceAtMs = nowMs;
               }
             } catch (error) {
               cloudSynced = false;
@@ -1077,6 +1250,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
           const result: ShellPublishPresenceResult = {
             accepted: sanitized.length,
+            deviceId: deviceIdentity.device_id,
             updatedAt,
             cloudSynced,
             ...(cloudError ? { cloudError } : {}),
@@ -1087,9 +1261,15 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         case "get_session_presence": {
           const status = currentConnection();
           const result: ShellPresenceResponse = !status.connected
-            ? { connected: false, updatedAt: null, sessions: [] }
+            ? {
+                connected: false,
+                deviceId: deviceIdentity.device_id,
+                updatedAt: null,
+                sessions: [],
+              }
             : {
                 connected: true,
+                deviceId: deviceIdentity.device_id,
                 updatedAt: presenceUpdatedAt,
                 sessions: clonePresenceRecords(sessionPresence),
               };

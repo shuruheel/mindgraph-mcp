@@ -1003,8 +1003,9 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     expect(pushedPayloads[2][0].session_key).toBe("azdaha:claude:sess-disc");
   });
 
-  it("defaultPushPresence sends authenticated PUT /v1/work-dashboard/sessions and handles HTTP 404 gracefully", async () => {
-    let responseStatus = 200;
+  it("persists stable device.json (0600), pushes to /devices/{id}/sessions, falls back to /sessions on 404, and degrades gracefully when undeployed", async () => {
+    let deviceEndpointStatus = 200;
+    let legacyEndpointStatus = 200;
     const received: Array<{
       method: string;
       url: string;
@@ -1012,24 +1013,32 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       orgHeader: string | undefined;
       contentType: string | undefined;
       accept: string | undefined;
-      body: { sessions: Array<Record<string, unknown>> };
+      body: {
+        device?: { display_name?: string; platform?: string };
+        sessions: Array<Record<string, unknown>>;
+      };
     }> = [];
 
     const server = http.createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk as Buffer);
       const text = Buffer.concat(chunks).toString("utf8");
+      const reqUrl = req.url || "";
       received.push({
         method: req.method || "",
-        url: req.url || "",
+        url: reqUrl,
         authorization: req.headers.authorization,
         orgHeader: req.headers["x-mindgraph-org"] as string | undefined,
         contentType: req.headers["content-type"],
         accept: req.headers.accept,
-        body: JSON.parse(text) as { sessions: Array<Record<string, unknown>> },
+        body: JSON.parse(text) as {
+          device?: { display_name?: string; platform?: string };
+          sessions: Array<Record<string, unknown>>;
+        },
       });
-      res.writeHead(responseStatus, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: responseStatus < 400 }));
+      const status = reqUrl.includes("/devices/") ? deviceEndpointStatus : legacyEndpointStatus;
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: status < 400 }));
     });
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1054,6 +1063,18 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       );
       await daemon.start();
 
+      // Verify device.json was persisted with owner-only mode 0600 and stays stable across calls.
+      const deviceFile = path.join(env.MINDGRAPH_HOME!, "device.json");
+      expect(fs.existsSync(deviceFile)).toBe(true);
+      const mode = fs.statSync(deviceFile).mode & 0o777;
+      expect(mode).toBe(0o600);
+      const persistedDevice = JSON.parse(fs.readFileSync(deviceFile, "utf8")) as {
+        device_id: string;
+        display_name: string;
+        platform: string;
+      };
+      expect(persistedDevice.device_id).toMatch(/^[a-zA-Z0-9._:-]{1,64}$/);
+
       const okRes = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
         id: "http-pub-1",
         method: "publish_session_presence",
@@ -1065,9 +1086,10 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
               harness: "claude",
               host_label: "sophia",
               repo_id: "github.com/shuruheel/mindgraph-mcp",
-              branch: "feat/session-presence-sync",
+              branch: "feat/unified-execution-sessions",
               state: "working",
               alignment: "on_track",
+              current_step: "Syncing device identity",
               observed_at: 1795932600,
             },
           ],
@@ -1077,22 +1099,56 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       if (!okRes.ok) throw new Error("expected ok");
       expect(okRes.result.accepted).toBe(1);
       expect(okRes.result.cloudSynced).toBe(true);
+      expect(okRes.result.deviceId).toBe(persistedDevice.device_id);
 
       expect(received).toHaveLength(1);
       expect(received[0]).toMatchObject({
         method: "PUT",
-        url: "/v1/work-dashboard/sessions",
+        url: `/v1/work-dashboard/devices/${encodeURIComponent(persistedDevice.device_id)}/sessions`,
         authorization: "Bearer atk_presence_test",
         orgHeader: "org_presence",
         contentType: "application/json",
         accept: "application/json",
       });
+      expect(received[0].body.device?.platform).toBe(process.platform);
       expect(received[0].body.sessions).toHaveLength(1);
       expect(received[0].body.sessions[0].session_key).toBe("sophia:claude:s1");
       expect("cwd" in received[0].body.sessions[0]).toBe(false);
 
-      // Simulate undeployed cloud endpoint returning 404.
-      responseStatus = 404;
+      // Simulate older server where /devices/{id}/sessions is 404 but legacy /sessions is 200.
+      deviceEndpointStatus = 404;
+      legacyEndpointStatus = 200;
+      const fallbackRes = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
+        id: "http-pub-fallback",
+        method: "publish_session_presence",
+        params: {
+          sessions: [
+            {
+              session_key: "sophia:claude:s1",
+              harness: "claude",
+              host_label: "sophia",
+              repo_id: "github.com/shuruheel/mindgraph-mcp",
+              branch: "feat/unified-execution-sessions",
+              state: "working",
+              alignment: "on_track",
+              current_step: "Fallback check",
+              observed_at: 1795932650,
+            },
+          ],
+        },
+      });
+      expect(fallbackRes.ok).toBe(true);
+      if (!fallbackRes.ok) throw new Error("expected ok");
+      expect(fallbackRes.result.cloudSynced).toBe(true);
+      expect(received).toHaveLength(3);
+      expect(received[1].url).toBe(
+        `/v1/work-dashboard/devices/${encodeURIComponent(persistedDevice.device_id)}/sessions`,
+      );
+      expect(received[2].url).toBe("/v1/work-dashboard/sessions");
+
+      // Simulate completely undeployed cloud returning 404 on both endpoints.
+      deviceEndpointStatus = 404;
+      legacyEndpointStatus = 404;
       const errRes = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {
         id: "http-pub-2",
         method: "publish_session_presence",
@@ -1103,7 +1159,7 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
               harness: "claude",
               host_label: "sophia",
               repo_id: "github.com/shuruheel/mindgraph-mcp",
-              branch: "feat/session-presence-sync",
+              branch: "feat/unified-execution-sessions",
               state: "idle",
               alignment: "on_track",
               observed_at: 1795932700,
@@ -1119,10 +1175,12 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
       const readBack = await queryShellDaemon<{
         connected: boolean;
+        deviceId?: string;
         sessions: SessionPresenceRecord[];
       }>(daemon.socketPath, { id: "http-get-1", method: "get_session_presence" });
       expect(readBack.ok).toBe(true);
       if (!readBack.ok) throw new Error("expected ok");
+      expect(readBack.result.deviceId).toBe(persistedDevice.device_id);
       expect(readBack.result.sessions[0].state).toBe("idle");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
