@@ -441,16 +441,29 @@ function isFeedReset(value: ShellFeedResult): value is ShellFeedReset {
 }
 
 function cloneSnapshot(snapshot: ShellSummarySnapshot): ShellSummarySnapshot {
+  const record = isRecord(snapshot) ? (snapshot as unknown as Record<string, unknown>) : {};
   return {
-    cursor: snapshot.cursor,
-    syncedAt: snapshot.syncedAt,
-    memberId: snapshot.memberId,
-    objectives: snapshot.objectives.map((item) => ({ ...item })),
-    blockers: snapshot.blockers.map((item) => ({ ...item })),
-    decisions: snapshot.decisions.map((item) => ({ ...item })),
-    updates: snapshot.updates.map((item) => ({ ...item })),
-    tasks: snapshot.tasks.map((item) => ({ ...item })),
-    lanes: snapshot.lanes.map((item) => ({ ...item })),
+    cursor: typeof record.cursor === "string" ? record.cursor : undefined,
+    syncedAt: typeof record.syncedAt === "string" ? record.syncedAt : new Date().toISOString(),
+    memberId: typeof record.memberId === "string" ? record.memberId : "",
+    objectives: Array.isArray(record.objectives)
+      ? (record.objectives as ObjectiveSummary[]).map((item) => ({ ...item }))
+      : [],
+    blockers: Array.isArray(record.blockers)
+      ? (record.blockers as BlockerSummary[]).map((item) => ({ ...item }))
+      : [],
+    decisions: Array.isArray(record.decisions)
+      ? (record.decisions as DecisionSummary[]).map((item) => ({ ...item }))
+      : [],
+    updates: Array.isArray(record.updates)
+      ? (record.updates as UpdateSummary[]).map((item) => ({ ...item }))
+      : [],
+    tasks: Array.isArray(record.tasks)
+      ? (record.tasks as TaskSummary[]).map((item) => ({ ...item }))
+      : [],
+    lanes: Array.isArray(record.lanes)
+      ? (record.lanes as LaneSummary[]).map((item) => ({ ...item }))
+      : [],
   };
 }
 
@@ -740,7 +753,7 @@ async function defaultFetchFeed(
     throw new Error("MindGraph is not connected.");
   }
   const base = assertEvalBaseUrl(baseUrl, env).replace(/\/+$/, "");
-  const url = new URL(`${base}/v1/work-dashboard/feed`);
+  const url = new URL(`${base}/v1/work-dashboard/widgets`);
   if (cursor) {
     url.searchParams.set("cursor", cursor);
   }
