@@ -212,6 +212,7 @@ const PLAN_READ_ACTIONS = new Set([
   "get_plan",
   "get_executions",
   "get_pending",
+  "get_decisions",
   "get_assessments",
   "resume_work",
 ]);

@@ -710,6 +710,35 @@ describe("mindgraph_plan dispatch (agent plan + procedure + risk + governance)",
     });
   });
 
+  it("get_decisions reads the project's decisions and links each to the dashboard", async () => {
+    const c = makeClient() as ReturnType<typeof makeClient> & { request: ReturnType<typeof vi.fn> };
+    c.request = vi.fn(async () => ({
+      items: [
+        { key: "card:a", class: "stopped", headline: "Work stopped", verb: "Review and retry", card_uid: "a" },
+        { key: "approval:t", class: "approval", headline: "Allow send_email?", verb: "Allow or deny", approval_id: "t" },
+        { key: "health:unassigned", class: "health", headline: "No one is working on this project", verb: "Start work" },
+      ],
+      counts: { stopped: 1, approval: 1, health: 1, review: 2 },
+    }));
+    const result = await handleTool(c, "mindgraph_plan", { action: "get_decisions", project_uid: "proj 1" });
+    expect(c.request).toHaveBeenCalledWith("GET", "/v1/projects/proj%201/decisions");
+    const body = JSON.parse(result.content[0].text);
+    expect(body.counts.review).toBe(2);
+    expect(body.items.map((i: { open_url: string }) => i.open_url)).toEqual([
+      "https://mindgraph.cloud/dashboard/agents?project=proj%201&card=a",
+      "https://mindgraph.cloud/dashboard/agents?project=proj%201&approval=t",
+      "https://mindgraph.cloud/dashboard/agents?project=proj%201",
+    ]);
+  });
+
+  it("get_decisions needs a project and never writes", async () => {
+    const c = makeClient() as ReturnType<typeof makeClient> & { request: ReturnType<typeof vi.fn> };
+    c.request = vi.fn();
+    const result = await handleTool(c, "mindgraph_plan", { action: "get_decisions" });
+    expect(result.isError).toBe(true);
+    expect(c.request).not.toHaveBeenCalled();
+  });
+
   it("governance read -> governance() with canonical action", async () => {
     const c = makeClient();
     await handleTool(c, "mindgraph_plan", { action: "get_pending", label: "L", task_uid: "t1" });
