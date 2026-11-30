@@ -361,7 +361,7 @@ describe("Tier 1 Omarchy wiring", () => {
     expect(manifest.id).toBe("mindgraph.status");
     expect(fs.existsSync(path.join(pkgDir, "quickshell", manifest.entryPoints.barWidget))).toBe(true);
     const installScript = fs.readFileSync(path.join(pkgDir, "mindgraph-mcp-omarchy.install"), "utf8");
-    expect(installScript).toContain("enable --now mindgraph-shell.service");
+    expect(installScript).not.toContain('_run_user_systemctl "enable');
     expect(installScript).toContain("disable --now mindgraph-shell.service");
     expect(installScript).toContain("desktop uninstall-bar");
   });

@@ -60,6 +60,27 @@ describe("mindgraph-mcp-omarchy.install", () => {
       "Run /usr/bin/mindgraph-mcp desktop reconcile to move your apps to this version.",
     );
   });
+
+  it("does not turn on the shell daemon, and says who can read its presence", () => {
+    const script = path.join(pkgDir, "mindgraph-mcp-omarchy.install");
+    const calls = (fn: string) =>
+      execFileSync(
+        "bash",
+        ["-c", `source "$1"; _run_user_systemctl() { printf 'systemctl %s\\n' "$*"; }; ${fn}`, "bash", script],
+        { env: cleanEnv(), encoding: "utf8" },
+      );
+    const install = calls("post_install");
+    expect(install).toContain("systemctl daemon-reload");
+    expect(install).not.toMatch(/^systemctl enable/m);
+    expect(install).toContain("every member of your MindGraph organization can read them");
+    expect(install).toContain("systemctl --user enable --now mindgraph-shell.service");
+    const upgrade = calls("post_upgrade");
+    expect(upgrade).not.toMatch(/^systemctl enable/m);
+    expect(upgrade).toContain("systemctl --user disable --now mindgraph-shell.service");
+    expect(fs.readFileSync(path.join(pkgDir, "install"), "utf8")).not.toMatch(
+      /^\s*systemctl --user enable/m,
+    );
+  });
 });
 
 describe("omarchy-memory-mindgraph uninstall-all", () => {

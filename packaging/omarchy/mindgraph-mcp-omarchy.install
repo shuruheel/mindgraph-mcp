@@ -10,14 +10,20 @@ _run_user_systemctl() {
 
 post_install() {
   _run_user_systemctl "daemon-reload"
-  _run_user_systemctl "enable --now mindgraph-shell.service"
+  # The shell daemon is not turned on here: it publishes this machine's session
+  # presence, which every member of the organization can read until MindGraph
+  # Cloud keeps presence private to its member.
   cat <<'EOF'
 ==> MindGraph for Omarchy installed.
-    If the background shell daemon is not yet active for your session, run:
-      systemctl --user enable --now mindgraph-shell.service
     Open the app launcher (Super + Alt + Space) and choose MindGraph.
     To add the MindGraph bar widget, run as yourself:
       mindgraph-mcp desktop install-bar
+    The background shell daemon (bar sync and session presence) is not turned on.
+    It publishes each session's repository origin, goal, branch and next steps,
+    and every member of your MindGraph organization can read them until MindGraph
+    Cloud keeps presence private to its member. Turn it on only once that Cloud
+    update has shipped, or if you are the only member of your organization:
+      systemctl --user enable --now mindgraph-shell.service
 EOF
 }
 
@@ -26,6 +32,10 @@ post_upgrade() {
   _run_user_systemctl "try-restart mindgraph-shell.service"
   cat <<'EOF'
 ==> Run /usr/bin/mindgraph-mcp desktop reconcile to move your apps to this version.
+    If mindgraph-shell.service is enabled, it now publishes session presence that
+    every member of your MindGraph organization can read until MindGraph Cloud
+    keeps presence private to its member. To stop it:
+      systemctl --user disable --now mindgraph-shell.service
 EOF
 }
 
