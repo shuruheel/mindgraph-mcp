@@ -598,3 +598,21 @@ it("stores the shell cadence and keeps bar-status's flags strict", async () => {
     await expect(runDesktop(args, nonTty)).rejects.toThrow("Usage: mindgraph-mcp desktop");
   }
 });
+
+it("keeps the saved connection when the person declines moving the enabled checkouts", async () => {
+  const file = path.join(io.env.MINDGRAPH_HOME!, "hooks.json");
+  const before = fs.readFileSync(file);
+  respond(route => {
+    if (route === "/nodes") return { items: [], has_more: false };
+    throw new Error(route);
+  });
+  const desktop = { ...io, secret: async () => "" };
+  answers = ["3", "http://127.0.0.1:18901", "", ""];
+  expect(await setupConnection(desktop, connection(io))).toBeUndefined();
+  expect(fs.readFileSync(file)).toEqual(before);
+  expect(shown.join("\n")).toContain("Nothing was changed; the saved connection stays in use.");
+
+  answers = ["3", "http://127.0.0.1:18901", "", "y"];
+  expect(await setupConnection(desktop, connection(io))).toMatchObject({ baseUrl: "http://127.0.0.1:18901" });
+  expect(loadHookEnv(io.env.MINDGRAPH_HOME!).baseUrl).toBe("http://127.0.0.1:18901");
+});

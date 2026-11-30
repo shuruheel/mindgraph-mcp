@@ -15,7 +15,7 @@ Turns session hooks on for the desktop server under browser sign-in, in Claude C
 
 ### Changed
 
-- **Browser sign-in gets session hooks again.** Desktop setup and `desktop reconcile` install the Claude Code and Codex hooks for every account MindGraph is registered in, with the registered binary.
+- **Browser sign-in gets session hooks again.** Desktop setup installs the Claude Code and Codex hooks for the apps you choose, with the registered binary. `desktop reconcile` refreshes existing MindGraph hook entries to the packaged form and leaves accounts without them alone; run `desktop setup` to add them there.
 - **Stable packaged hook command.** Run from the package, `install-hooks --scope user` writes `sh -c '[ -x /usr/bin/mindgraph-mcp ] || exit 0; exec /usr/bin/mindgraph-mcp hook --harness <h> --owner mindgraph'`. It never changes across upgrades and does nothing once the package is gone; refresh, ownership checks and `uninstall-hooks` recognise it.
 - **`desktop welcome` turns on `mindgraph-shell.service`** when it is not running, without asking: hooks rely on its sign-in renewal. A masked unit is left alone and reported.
 - **Session presence is held back** until MindGraph Cloud keeps it private to its member: the shell service sends no presence (member or device route, no keepalive), while sign-in renewal, the feed and the bar work as before. `desktop doctor` and `desktop status` say "Session presence: held until MindGraph Cloud keeps it private".

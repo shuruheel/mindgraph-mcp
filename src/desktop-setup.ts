@@ -242,9 +242,10 @@ export async function setupConnection(
     // only another server, organization or account changes where the
     // enabled checkouts' memory goes.
     if (reusable && connectionMoved(saved, next) && loadConsentStore(io.env).store?.roots.length) {
-      // N keeps the enabled checkouts as they are, and the sign-in goes on.
+      // A genuine move needs consent: N keeps the saved connection.
       if ((await io.ask("Use the new connection for ALL previously enabled checkouts on this machine? [y/N] ")).trim().toLowerCase() !== "y") {
-        io.out("The previously enabled checkouts keep their Space links; their memory now goes to this connection.");
+        io.out("Nothing was changed; the saved connection stays in use.");
+        return;
       }
     }
     checkConnection(io, saved);
