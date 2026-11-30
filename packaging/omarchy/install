@@ -79,5 +79,7 @@ else
   /usr/bin/mindgraph-mcp desktop install-menu
   /usr/bin/mindgraph-mcp desktop install-bar || echo "MindGraph bar widget not added; run: mindgraph-mcp desktop install-bar" >&2
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable --now mindgraph-shell.service >/dev/null 2>&1 || true
+  # The shell daemon publishes session presence that every organization member
+  # can read until Cloud keeps it private, so it is not turned on here.
+  echo "The shell daemon is not turned on. Once MindGraph Cloud keeps presence private, or if you are the only member of your organization, run: systemctl --user enable --now mindgraph-shell.service"
 fi
