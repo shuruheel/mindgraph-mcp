@@ -295,7 +295,7 @@ export function isBarState(value: unknown): value is BarState {
 
 /** The bar's status word and remedy for each state other than `connected`. */
 export const BAR_REMEDIES: Record<Exclude<BarState, "connected">, { status: string; remedy: string }> = {
-  signed_out: { status: "Signed out", remedy: "MindGraph is signed out — open Omarchy menu to connect." },
+  signed_out: { status: "Signed out", remedy: "Sign in again: open MindGraph in the app launcher." },
   needs_sign_in: {
     status: "Sign in again",
     remedy: "Open MindGraph in the app launcher, or run /usr/bin/mindgraph-mcp desktop welcome.",

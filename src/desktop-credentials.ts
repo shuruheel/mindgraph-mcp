@@ -1,5 +1,11 @@
 import { isLoopbackUrl } from "./eval-guard.js";
-import { getValidDesktopToken, loadDeviceAuth, type TokenRefreshFn } from "./device-auth.js";
+import {
+  DesktopCredentialError,
+  getValidDesktopToken,
+  loadDeviceAuth,
+  type DesktopCredentialProblem,
+  type TokenRefreshFn,
+} from "./device-auth.js";
 import { loadHookEnv, mindgraphConfigDir, stableAgentId } from "./hook-env.js";
 
 export const DEFAULT_CLOUD_API = "https://api.mindgraph.cloud";
@@ -10,6 +16,15 @@ export interface DesktopCredentials {
   orgId?: string;
   agentId: string;
   source: "device_grant" | "api_key" | "loopback" | "none";
+  /**
+   * Set when the stored sign-in could not be refreshed: `needs_sign_in`
+   * (refused; only a new sign-in helps) or `unreachable` (try again later).
+   * `apiKey` is then the stored, expired token, as the synchronous resolver
+   * reports it, and must not be used for a request.
+   */
+  problem?: DesktopCredentialProblem;
+  /** The refresh failure, for logs and health records. */
+  problemDetail?: string;
 }
 
 /**
@@ -60,9 +75,13 @@ export function resolveDesktopCredentialsSync(
 }
 
 /**
- * Resolve desktop credentials for runtime callers (MCP `desktop-agent`, hooks,
- * checkout resolver). When a PKCE device grant is present, transparently
+ * Resolve desktop credentials for runtime callers (hooks, `desktop welcome`
+ * and the desktop menu). When a PKCE device grant is present, transparently
  * refreshes expiring tokens under `token.lock`.
+ *
+ * A refresh that fails does not throw: the stored record comes back with
+ * `problem` set, so a caller can offer a new sign-in, or fail open, instead
+ * of stopping. Any other error (a refused `MINDGRAPH_HOME`) still throws.
  */
 export async function resolveDesktopCredentials(
   env: NodeJS.ProcessEnv = process.env,
@@ -73,7 +92,13 @@ export async function resolveDesktopCredentials(
   const agentId = stored.agentId || stableAgentId();
   const device = loadDeviceAuth(env);
   if (device) {
-    const valid = await getValidDesktopToken(env, opts);
+    let valid: Awaited<ReturnType<typeof getValidDesktopToken>>;
+    try {
+      valid = await getValidDesktopToken(env, opts);
+    } catch (error) {
+      if (!(error instanceof DesktopCredentialError)) throw error;
+      return { ...resolveDesktopCredentialsSync(env), problem: error.code, problemDetail: error.message };
+    }
     if (valid) {
       return {
         baseUrl: valid.baseUrl,

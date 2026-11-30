@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  DesktopCredentialError,
   DesktopSignInRequiredError,
   SIGN_IN_AGAIN_TEXT,
   clearDeviceAuth,
@@ -15,6 +16,7 @@ import {
   type DeviceAuthRecord,
 } from "../src/device-auth.js";
 import { mindgraphRuntimeDir } from "../src/hook-env.js";
+import { classifyShellError } from "../src/shell-daemon.js";
 import { tempDir } from "./fixtures/consent.js";
 
 let tmp: string;
@@ -224,6 +226,32 @@ describe("Multi-process device auth store", () => {
     await expect(getValidDesktopToken(env, { fetchFn: flaky })).rejects.toThrow("HTTP 503");
     await expect(getValidDesktopToken(env, { fetchFn: flaky })).rejects.toThrow("HTTP 503");
     expect(calls).toBe(2);
+    expect(desktopSignInRequired(env)).toBeUndefined();
+  });
+
+  it("the latched refusal is a needs_sign_in credential error; an unreachable one reads as offline to the daemon", async () => {
+    saveDeviceAuth(makeRecord({ expiresAt: Date.now() - 1_000 }), env);
+    let calls = 0;
+    const refused = (async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ error: "invalid_client" }), { status: 401 });
+    }) as typeof fetch;
+    const error = await getValidDesktopToken(env, { fetchFn: refused }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(DesktopSignInRequiredError);
+    expect(error).toBeInstanceOf(DesktopCredentialError);
+    expect(error).toMatchObject({ code: "needs_sign_in", retriable: false, reason: "invalid_client" });
+    await expect(getValidDesktopToken(env, { fetchFn: refused })).rejects.toBeInstanceOf(DesktopSignInRequiredError);
+    expect(calls).toBe(1);
+    expect(classifyShellError(error)).toBe("needs_sign_in");
+
+    saveDeviceAuth(makeRecord({ expiresAt: Date.now() - 1_000 }), env);
+    const offline = await getValidDesktopToken(env, {
+      fetchFn: (async () => {
+        throw new TypeError("fetch failed");
+      }) as typeof fetch,
+    }).catch((e: unknown) => e);
+    expect(offline).toMatchObject({ code: "unreachable", retriable: true });
+    expect(classifyShellError(offline)).toBe("network");
     expect(desktopSignInRequired(env)).toBeUndefined();
   });
 });

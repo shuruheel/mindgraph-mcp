@@ -41,6 +41,7 @@ import {
   refusalResult,
   type ConsentCheck,
 } from "./consent-refusal.js";
+import { signInRefusalResult, type SignInRefusalPayload } from "./sign-in-refusal.js";
 
 export type { GeneratedToolsEntry, GovernanceLatch };
 
@@ -74,6 +75,11 @@ export interface ServerWiring {
    * for the coding profile; a local coding server without it refuses
    * everything. Hosted mode and the general profile are not gated. */
   consent?: (callCwd?: unknown) => ConsentCheck | Promise<ConsentCheck>;
+  /** The desktop sign-in, asked before the consent gate on every tools/list,
+   * tools/call and resources/read: undefined when a usable credential
+   * exists, else the answer each of them gives (sign in again, unreachable).
+   * Supplied by the stdio entry for the desktop-agent only. */
+  signInCheck?: () => Promise<SignInRefusalPayload | undefined>;
 }
 
 /** A call's own directory: `invocation_context.cwd` when the key is there
@@ -102,8 +108,9 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
   );
 
   server.setRequestHandler('tools/list', async () => {
-    // Where MindGraph is off, only the static list: fetching the ontology's
-    // tools is a request.
+    // Where MindGraph is off, or has no usable sign-in, only the static list:
+    // fetching the ontology's tools is a request.
+    if (wiring.signInCheck && (await wiring.signInCheck())) return { tools: toolsForProfile(wiring.profile) };
     if (gate && !(await gate()).allowed) return { tools: toolsForProfile(wiring.profile) };
     // Static tools + per-object-type read tools generated from the active
     // ontology (never throws — empty set if the manifest endpoint is absent).
@@ -134,6 +141,11 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
       hosted?.log?.({ event: "tool_refused", tool: name, agent_id: wiring.agentId, code: "not_available" });
       return refusal;
     }
+
+    // Without a usable sign-in nothing is looked up or sent: recognition,
+    // governance and the tool all need one. The answer says what to do.
+    const signIn = await wiring.signInCheck?.();
+    if (signIn) return signInRefusalResult(signIn);
 
     // Where MindGraph is off nothing else runs: no hook lookup, governance
     // probe, ontology fetch or tool. Reads are refused too; each one is a
@@ -241,6 +253,8 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
   });
 
   server.setRequestHandler('resources/read', async (request) => {
+    const signIn = await wiring.signInCheck?.();
+    if (signIn) throw new Error(JSON.stringify(signIn));
     const check = await gate?.();
     if (check && !check.allowed) throw new Error(JSON.stringify(check.payload));
     return readGovernedResource(

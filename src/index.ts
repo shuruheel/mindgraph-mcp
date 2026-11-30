@@ -1,6 +1,6 @@
 import { resolveRuntimeConsent } from "./checkout-recognition.js";
 import { installBoundAgentFetch } from "./agent-identity.js";
-import { getValidDesktopToken } from "./device-auth.js";
+import { createDesktopSessionAuth, withinBudget } from "./desktop-session-auth.js";
 import { queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
 import fs from "node:fs";
@@ -69,8 +69,11 @@ const HARNESS = process.env.MINDGRAPH_HARNESS || "generic";
 // so it works only where the user turned MindGraph on. The general profile
 // is not gated.
 const GATED = PROFILE === "coding";
+// The desktop-agent under a browser sign-in, or signed out: the credential
+// is read for every request, so the server starts without a usable one.
+const DESKTOP_AUTH = process.env.MINDGRAPH_DESKTOP_AUTH === "1";
 
-if (!API_KEY && !(GATED && isLoopbackUrl(BASE_URL))) {
+if (!API_KEY && !DESKTOP_AUTH && !(GATED && isLoopbackUrl(BASE_URL))) {
   console.error(
     "Error: MINDGRAPH_API_KEY environment variable is required.\n" +
       "Get your API key at https://mindgraph.cloud/dashboard/settings/api-keys\n" +
@@ -85,31 +88,11 @@ if (!API_KEY && !(GATED && isLoopbackUrl(BASE_URL))) {
 // Installed first, so it sees the token the refresh below puts on the request.
 installBoundAgentFetch();
 
-// Long-lived desktop-agent sessions launched with a PKCE device grant refresh
-// expiring bearer tokens transparently on every MindGraph API request.
-if (process.env.MINDGRAPH_DESKTOP_AUTH === "1") {
-  const nativeFetch = globalThis.fetch.bind(globalThis);
-  const apiPrefix = BASE_URL.replace(/\/+$/, "");
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (url.startsWith(apiPrefix)) {
-      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-      const existingAuth = headers.get("authorization");
-      if (existingAuth?.startsWith("Bearer ")) {
-        try {
-          const valid = await getValidDesktopToken(process.env, { fetchFn: nativeFetch });
-          if (valid?.token) {
-            headers.set("Authorization", `Bearer ${valid.token}`);
-            return nativeFetch(input, { ...init, headers });
-          }
-        } catch {
-          // Fall through with existing header; server response surfaces auth failure.
-        }
-      }
-    }
-    return nativeFetch(input, init);
-  }) as typeof fetch;
-}
+// Long-lived desktop-agent sessions read the sign-in on every MindGraph API
+// request, refreshing an expiring token then. A request with no usable
+// sign-in is not sent; every tool call answers why (desktop-session-auth.ts).
+const DESKTOP_SESSION = DESKTOP_AUTH ? createDesktopSessionAuth({ baseUrl: BASE_URL }) : undefined;
+DESKTOP_SESSION?.install();
 
 const client = new MindGraph({
   baseUrl: BASE_URL,
@@ -295,20 +278,42 @@ const buildServer = () => buildMindGraphServer({
   memory: MEMORY_RUNTIME_CONFIG,
   resolveHookFields: (name, args) => resolvePendingCall(name, args),
   ...(consentGate ? { consent: consentGate } : {}),
+  ...(DESKTOP_SESSION ? { signInCheck: DESKTOP_SESSION.check } : {}),
 });
 
 // ── Start ─────────────────────────────────────────────────────────────
 
+/** The longest the startup lookup may hold the app's `initialize` (Codex
+ * gives a server about 10 s). Whatever it has not learned by then, every
+ * call checks again. */
+const STARTUP_LOOKUP_BUDGET_MS = 2_500;
+
+/** This directory's decision before serving, or undefined when it cannot be
+ * known yet: signed out, a refused sign-in, or a Cloud that is slow or
+ * unreachable. Signed out, nothing is looked up at all. */
+async function startupDecision(): Promise<ConsentDecision | undefined> {
+  if (!DESKTOP_SESSION) return sessionDecisionAsync();
+  const session = DESKTOP_SESSION;
+  const lookup = (async () => ((await session.check()) ? undefined : sessionDecisionAsync()))();
+  try {
+    const outcome = await withinBudget(lookup, STARTUP_LOOKUP_BUDGET_MS);
+    return outcome.settled ? outcome.value : undefined;
+  } catch (error) {
+    // Never a reason not to start: each call meets the same failure and reports it.
+    console.error(`[mindgraph-mcp] startup check failed: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
 async function main() {
   if (GATED) {
-    const resolved = START_DECISION?.state === "on" ? START_DECISION : await sessionDecisionAsync();
-    // A lookup that failed at startup is not "off": the instructions must not
-    // tell the model to leave the tools alone for the whole connection, since
-    // the next call checks again.
-    if (resolved.state !== "on" && resolved.reason === "could_not_check") {
+    const resolved = START_DECISION?.state === "on" ? START_DECISION : await startupDecision();
+    if (!resolved || (resolved.state !== "on" && resolved.reason === "could_not_check")) {
+      // "Off" would be a guess (a lookup that did not finish, or failed), and
+      // the instructions hold for the whole connection; each call checks
+      // again and answers for itself.
       INSTRUCTIONS = INSTRUCTIONS.replace(`\n\n${CONSENT_OFF_INSTRUCTION}`, "");
-    }
-    if (resolved.state === "on") {
+    } else if (resolved.state === "on") {
       if (START_DECISION?.state !== "on") {
         INSTRUCTIONS = INSTRUCTIONS.replace(`\n\n${CONSENT_OFF_INSTRUCTION}`, "");
       }
@@ -343,7 +348,9 @@ async function main() {
   );
 }
 
-main().catch((error) => {
+/** Settles once the server answers on stdio; the desktop-agent starts its
+ * background work (the automatic link) after it. */
+export const serving: Promise<void> = main().catch((error) => {
   console.error("Fatal error:", error);
   process.exit(1);
 });
