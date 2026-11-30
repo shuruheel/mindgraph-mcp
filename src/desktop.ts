@@ -6,7 +6,9 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { MindGraph } from "mindgraph";
 import { openBrowser } from "./browser-connect.js";
-import { configureAgent, configureSelectedAgents, selectCodingApps } from "./desktop-agent.js";
+import { configureAgent, configureSelectedAgents, HOOKS_LATER_TEXT, selectCodingApps } from "./desktop-agent.js";
+import { doctorApps, isProblem, reconcileRegistrations, registrationBuild, restoreRegistrations, type DoctorAppEntry, type RegistrationOutcome } from "./desktop-registration.js";
+import { BUILD_ID } from "./build-info.js";
 import { CLOUD_API, checkConnection, connection, graphClient, humanSetup, linkProject, pick, projectIdentity, reconnectPreference, record, setupConnection, type DesktopIo } from "./desktop-setup.js";
 import {
   addExcludedDirectory,
@@ -23,15 +25,16 @@ import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hoo
 import { clearShellRuntimeState, describeShellCadence, formatBarStatus, isBarState, loadShellCadence, saveShellCadence, SHELL_CADENCE_NAMES, type BarDecisionInput, type BarLaneInput, type BarServer, type BarState, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type ShellCadence, type WidgetKind } from "./shell-widgets.js";
 import { createShellDaemon, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
-import { loadConsentStore, pathContains, resolveConsent, writeConsent, type PinnedRepository } from "./consent.js";
+import { isVoidAgentLink, loadConsentStore, pathContains, removeVoidAgentLinks, resolveConsent, writeConsent, type ConsentRoot, type PinnedRepository } from "./consent.js";
 import { AUTO_LINK_COMMAND } from "./auto-link.js";
 import { canCheckbox, checkboxPrompt, type CheckboxItem } from "./terminal-select.js";
 import { displayPath } from "./consent-cli.js";
 import { printable } from "./consent-plan.js";
 import { evalAppConfigRefusal, evalHomeRefusal, isLoopbackUrl } from "./eval-guard.js";
 import { Writable } from "node:stream";
-import { updateMenu } from "./omarchy-menu.js";
-import { installBarPlugin, uninstallBarPlugin } from "./omarchy-bar.js";
+import { hasMenuBlock, updateMenu } from "./omarchy-menu.js";
+import { BAR_PLUGIN_ID, installBarPlugin, omarchyPluginsDir, refreshPackagedBarPlugin, uninstallBarPlugin } from "./omarchy-bar.js";
+import { spawnSync } from "node:child_process";
 import { renderContext, renderResumeContext } from "./render.js";
 import { isMissingSpace, isSearchUnavailable, NO_SAVED_MEMORY_TEXT, SEARCH_UNAVAILABLE_TEXT } from "./session-block.js";
 
@@ -522,6 +525,7 @@ async function welcome(io: DesktopIo): Promise<void> {
     if (!next) return;
     saved = next;
   }
+  await firstRunDesktopEntries(io, true);
   const selection = await selectCodingApps(io);
   if (!selection) return;
   if (!selection.length) {
@@ -538,16 +542,288 @@ async function welcome(io: DesktopIo): Promise<void> {
     : `Setup finished for ${ready}. Automatic recognition is off, so link each repository with mindgraph-mcp on.`);
 }
 
+/** `~/.config` for the Omarchy menu and plugins, from the given environment. */
+function desktopConfigHome(env: NodeJS.ProcessEnv): string {
+  return env.XDG_CONFIG_HOME || path.join(env.HOME || os.homedir(), ".config");
+}
+
+function desktopHome(env: NodeJS.ProcessEnv): string {
+  return env.HOME || os.homedir();
+}
+
+function runtimeRecordPath(io: DesktopIo, name: string): string {
+  return path.join(mindgraphRuntimeDir(io.env), `${name}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
+}
+
+function writeRuntimeRecord(file: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+const RECONCILE_USAGE = "Usage: mindgraph-mcp desktop reconcile [--dry-run] [--restore-registrations <backup file>]";
+
+/**
+ * `desktop reconcile [--dry-run] [--restore-registrations <backup>]`:
+ * non-interactive. Moves every MindGraph app registration to this install
+ * (never adds an app, never touches another tool's entry), removes automatic
+ * links into an agent's own Space, and brings the Omarchy menu block and an
+ * unedited bar widget up to date. Prints every change; throws (exit 1) when
+ * anything needed attention. `--dry-run` writes nothing.
+ */
+async function runReconcile(rest: string[], io: DesktopIo): Promise<void> {
+  const refusal = evalHomeRefusal(io.env);
+  if (refusal) throw new Error(refusal);
+  let dryRun = false;
+  let restoreFrom: string | undefined;
+  for (let i = 0; i < rest.length; i += 1) {
+    if (rest[i] === "--dry-run" && !dryRun) dryRun = true;
+    else if (rest[i] === "--restore-registrations" && restoreFrom === undefined && rest[i + 1] && !rest[i + 1].startsWith("-")) restoreFrom = rest[++i];
+    else if (rest[i] === "--dev-command") throw new Error("reconcile never registers a development build. Use mindgraph-mcp desktop setup --dev-command <cli.js> at a terminal.");
+    else throw new Error(RECONCILE_USAGE);
+  }
+  const prefix = dryRun ? "[dry run] " : "";
+  const say = (line: string) => io.out(printable(`${prefix}${line}`));
+  let problems = 0;
+  const report = (outcomes: RegistrationOutcome[]) => {
+    for (const outcome of outcomes) {
+      if (isProblem(outcome)) problems += 1;
+      say(`${isProblem(outcome) ? "Needs attention: " : ""}${outcome.message}`);
+    }
+  };
+
+  if (restoreFrom !== undefined) {
+    const file = path.resolve(io.cwd || process.cwd(), restoreFrom);
+    const { outcomes, backup } = restoreRegistrations(file, io.env, { dryRun, cwd: io.cwd || process.cwd() });
+    report(outcomes);
+    if (backup.used) say(`Saved the entries it replaced in ${backup.file}.`);
+  } else {
+    const { outcomes, backup } = reconcileRegistrations(io.env, { dryRun, agentCommand: io.agentCommand, cwd: io.cwd || process.cwd() });
+    report(outcomes);
+    if (backup.used) say(`Saved the previous entries in ${backup.file}. Undo with: mindgraph-mcp desktop reconcile --restore-registrations ${backup.file}`);
+
+    // Automatic links into an agent's own Space (repository-space.ts).
+    const loaded = loadConsentStore(io.env);
+    const voidLinks = (loaded.store?.roots ?? []).filter(isVoidAgentLink);
+    if (voidLinks.length) {
+      const names = voidLinks.map(root => displayPath(root.root)).join(", ");
+      if (dryRun) {
+        say(`Would remove ${voidLinks.length} automatic link${voidLinks.length === 1 ? "" : "s"} into an agent's own Space: ${names}.`);
+      } else {
+        let removed: ConsentRoot[] = [];
+        const file = runtimeRecordPath(io, "removed-links");
+        writeConsent(store => { removed = removeVoidAgentLinks(store); }, { env: io.env });
+        if (removed.length) {
+          writeRuntimeRecord(file, { v: 1, removedAt: new Date().toISOString(), roots: removed });
+          say(`Removed ${removed.length} automatic link${removed.length === 1 ? "" : "s"} into an agent's own Space (${names}); recorded in ${file}.`);
+        }
+      }
+    }
+
+    const status = desktopConnectionStatus(io.env, CLOUD_API);
+    say(status.connected && status.authMode !== "device_grant"
+      ? "Session hook entries were left as they are; desktop setup refreshes them."
+      : HOOKS_LATER_TEXT);
+
+    const omarchyRefusal = evalAppConfigRefusal("Omarchy", io.env);
+    if (omarchyRefusal) {
+      say(`The Omarchy menu and bar widget were skipped: ${omarchyRefusal}`);
+    } else {
+      const configHome = desktopConfigHome(io.env);
+      try {
+        if (hasMenuBlock(configHome)) {
+          const result = updateMenu(true, configHome, { connected: status.connected, dryRun });
+          say(result === "Menu already installed." ? "The Omarchy menu is current." : result);
+        }
+      } catch (error) {
+        problems += 1;
+        say(`Needs attention: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        const bar = refreshPackagedBarPlugin({ home: desktopHome(io.env), dryRun });
+        if (bar.result !== "not_installed") say(bar.message);
+        // An edited widget is the person's: reported, not counted as a failure.
+      } catch (error) {
+        problems += 1;
+        say(`Needs attention: the bar widget was not updated (${error instanceof Error ? error.message : String(error)}).`);
+      }
+    }
+  }
+  if (dryRun) say("Nothing was changed.");
+  if (problems) throw new Error(`Reconcile finished with ${problems} item${problems === 1 ? "" : "s"} that need${problems === 1 ? "s" : ""} attention (above).`);
+}
+
+interface ServiceReport {
+  checked: boolean;
+  execStart: string | null;
+  loadState: string | null;
+  unitFileState: string | null;
+  activeState: string | null;
+  build: string | null;
+}
+
+/** The shell service as systemd reports it; read-only. */
+function serviceReport(env: NodeJS.ProcessEnv): ServiceReport {
+  const result = spawnSync("systemctl", ["--user", "show", "mindgraph-shell.service", "--property=ExecStart,LoadState,UnitFileState,ActiveState"], {
+    env, encoding: "utf8", timeout: 5000,
+  });
+  if (result.status !== 0 || typeof result.stdout !== "string") {
+    return { checked: false, execStart: null, loadState: null, unitFileState: null, activeState: null, build: null };
+  }
+  const value = (key: string): string | null => {
+    const line = result.stdout.split(/\r?\n/).find(l => l.startsWith(`${key}=`));
+    const found = line?.slice(key.length + 1).trim();
+    return found ? found : null;
+  };
+  const rawExec = value("ExecStart");
+  const argv = rawExec ? (/argv\[\]=([^;]*)/.exec(rawExec)?.[1].trim() ?? rawExec) : null;
+  const words = argv ? argv.split(/\s+/) : [];
+  return {
+    checked: true,
+    execStart: argv,
+    loadState: value("LoadState"),
+    unitFileState: value("UnitFileState"),
+    activeState: value("ActiveState"),
+    build: words.length ? registrationBuild({ command: words[0], args: words.slice(1) }) ?? null : null,
+  };
+}
+
+type SignInState = "connected" | "needs_sign_in" | "unreachable" | "signed_out";
+
+/** The local sign-in state; the running shell service's view when it
+ * answers on its socket. No network call. */
+async function signInReport(env: NodeJS.ProcessEnv): Promise<{ state: SignInState; authMode: string | null; checkedByService: boolean }> {
+  const status = desktopConnectionStatus(env, CLOUD_API);
+  if (!status.connected) return { state: "signed_out", authMode: null, checkedByService: false };
+  try {
+    const res = await queryShellDaemon(shellSocketPath(env), { id: "doctor", method: "get_summary" }, 800);
+    const state = res.ok ? (res.result as { state?: unknown } | undefined)?.state : undefined;
+    if (isBarState(state)) {
+      const mapped: SignInState = state === "needs_sign_in" ? "needs_sign_in" : state === "offline" ? "unreachable" : state === "signed_out" ? "signed_out" : "connected";
+      return { state: mapped, authMode: status.authMode, checkedByService: true };
+    }
+  } catch {
+    // The service is not running: report the stored sign-in.
+  }
+  return { state: "connected", authMode: status.authMode, checkedByService: false };
+}
+
+/**
+ * `desktop doctor [--json]`: read-only. Per app, whether MindGraph's entry is
+ * present and this install's, whether its target exists, and its build; the
+ * shell service; the sign-in; this folder's link. No network call and no
+ * write.
+ */
+async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
+  if (rest.some(arg => arg !== "--json") || rest.length > 1) throw new Error("Usage: mindgraph-mcp desktop doctor [--json]");
+  const refusal = evalHomeRefusal(io.env);
+  if (refusal) throw new Error(refusal);
+  const cwd = io.cwd || process.cwd();
+  const apps = doctorApps(io.env, cwd, io.agentCommand);
+  const service = serviceReport(io.env);
+  const signIn = await signInReport(io.env);
+  const decision = sessionConsent(cwd, io.env);
+  const report = {
+    v: 1,
+    build: BUILD_ID,
+    register: { command: apps.canonical, error: apps.canonicalError },
+    apps: apps.apps,
+    service,
+    signIn,
+    cwd: {
+      path: cwd,
+      state: decision.state,
+      root: decision.root ?? null,
+      spaceUid: decision.state === "on" ? decision.space_uid : null,
+    },
+  };
+  if (rest[0] === "--json") {
+    io.out(JSON.stringify(report));
+    return;
+  }
+  const appLine = (entry: DoctorAppEntry): string => {
+    const label = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", opencode: "OpenCode" }[entry.app];
+    if (!entry.present) return `${label} (${entry.where}): not registered`;
+    const state = entry.canonical ? "this install" : "not this install";
+    return `${label} (${entry.where}): ${[entry.command, ...entry.args].join(" ")} · ${state}${entry.build ? ` · build ${entry.build}` : ""}`;
+  };
+  io.out(`MindGraph ${BUILD_ID}`);
+  io.out(apps.canonical ? `Apps should run: ${apps.canonical} desktop-agent <app>` : `Apps should run: unknown (${apps.canonicalError ?? "no command"})`);
+  for (const entry of apps.apps) {
+    io.out(printable(appLine(entry)));
+    for (const issue of entry.issues) io.out(printable(`  ${issue.level}: ${issue.text}`));
+  }
+  io.out(service.checked
+    ? printable(`Shell service: ${service.execStart ?? "no ExecStart"} · ${service.unitFileState ?? "unknown"} · ${service.activeState ?? "unknown"}${service.build ? ` · build ${service.build}` : ""}`)
+    : "Shell service: could not be checked (systemctl --user unavailable)");
+  const signInText = { connected: "connected", needs_sign_in: "needs sign-in", unreachable: "unreachable", signed_out: "signed out" }[signIn.state];
+  io.out(`Sign-in: ${signInText}${signIn.authMode ? ` (${signIn.authMode})` : ""}${signIn.state === "connected" && !signIn.checkedByService ? " (stored; not checked live)" : ""}`);
+  io.out(printable(`This folder: ${decision.state === "on" ? `on${decision.space_uid ? ` · ${decision.space_uid}` : ""}` : decision.state}`));
+}
+
+/** `desktop setup --dev-command <absolute cli.js>`: only at a terminal. */
+function devCommandFrom(rest: string[], io: DesktopIo): string | undefined {
+  if (!rest.length) return undefined;
+  if (rest.length !== 2 || rest[0] !== "--dev-command") throw new Error("Usage: mindgraph-mcp desktop setup [--dev-command <absolute path to dist/cli.js>]");
+  if (!io.stdin.isTTY || !io.stdout.isTTY) {
+    throw new Error("--dev-command works only in an interactive desktop setup at a terminal. Nothing was changed.");
+  }
+  const file = rest[1];
+  if (!path.isAbsolute(file) || path.basename(file) !== "cli.js" || !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error("--dev-command needs the absolute path of a built dist/cli.js.");
+  }
+  return file;
+}
+
+/** First run on an Omarchy desktop: add the menu block when there is none,
+ * and offer the bar widget once. Never in an evaluation run, never on a
+ * desktop without Omarchy's configuration. */
+export async function firstRunDesktopEntries(io: DesktopIo, connected: boolean): Promise<void> {
+  if (evalAppConfigRefusal("Omarchy", io.env)) return;
+  const configHome = desktopConfigHome(io.env);
+  if (!fs.existsSync(path.join(configHome, "omarchy"))) return;
+  try {
+    if (!hasMenuBlock(configHome)) io.out(printable(updateMenu(true, configHome, { connected })));
+  } catch (error) {
+    io.out(printable(`The Omarchy menu entries were not added: ${error instanceof Error ? error.message : String(error)}`));
+  }
+  const home = desktopHome(io.env);
+  const offered = path.join(mindgraphRuntimeDir(io.env), "bar-widget-offered");
+  if (fs.existsSync(path.join(omarchyPluginsDir(home), BAR_PLUGIN_ID)) || fs.existsSync(offered)) return;
+  fs.mkdirSync(path.dirname(offered), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(offered, `${new Date().toISOString()}\n`, { mode: 0o600 });
+  if ((await io.ask("Add the MindGraph status widget to the Omarchy bar? [y/N] ")).trim().toLowerCase() !== "y") {
+    io.out("Add it later with: mindgraph-mcp desktop install-bar");
+    return;
+  }
+  try {
+    io.out(printable(installBarPlugin({ home })));
+  } catch (error) {
+    io.out(printable(`The bar widget was not added: ${error instanceof Error ? error.message : String(error)}`));
+  }
+}
+
 export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   const [action, ...rest] = args;
-  const validActions = ["install-menu", "uninstall-menu", "install-bar", "uninstall-bar", "private", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "shell-cadence", "bar-status", "recognition", "welcome", "exclude", "include"];
+  const validActions = ["install-menu", "uninstall-menu", "install-bar", "uninstall-bar", "private", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "shell-cadence", "bar-status", "recognition", "welcome", "exclude", "include", "reconcile", "doctor"];
   // bar-status also takes --panel, which the bar sends while its panel is open.
   const statusFlags = action === "bar-status" ? ["--json", "--panel"] : ["--json"];
   const validStatusArgs = (action === "status" || action === "bar-status") &&
     rest.every(arg => statusFlags.includes(arg)) && new Set(rest).size === rest.length;
-  const allowsRest = action === "status" || action === "bar-status" || action === "widgets" || action === "shell-cadence" || action === "recognition" || action === "exclude" || action === "include";
+  const allowsRest = action === "status" || action === "bar-status" || action === "widgets" || action === "shell-cadence" || action === "recognition" || action === "exclude" || action === "include" ||
+    action === "reconcile" || action === "doctor" || action === "setup";
   if (!validActions.includes(action) || (!allowsRest && rest.length !== 0) || ((action === "status" || action === "bar-status") && !validStatusArgs)) {
-    throw new Error("Usage: mindgraph-mcp desktop install-menu|uninstall-menu|install-bar|uninstall-bar|setup|remember|recall|resume|disconnect|status [--json]|bar-status [--json] [--panel]|dashboard|widgets|shell-daemon|shell-cadence [normal|slow]|welcome|recognition [on|off]|exclude|include [path | --remote <origin>]");
+    throw new Error("Usage: mindgraph-mcp desktop install-menu|uninstall-menu|install-bar|uninstall-bar|setup|remember|recall|resume|disconnect|status [--json]|bar-status [--json] [--panel]|dashboard|widgets|shell-daemon|shell-cadence [normal|slow]|welcome|recognition [on|off]|exclude|include [path | --remote <origin>]|reconcile [--dry-run] [--restore-registrations <backup>]|doctor [--json]");
+  }
+  if (action === "reconcile") return runReconcile(rest, io);
+  if (action === "doctor") return runDoctor(rest, io);
+  if (action === "setup") {
+    const devCommand = devCommandFrom(rest, io);
+    if (devCommand) {
+      io.out(printable(`Using the development build ${devCommand} for this setup (--dev-command). The apps you configure will run it until setup runs again without it.`));
+      io = { ...io, agentCommand: { ...io.agentCommand, devCommand } };
+    }
   }
   if (action === "recognition") { await runRecognition(rest, io); return; }
   if (action === "exclude" || action === "include") return runExclusion(action, rest, io);
@@ -647,7 +923,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     if (refusal) throw new Error(refusal);
     const status = desktopConnectionStatus(io.env, CLOUD_API);
     if (rest[0] === "--json") {
-      io.out(JSON.stringify(status));
+      io.out(JSON.stringify({ ...status, build: BUILD_ID }));
     } else {
       io.out(status.connected ? `connected (${status.authMode})` : "signed_out");
     }

@@ -446,10 +446,13 @@ printf 'codex|%s|%s\\n' "\${CODEX_HOME-<unset>}" "$*" >>"${callLog}"
   it("prefers packaged /usr/bin/mindgraph-mcp outside eval mode and migrates legacy cli.js registrations", async () => {
     const fakePkgBin = path.join(tmp, "mindgraph-mcp");
     fs.writeFileSync(fakePkgBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    // The package is preferred only when it is not older than this build.
+    const fakeManifest = path.join(tmp, "package.json");
+    fs.writeFileSync(fakeManifest, JSON.stringify({ version: "0.37.1" }));
 
     const nonEvalEnv = { ...env };
     delete nonEvalEnv.MINDGRAPH_EVAL;
-    expect(desktopAgentCommand("codex", nonEvalEnv, { packagedBin: fakePkgBin })).toEqual({
+    expect(desktopAgentCommand("codex", nonEvalEnv, { packagedBin: fakePkgBin, packagedManifest: fakeManifest, runningVersion: "0.37.1" })).toEqual({
       command: fakePkgBin,
       args: ["desktop-agent", "codex"],
     });

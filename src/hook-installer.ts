@@ -182,15 +182,50 @@ function existingRunnerTarget(settings: JsonObject): string | undefined {
  * observed live 2026-08-12: a 0.14.7-era runner serving 0.17-era sessions
  * for two weeks with no signal. The sidecar is what makes skew detectable. */
 
-/** Copy the executing CLI bundle to the stable runner path hooks invoke. */
+/** install-hooks would replace a newer runner with an older build. */
+export class HookRunnerDowngradeError extends Error {
+  constructor(readonly installed: string, readonly incoming: string) {
+    super(
+      `The installed hook runner is v${installed}, newer than this MindGraph (v${incoming}). ` +
+        "Nothing was changed. Run install-hooks from the newer MindGraph, or add --allow-downgrade to replace it.",
+    );
+    this.name = "HookRunnerDowngradeError";
+  }
+}
+
+/** Copy the executing CLI bundle to the stable runner path hooks invoke.
+ * Refuses to replace a runner whose recorded version is newer than
+ * `version` unless `allowDowngrade`. The runner it replaces is kept as
+ * `mindgraph-hook.cjs.prev` (with its version sidecar), so a bad update can
+ * be put back by hand. */
 export function installHookRunner(
   sourceFile: string,
   homeDir?: string,
   version?: string,
+  options: { allowDowngrade?: boolean } = {},
 ): string {
   const target = runnerPath(homeDir);
+  const installed = versionOfRunner(target);
+  const pinned = parseSemver(installed);
+  const incoming = parseSemver(version);
+  if (!options.allowDowngrade && installed && pinned && incoming && semverNewer(pinned, incoming)) {
+    throw new HookRunnerDowngradeError(installed, version!);
+  }
+  keepPreviousRunner(target);
   writeRunner(sourceFile, target, version);
   return target;
+}
+
+/** Copy the current runner (and its version sidecar) to `<runner>.prev`. */
+function keepPreviousRunner(target: string): void {
+  if (!fs.existsSync(target)) return;
+  const previous = `${target}.prev`;
+  const temporary = `${previous}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.copyFileSync(target, temporary);
+  fs.renameSync(temporary, previous);
+  const version = `${target}.version`;
+  if (fs.existsSync(version)) fs.copyFileSync(version, `${previous}.version`);
+  else fs.rmSync(`${previous}.version`, { force: true });
 }
 
 export function installedHookRunnerVersion(homeDir?: string): string | undefined {

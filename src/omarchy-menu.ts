@@ -93,14 +93,30 @@ function knownBlocks(): Array<{ text: string; includeParent: boolean; ids: strin
   return blocks;
 }
 
+export function menuFile(configHome = path.join(os.homedir(), ".config")): string {
+  return path.join(configHome, "omarchy/extensions/omarchy-menu.jsonc");
+}
+
+/** The menu holds a MindGraph block (any version, or an edited one). */
+export function hasMenuBlock(configHome = path.join(os.homedir(), ".config")): boolean {
+  try {
+    return fs.readFileSync(menuFile(configHome), "utf8").includes(marker);
+  } catch {
+    return false;
+  }
+}
+
+/** Install, update or remove the MindGraph block. The file is written only
+ * when its content changes; `dryRun` reports what would change and writes
+ * nothing. */
 export function updateMenu(
   install: boolean,
   configHome = path.join(os.homedir(), ".config"),
-  options?: { connected?: boolean },
+  options?: { connected?: boolean; dryRun?: boolean },
 ): string {
-  const menu = path.join(configHome, "omarchy/extensions/omarchy-menu.jsonc");
+  const menu = menuFile(configHome);
   if (!install && !fs.existsSync(menu)) return "Menu already removed.";
-  fs.mkdirSync(path.dirname(menu), { recursive: true });
+  if (!options?.dryRun) fs.mkdirSync(path.dirname(menu), { recursive: true });
   // Follow an existing dotfile symlink so a Stow-managed menu stays linked.
   const existing = fs.lstatSync(menu, { throwIfNoEntry: false });
   const target = existing ? fs.realpathSync(menu) : menu;
@@ -141,6 +157,7 @@ export function updateMenu(
     next = original.slice(0, afterBrace) + formatBlock(targetRows, !useExistingParent) + original.slice(afterBrace);
   }
   if (next === original) return install ? "Menu already installed." : "Menu already removed.";
+  if (options?.dryRun) return `Would ${install ? "update" : "remove"} MindGraph entries in ${menu}.`;
   const temp = `${target}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temp, next, { flag: "wx", mode: existing ? fs.statSync(target).mode & 0o777 : 0o600 });
