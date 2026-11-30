@@ -506,10 +506,22 @@ export function refreshOwnedClaudeHooks(
 export function versionSkewNote(
   serverVersion: string,
   homeDir?: string,
+  opts: { cliFile?: string; env?: NodeJS.ProcessEnv; packagedBin?: string } = {},
 ): string | undefined {
   const runnerVersion = installedHookRunnerVersion(homeDir);
   // The sidecar records a build id; the note compares releases.
   if (!runnerVersion || runnerVersion.split("+")[0] === serverVersion.split("+")[0]) return undefined;
+  // A packaged install's hooks run the package itself, so the pinned
+  // runner's version stops mattering once they use the packaged command.
+  // Until then the remedy is reconcile, never npx, which would fetch a
+  // different build.
+  const cliFile = opts.cliFile ?? process.argv[1];
+  if (cliFile && packagedHookBinary(cliFile, opts.packagedBin)) {
+    const env = opts.env ?? process.env;
+    const reports = (["claude-code", "codex"] as const).map(harness => inspectUserHooks(harness, env, true));
+    if (reports.every(report => report.owned === 0 || report.form === "packaged")) return undefined;
+    return formatVersionSkewNote(runnerVersion, serverVersion, "mindgraph-mcp desktop reconcile (moves MindGraph's hooks to the installed package)");
+  }
   return formatVersionSkewNote(runnerVersion, serverVersion);
 }
 
@@ -518,12 +530,12 @@ export function versionSkewNote(
 export function formatVersionSkewNote(
   runnerVersion: string,
   serverVersion: string,
+  remedy = "npx -y mindgraph-mcp@latest install-hooks (refreshes the pinned runner)",
 ): string {
   return (
     `NOTE: the installed MindGraph hook runner is v${runnerVersion} but this ` +
     `MCP server is v${serverVersion} — hook behavior and tool contracts may ` +
-    `be out of sync. Tell the user to run: ` +
-    `npx -y mindgraph-mcp@latest install-hooks (refreshes the pinned runner).`
+    `be out of sync. Tell the user to run: ${remedy}.`
   );
 }
 
