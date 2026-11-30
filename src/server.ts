@@ -18,6 +18,7 @@ import {
 import {
   checkMcpGovernance,
   createGovernanceLatch,
+  type CredentialSource,
   type GovernanceConfig,
   type GovernanceLatch,
 } from "./governance.js";
@@ -191,7 +192,12 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
       toolArgs.agent_id = wiring.agentId;
     }
 
-    const governance = await checkMcpGovernance(name, toolArgs, governanceConfig);
+    // The manifest is read first (it is cached, and tools/list has usually
+    // fetched it): a generated tool's descriptor says what it does, which is
+    // what governance classifies, since its name carries a hash, not a verb.
+    const generated = await getGeneratedTools(client, wiring.generatedTools);
+    const desc = generated.byName.get(name);
+    const governance = await checkMcpGovernance(name, toolArgs, governanceConfig, desc);
     if (!governance.allowed) {
       return {
         content: [{ type: "text", text: JSON.stringify({ error: governance.message, ...governance }) }],
@@ -201,8 +207,6 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
 
     // Route schema-qualified generated ontology tools, including relation-role
     // reads and the structured composite.
-    const generated = await getGeneratedTools(client, wiring.generatedTools);
-    const desc = generated.byName.get(name);
     if (desc) {
       return handleGeneratedTool(client, desc, rawArgs);
     }
@@ -215,7 +219,7 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
       name,
       toolArgs,
       wiring.memory,
-      toolRuntime(ctx, Boolean(hosted), wiring.profile, decision),
+      toolRuntime(ctx, Boolean(hosted), wiring.profile, decision, wiring.governance.credential),
     );
   });
 
@@ -304,6 +308,7 @@ export function createMindGraphServer(opts: MindGraphServerOptions): Server {
       disabled: opts.governanceDisabled ?? false,
       latch: perOrg(opts.caches.governance, orgId, createGovernanceLatch),
       context: { harness: opts.harness },
+      credential: "hosted",
     },
     memory: {
       serverVersion: opts.serverVersion,
@@ -335,6 +340,7 @@ function toolRuntime(
   hosted: boolean,
   profile: string,
   consent?: OnDecision,
+  credential?: CredentialSource,
 ): ToolRuntime {
   const request = (ctx as CallContext | undefined)?.mcpReq;
   const token = request?._meta?.progressToken;
@@ -344,6 +350,7 @@ function toolRuntime(
     profile,
     hosted,
     ...(consent ? { consent } : {}),
+    ...(credential ? { credential } : {}),
     ...(hosted ? { maxWaitSeconds: HOSTED_MAX_JOB_WAIT_SECONDS } : {}),
     ...(!hosted && token !== undefined && notify
       ? {

@@ -9,6 +9,7 @@
  */
 import { MindGraphError } from "mindgraph";
 import type { OnDecision } from "./consent.js";
+import type { CredentialSource } from "./governance.js";
 
 export const MAX_JOB_WAIT_SECONDS = 50;
 const POLL_INTERVAL_MS = 2_000;
@@ -35,6 +36,8 @@ export interface ToolRuntime {
   /** The coding server's consent decision for this call: every local
    * repository path runs from its pinned set. */
   consent?: OnDecision;
+  /** Where the server's credential came from; picks the remedy a refusal names. */
+  credential?: CredentialSource;
 }
 
 export interface JobWaitResult {

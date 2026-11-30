@@ -11,6 +11,7 @@ import {
 import { MindGraph, MindGraphError } from "mindgraph";
 import { createHash } from "node:crypto";
 import { toolError } from "./error-detail.js";
+import { missingScope, type CredentialSource } from "./governance.js";
 import type { Tool } from "@modelcontextprotocol/server";
 import {
   CODE_TOOL,
@@ -1528,6 +1529,50 @@ function err(message: string): ToolResult {
   };
 }
 
+/** A desktop sign-in holds no 'evolve' permission until a MindGraph Cloud
+ * update grants it, and the grant reaches a new sign-in only. */
+export const FORGET_NOT_YET_TEXT =
+  "This sign-in cannot forget yet; a MindGraph Cloud update will allow it, after which you sign in again once.";
+const RESTORE_NOT_YET_TEXT =
+  "This sign-in cannot restore forgotten memories yet; a MindGraph Cloud update will allow it, after which you sign in again once.";
+
+/**
+ * A route refused the credential for a permission it lacks (the server's
+ * scope gate, whose text says "API key" for every credential). The answer
+ * names the permission and, where there is one, the remedy for this
+ * credential.
+ */
+function missingScopeResult(
+  e: unknown,
+  name: string,
+  args: Record<string, unknown>,
+  credential: CredentialSource | undefined,
+): ToolResult | undefined {
+  if (!(e instanceof MindGraphError) || e.status !== 403) return undefined;
+  const scope = missingScope(e.body);
+  if (!scope) return undefined;
+  const action = typeof args.action === "string" ? args.action : undefined;
+  let message: string;
+  if (
+    scope === "evolve" &&
+    credential === "device_grant" &&
+    name === "mindgraph_remember" &&
+    (action === "forget" || action === "restore")
+  ) {
+    message = action === "forget" ? FORGET_NOT_YET_TEXT : RESTORE_NOT_YET_TEXT;
+  } else {
+    message =
+      `This credential lacks the '${scope}' permission, which ${name}${action ? ` ${action}` : ""} needs. Nothing was changed.` +
+      (credential === "api_key" ? ` Use an API key that has the '${scope}' scope.` : "");
+  }
+  const payload = { error: message, code: "missing_scope", scope, status: 403, retriable: false };
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    isError: true,
+  };
+}
+
 export async function handleTool(
   client: MindGraph,
   name: string,
@@ -1637,6 +1682,8 @@ export async function handleTool(
     return await attachCodeRefsToToolResult(client, result, args, undefined, runtime);
   } catch (e: unknown) {
     if (e instanceof NotOptedInRepositoryError) return refusalResult(e.payload);
+    const scopeRefusal = missingScopeResult(e, name, args, runtime.credential);
+    if (scopeRefusal) return scopeRefusal;
     const cardUid =
       name === "mindgraph_plan"
         ? (["task_uid", "target_uid", "plan_uid", "step_uid"]

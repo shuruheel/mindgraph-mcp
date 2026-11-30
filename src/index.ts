@@ -15,6 +15,7 @@ import {
   stableAgentId,
 } from "./hook-env.js";
 import { buildMindGraphServer } from "./server.js";
+import type { CredentialSource } from "./governance.js";
 import { buildInstructions, CONSENT_OFF_INSTRUCTION } from "./instructions.js";
 import { resolveRepositoryScope, type ScopeClient } from "./workspace-scope.js";
 import path from "node:path";
@@ -234,11 +235,16 @@ if (HOOK_SKEW_NOTE) {
 
 // ── MCP Server ────────────────────────────────────────────────────────
 
+// Picks the remedy a refused call names: sign in again, or another key.
+const CREDENTIAL: CredentialSource =
+  process.env.MINDGRAPH_DESKTOP_AUTH === "1" ? "device_grant" : API_KEY ? "api_key" : "none";
+
 const GOVERNANCE_CONFIG = {
   baseUrl: BASE_URL,
   apiKey: API_KEY,
   orgId: ORG_ID,
   agentId: AGENT_ID,
+  credential: CREDENTIAL,
   get disabled() {
     return process.env.MINDGRAPH_GOVERNANCE === "off";
   },
