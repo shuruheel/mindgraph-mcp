@@ -4,6 +4,7 @@ import {
   clearGeneratedToolCache,
   getGeneratedTools,
   handleGeneratedTool,
+  MANIFEST_BUDGET_MS,
   type GeneratedToolDescriptor,
 } from "../src/generated-tools.js";
 
@@ -232,6 +233,50 @@ describe("generated ontology tools", () => {
       vi.useRealTimers();
     }
     expect(listOntologyTools).toHaveBeenCalledTimes(2);
+  });
+
+  // MCP-31: the manifest fetch had no deadline, so a stalled server held
+  // tools/list and every tools/call for undici's 300 s.
+  it("gives up on a stalled manifest after 10 s, keeps the last good one, and backs off", async () => {
+    expect(MANIFEST_BUDGET_MS).toBe(10_000);
+    const listOntologyTools = vi
+      .fn()
+      .mockResolvedValueOnce({ tools: [descriptor("search")] })
+      .mockReturnValue(new Promise(() => {}));
+    const client = { listOntologyTools } as unknown as MindGraph;
+    expect((await getGeneratedTools(client)).tools).toHaveLength(1);
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.now() + 6 * 60 * 1000);
+      let settled = false;
+      const pending = getGeneratedTools(client).finally(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(MANIFEST_BUDGET_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const afterStall = await pending;
+      expect(afterStall.tools).toHaveLength(1);
+      // The stall counts as a failure: inside the cooldown, no new request.
+      expect((await getGeneratedTools(client)).tools).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(listOntologyTools).toHaveBeenCalledTimes(2);
+  });
+
+  it("answers with no generated tools when the first manifest fetch stalls", async () => {
+    const listOntologyTools = vi.fn(() => new Promise(() => {}));
+    const client = { listOntologyTools } as unknown as MindGraph;
+    vi.useFakeTimers();
+    try {
+      const pending = getGeneratedTools(client);
+      await vi.advanceTimersByTimeAsync(MANIFEST_BUDGET_MS);
+      expect((await pending).tools).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reports an actionable SDK compatibility error for graph-aware tools", async () => {

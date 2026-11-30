@@ -13,6 +13,7 @@ import { configureSelectedAgents } from "../src/desktop-agent.js";
 import { connection, type DesktopIo } from "../src/desktop-setup.js";
 import { saveDeviceAuth } from "../src/device-auth.js";
 import { built, git, makeRepo, tempDir } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 import { CloudRulesFake, PROCESS_TAG_ENV, PROCESS_TAG_PRELOAD, type RecordedRequest } from "./support/cloud-rules-fake.js";
 
 const CLI = path.join(__dirname, "..", "dist", "cli.js");
@@ -58,7 +59,7 @@ async function setup(mode: "device" | "apikey", options: { pinned?: boolean; sta
   const repo = makeRepo(path.join(dir, "widgets"));
   git(["remote", "add", "origin", `git@${ORIGIN.replace("/", ":")}.git`], repo);
 
-  const env: Record<string, string> = {
+  const env: Record<string, string> = childEnv({
     PATH: process.env.PATH ?? "",
     HOME: path.join(dir, "home"),
     MINDGRAPH_HOME: store,
@@ -67,7 +68,7 @@ async function setup(mode: "device" | "apikey", options: { pinned?: boolean; sta
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
-  };
+  });
   const roots = options.pinned
     ? [{ root: repo, kind: "repo", repositories: [{ root: repo, repo_id: ORIGIN, space_uid: REPO_SPACE }], consented_at: "2026-11-29T00:00:00.000Z" }]
     : [];

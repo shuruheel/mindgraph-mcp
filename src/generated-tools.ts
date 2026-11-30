@@ -56,6 +56,18 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 // failures get a short cooldown instead — and never overwrite a good manifest.
 const FAILURE_COOLDOWN_MS = 15 * 1000;
 
+/** tools/list and every tools/call wait at most this long for the manifest;
+ * a fetch still running then counts as a failed one. */
+export const MANIFEST_BUDGET_MS = 10_000;
+
+function withinBudget<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`ontology manifest: no answer within ${ms / 1000} s`)), ms);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
 interface Cache {
   tools: Tool[];
   byName: Map<string, GeneratedToolDescriptor>;
@@ -122,7 +134,9 @@ export async function getGeneratedTools(
       entry.cache = { tools: [], byName: new Map(), fetchedAt: Date.now() };
       return { tools: entry.cache.tools, byName: entry.cache.byName };
     }
-    const resp = await c.listOntologyTools();
+    // The SDK call takes no signal, so a stalled request is abandoned, not
+    // aborted; its late answer is dropped.
+    const resp = await withinBudget(c.listOntologyTools(), MANIFEST_BUDGET_MS);
     const byName = new Map<string, GeneratedToolDescriptor>();
     const tools: Tool[] = [];
     for (const d of resp.tools ?? []) {
