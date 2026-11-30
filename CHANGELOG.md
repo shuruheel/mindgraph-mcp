@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.37.1 (unreleased)
+
+Repairs the desktop MCP server under browser sign-in in Claude Code, Codex, Antigravity and OpenCode. Hooks are unchanged for browser sign-in, so Codex needs no new hook review.
+
+### Fixed
+
+- **Tools keep working when the sign-in expires or the network drops.** `desktop-agent` starts the MCP server with the stored sign-in and refreshes it per request, so a credential or network problem no longer removes MindGraph from the app. Each tool answers either "MindGraph needs you to sign in again" (not retriable) or "MindGraph Cloud is unreachable right now; nothing was saved" (retriable), and a new sign-in with `mindgraph-mcp desktop welcome` takes effect without restarting the app. After a refused refresh token, a process makes no further token-endpoint calls until the stored sign-in changes.
+- **Writes carry the signed-in desktop's agent identity** on every request the desktop server makes.
+- **A refused `MINDGRAPH_HOME` never falls back to `~/.mindgraph`.** When it is set but empty, not absolute, or inside a git work tree, every command, the MCP server and the hooks stop with `home_refused` (exit status 78) before reading or writing anything. `MINDGRAPH_REQUIRE_HOME=1` refuses to start without an accepted `MINDGRAPH_HOME`.
+- **One device id per machine,** in `~/.mindgraph/device.json`, shared by the browser sign-in and the shell daemon. The 0.37.0 id in `~/.mindgraph/device-id` is adopted when it fits.
+- **Repository Spaces are honest.** A write goes to the repository's project Space first; only when that Space does not exist does the client ask the server to create it, and a refusal answers `repository_space_unavailable` instead of saving elsewhere. Every path names a repository's Space from its Git origin. Links to agent Spaces are no longer made or used. A recognition check that could not complete (offline or slow) answers `could_not_check` and never counts as allowed.
+- **Honest governance errors and bounded waits.** Tool refusals name their cause; governance checks give up after 20 s and the ontology manifest after 10 s; a monthly-quota refusal is not retried; a permit is cached for about a minute.
+- **The bar syncs and says what is wrong.** The shell daemon reads `/v1/work-dashboard/widgets`, falls back to the older presence route when the device routes are refused, and backs off after errors and a monthly-limit answer. `desktop bar-status --json` adds `state`, and the bar shows offline, sign in again or monthly limit reached. Sync runs every 60 s while a session is active or the panel is open and every 10 minutes otherwise; `desktop shell-cadence slow` slows it further.
+
+### Added
+
+- **`mindgraph-mcp desktop reconcile [--dry-run] [--restore-registrations <backup>]`** moves every app's existing MindGraph entry to the packaged `/usr/bin/mindgraph-mcp`, with a backup and a dry run. It also migrates OpenCode's `node /usr/bin/mindgraph-mcp` form.
+- **`mindgraph-mcp desktop doctor [--json]`**, a read-only report of each app's registration, the shell service and the sign-in.
+- **`mindgraph-mcp --version`** prints the build id (`<version>+g<commit>`); the package records it in `/usr/lib/mindgraph-mcp/build-info.json`. `install-hooks` refuses to replace a newer hook runner unless `--allow-downgrade` is given, and keeps the stored organization unless `--clear-org` is given.
+
+### Packaging and release
+
+- `/usr/bin/mindgraph-mcp` runs with the system node (`#!/usr/bin/node`) instead of the first node on PATH. `node /usr/bin/mindgraph-mcp` still works.
+- `packaging/omarchy/install` builds from `git archive` of the release tag HEAD is on, takes pkgver from the tag, and builds with the system node. It refuses uncommitted changes or a HEAD that is not on a `v*` tag unless `--allow-dirty` is given.
+- The package no longer installs `/usr/share/omarchy/menu.d/50-mindgraph.jsonc`, which Omarchy's menu did not load.
+- `omarchy-memory-mindgraph uninstall-all` reads the home from field 2 of `omarchy-agent-account-state homes`, so it removes the registration from every account home.
+- After install the package points to the app launcher (Super + Alt + Space); after an upgrade it says to run `/usr/bin/mindgraph-mcp desktop reconcile`.
+- `publish.yml` runs only for a `v*` tag, installs with `npm ci`, runs in the `npm` environment with npm trusted publishing, and publishes to the `next` dist-tag.
+
+### Corrections to the 0.37.0 notes
+
+- The device id was stored in `~/.mindgraph/device-id`, not `~/.config/mindgraph/device-id`. From 0.37.1 it lives in `~/.mindgraph/device.json`.
+- There is no `desktop install` command. `desktop reconcile` did not exist in 0.37.0; it exists from 0.37.1.
+- 0.37.0 did not migrate OpenCode's `node /usr/bin/mindgraph-mcp` registration form; 0.37.1's `desktop reconcile` does.
+
 ## 0.37.0 (2026-11-30)
 
 ### Added

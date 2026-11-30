@@ -1,30 +1,76 @@
 #!/usr/bin/env bash
+# Builds the Omarchy package from the release tag HEAD sits on (`git archive
+# v<version>`), so the package holds exactly what was tagged. It refuses a
+# tree with uncommitted changes, or a HEAD that is not on a `v*` tag, unless
+# --allow-dirty is given; that builds the working tree as it is instead.
+#   packaging/omarchy/install [--build-only] [--allow-dirty]
+# --build-only writes the package to $PKGDEST (default packaging/omarchy/out)
+# without installing it.
 set -euo pipefail
+build_only=false
+allow_dirty=false
+for arg in "$@"; do
+  case "$arg" in
+    --build-only) build_only=true ;;
+    --allow-dirty) allow_dirty=true ;;
+    *) echo "Usage: packaging/omarchy/install [--build-only] [--allow-dirty]" >&2; exit 2 ;;
+  esac
+done
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+# Build with the system node, so node_modules match the node that runs
+# /usr/bin/mindgraph-mcp, not whichever node comes first on PATH.
+export PATH="/usr/bin:$PATH"
+
+tag=$(git -C "$root" describe --tags --exact-match --match 'v*' HEAD 2>/dev/null || true)
+dirty=$(git -C "$root" status --porcelain --untracked-files=no)
+if [[ $allow_dirty == false ]]; then
+  if [[ -n $dirty ]]; then
+    echo "The checkout has uncommitted changes. Build from a clean checkout of a release tag, or pass --allow-dirty." >&2
+    exit 1
+  fi
+  if [[ -z $tag ]]; then
+    echo "HEAD is not on a release tag (v*). Check out a release tag, or pass --allow-dirty." >&2
+    exit 1
+  fi
+fi
+
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-mkdir "$work/mindgraph"
-cp -r "$root"/{src,package.json,package-lock.json,tsconfig.json,tsup.config.ts,LICENSE} "$work/mindgraph/"
-cp "$root/packaging/omarchy/mindgraph.desktop" "$work/mindgraph/"
-cp "$root/packaging/omarchy/mindgraph-shell.service" "$work/mindgraph/"
-cp "$root/packaging/omarchy/omarchy-memory-mindgraph" "$work/mindgraph/"
-cp "$root/packaging/omarchy/50-mindgraph.jsonc" "$work/mindgraph/"
-cp -r "$root/packaging/omarchy/quickshell" "$work/mindgraph/quickshell"
-# The copy has no .git, so the build id takes the checkout's describe.
-export MINDGRAPH_BUILD_DESCRIBE="$(git -C "$root" describe --always --dirty --exclude="*" 2>/dev/null || echo unknown)"
+src="$work/source"
+mkdir "$src" "$work/mindgraph"
+if [[ $allow_dirty == false ]]; then
+  git -C "$root" archive --format=tar "$tag" | tar -x -C "$src"
+  version=${tag#v}
+  # The archive has no .git, so the build id takes the tagged commit.
+  describe=$(git -C "$root" describe --always --exclude="*" "$tag^{commit}")
+else
+  cp -r "$root"/{src,package.json,package-lock.json,tsconfig.json,tsup.config.ts,LICENSE,packaging} "$src/"
+  version=$(node -p "require('$src/package.json').version")
+  describe=$(git -C "$root" describe --always --dirty --exclude="*" 2>/dev/null || echo unknown)
+fi
+package_version=$(node -p "require('$src/package.json').version")
+if [[ $package_version != "$version" ]]; then
+  echo "Tag $tag does not match package.json version $package_version." >&2
+  exit 1
+fi
+export MINDGRAPH_BUILD_DESCRIBE="$describe"
+
+cp -r "$src"/{src,package.json,package-lock.json,tsconfig.json,tsup.config.ts,LICENSE} "$work/mindgraph/"
+cp "$src/packaging/omarchy/mindgraph.desktop" "$work/mindgraph/"
+cp "$src/packaging/omarchy/mindgraph-shell.service" "$work/mindgraph/"
+cp "$src/packaging/omarchy/omarchy-memory-mindgraph" "$work/mindgraph/"
+cp -r "$src/packaging/omarchy/quickshell" "$work/mindgraph/quickshell"
 cd "$work/mindgraph"
 npm ci --no-audit --no-fund
 npm run build
 npm prune --omit=dev --no-audit --no-fund
 cd "$work"
-tar -czf mindgraph-runtime.tar.gz mindgraph/{dist,package.json,node_modules,LICENSE,mindgraph.desktop,mindgraph-shell.service,omarchy-memory-mindgraph,50-mindgraph.jsonc,quickshell}
-# The package contains exactly the locked runtime built above. npm can come
-# from Omarchy's mise install or the distribution's npm package.
-version=$(node -p "require('./mindgraph/package.json').version")
-cp "$root/packaging/omarchy/mindgraph-mcp-omarchy.install" "$work/mindgraph-mcp-omarchy.install"
-sed "s/^pkgver=.*/pkgver=$version/" "$root/packaging/omarchy/PKGBUILD" > PKGBUILD
+tar -czf mindgraph-runtime.tar.gz mindgraph/{dist,package.json,node_modules,LICENSE,mindgraph.desktop,mindgraph-shell.service,omarchy-memory-mindgraph,quickshell}
+# The package contains exactly the locked runtime built above.
+cp "$src/packaging/omarchy/mindgraph-mcp-omarchy.install" "$work/mindgraph-mcp-omarchy.install"
+sed "s/^pkgver=.*/pkgver=$version/" "$src/packaging/omarchy/PKGBUILD" > PKGBUILD
 makepkg --geninteg >> PKGBUILD
-if [[ ${1:-} == --build-only ]]; then
+if [[ $build_only == true ]]; then
   export PKGDEST="${PKGDEST:-$root/packaging/omarchy/out}"
   mkdir -p "$PKGDEST"
   makepkg --cleanbuild

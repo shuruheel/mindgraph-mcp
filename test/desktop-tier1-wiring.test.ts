@@ -366,13 +366,13 @@ describe("Tier 1 Omarchy wiring", () => {
     expect(installScript).toContain("desktop uninstall-bar");
   });
 
-  it("ships the Tier 2 omarchy-memory-mindgraph provider adapter and menu.d drop-in", async () => {
+  it("ships the Tier 2 omarchy-memory-mindgraph provider adapter and no menu.d drop-in", async () => {
     const { execFileSync } = await import("node:child_process");
     const pkgDir = path.join(__dirname, "..", "packaging", "omarchy");
     const adapter = path.join(pkgDir, "omarchy-memory-mindgraph");
-    const dropIn = fs.readFileSync(path.join(pkgDir, "50-mindgraph.jsonc"), "utf8");
-    expect(dropIn).toContain("setup.default.memory.mindgraph");
-    expect(dropIn).toContain("omarchy-default-memory mindgraph");
+    // Omarchy's menu never loaded the drop-in, so the package no longer ships it.
+    expect(fs.existsSync(path.join(pkgDir, "50-mindgraph.jsonc"))).toBe(false);
+    expect(fs.readFileSync(path.join(pkgDir, "PKGBUILD"), "utf8")).not.toContain("menu.d");
 
     execFileSync("bash", ["-n", adapter]);
     const opencodeDir = path.join(tmp, "adapter-opencode");

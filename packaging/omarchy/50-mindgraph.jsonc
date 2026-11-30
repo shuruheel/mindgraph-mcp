@@ -1,9 +1,0 @@
-{
-  // Setup > Defaults > Memory provider entry (Omarchy menu.d drop-in).
-  "setup.default.memory.mindgraph": {
-    "icon": "󰍛",
-    "label": "MindGraph",
-    "checked": "[[ \"$(omarchy-default-memory)\" == \"mindgraph\" ]]",
-    "action": "omarchy-default-memory mindgraph"
-  }
-}

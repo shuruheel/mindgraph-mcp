@@ -1,5 +1,5 @@
 pkgname=mindgraph-mcp-omarchy
-pkgver=0.34.0
+pkgver=0.37.1
 pkgrel=1
 pkgdesc="MindGraph coding tools and project memory for the Omarchy desktop"
 arch=(any)
@@ -16,6 +16,10 @@ package() {
   install -d "$pkgdir/usr/lib/mindgraph-mcp" "$pkgdir/usr/bin"
   cp -r dist package.json node_modules "$pkgdir/usr/lib/mindgraph-mcp/"
   chmod 755 "$pkgdir/usr/lib/mindgraph-mcp/dist/cli.js"
+  # Run /usr/bin/mindgraph-mcp with the system node this package depends on,
+  # not whichever node comes first on PATH. `node /usr/bin/mindgraph-mcp`
+  # still works, because the file stays JavaScript.
+  sed -i '1s|^#!/usr/bin/env node|#!/usr/bin/node|' "$pkgdir/usr/lib/mindgraph-mcp/dist/cli.js"
   # The build id (`<version>+g<describe>`) doctor and setup compare against.
   install -Dm644 dist/build-info.json "$pkgdir/usr/lib/mindgraph-mcp/build-info.json"
   ln -s ../lib/mindgraph-mcp/dist/cli.js "$pkgdir/usr/bin/mindgraph-mcp"
@@ -23,7 +27,6 @@ package() {
   install -Dm644 mindgraph.desktop "$pkgdir/usr/share/applications/mindgraph.desktop"
   install -Dm644 mindgraph-shell.service "$pkgdir/usr/lib/systemd/user/mindgraph-shell.service"
   install -Dm755 omarchy-memory-mindgraph "$pkgdir/usr/bin/omarchy-memory-mindgraph"
-  install -Dm644 50-mindgraph.jsonc "$pkgdir/usr/share/omarchy/menu.d/50-mindgraph.jsonc"
   # Omarchy loads third-party plugins only from ~/.config/omarchy/plugins;
   # `mindgraph-mcp desktop install-bar` copies this folder there per user.
   install -d "$pkgdir/usr/lib/mindgraph-mcp/omarchy-plugin"

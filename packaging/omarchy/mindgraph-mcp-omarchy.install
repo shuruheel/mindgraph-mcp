@@ -15,7 +15,7 @@ post_install() {
 ==> MindGraph for Omarchy installed.
     If the background shell daemon is not yet active for your session, run:
       systemctl --user enable --now mindgraph-shell.service
-    Then open MindGraph from the Omarchy menu (Super + Space -> MindGraph).
+    Open the app launcher (Super + Alt + Space) and choose MindGraph.
     To add the MindGraph bar widget, run as yourself:
       mindgraph-mcp desktop install-bar
 EOF
@@ -24,6 +24,9 @@ EOF
 post_upgrade() {
   _run_user_systemctl "daemon-reload"
   _run_user_systemctl "try-restart mindgraph-shell.service"
+  cat <<'EOF'
+==> Run /usr/bin/mindgraph-mcp desktop reconcile to move your apps to this version.
+EOF
 }
 
 pre_remove() {
