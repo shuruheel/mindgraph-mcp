@@ -535,6 +535,9 @@ export const TOOLS: Tool[] = [
             // person. `get_pending` stays — reading the queue is safe and is
             // what an agent needs in order to wait correctly.
             "get_pending",
+            // Agents workspace W6: what on a project waits for a person (read-only;
+            // a person answers in the dashboard, where card changes need sign-in).
+            "get_decisions",
             "create_flow",
             "add_procedure_step",
             "add_affordance",
@@ -547,6 +550,10 @@ export const TOOLS: Tool[] = [
         label: {
           type: "string",
           description: "Task, plan, step, flow, policy, or risk label",
+        },
+        project_uid: {
+          type: "string",
+          description: "Project UID (for get_decisions)",
         },
         summary: {
           type: "string",
@@ -1670,6 +1677,7 @@ export async function handleTool(
           "get_plan",
           "get_executions",
           "get_pending",
+          "get_decisions",
           "get_assessments",
           "resume_work",
           "heartbeat",
@@ -2348,6 +2356,55 @@ async function repositoryScopeUidsForTask(
   return [...new Set(scopeUids)];
 }
 
+/**
+ * `mindgraph_plan get_decisions`: everything on a project that waits for a person
+ * (cloud `GET /v1/projects/{p}/decisions`, agents workspace D5/W6), each with a link
+ * that opens it in the dashboard. Read-only: answering, approving and reviewing stay
+ * with a signed-in person there.
+ */
+export async function getDecisions(client: MindGraph, projectUid: unknown): Promise<ToolResult> {
+  if (typeof projectUid !== "string" || !projectUid.trim()) {
+    return err("project_uid is required for get_decisions");
+  }
+  const transport = client as unknown as {
+    request?: <T>(method: string, path: string) => Promise<T>;
+  };
+  if (typeof transport.request !== "function") {
+    return err("get_decisions needs the MindGraph HTTP client");
+  }
+  const uid = projectUid.trim();
+  type Decision = {
+    key: string;
+    class: string;
+    headline: string;
+    subject?: string;
+    lane_name?: string | null;
+    verb: string;
+    card_uid?: string | null;
+    approval_id?: string | null;
+  };
+  let read: { items?: Decision[]; counts?: Record<string, number> };
+  try {
+    read = (await transport.request.call(client, "GET", `/v1/projects/${encodeURIComponent(uid)}/decisions`)) as typeof read;
+  } catch (error) {
+    if (error instanceof MindGraphError && error.status === 404) {
+      return err("This MindGraph server does not have the decisions read yet (or the project was not found).");
+    }
+    throw error;
+  }
+  const dashboard = (process.env.MINDGRAPH_DASHBOARD_URL || "https://mindgraph.cloud").replace(/\/+$/, "");
+  const base = `${dashboard}/dashboard/agents?project=${encodeURIComponent(uid)}`;
+  const items = (read.items ?? []).map((item) => ({
+    ...item,
+    open_url: item.approval_id
+      ? `${base}&approval=${encodeURIComponent(item.approval_id)}`
+      : item.card_uid
+        ? `${base}&card=${encodeURIComponent(item.card_uid)}`
+        : base,
+  }));
+  return ok({ project_uid: uid, counts: read.counts ?? {}, items });
+}
+
 async function handlePlan(
   client: MindGraph,
   args: Record<string, unknown>,
@@ -2595,6 +2652,9 @@ async function handlePlan(
     // would have meant building a working self-approval path — the hole itself.
     case "get_pending":
       return ok(await client.governance({ action: "get_pending", agent_id } as any));
+
+    case "get_decisions":
+      return getDecisions(client, args.project_uid);
 
     // Procedures (merged from mindgraph_action)
     case "create_flow":

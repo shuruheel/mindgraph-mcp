@@ -4,6 +4,10 @@
 
 Turns session hooks on for the desktop server under browser sign-in, in Claude Code and Codex. Packaged installs get one stable hook command, so Codex asks for one review now and none after later upgrades.
 
+### Added
+
+- **`mindgraph_plan` `get_decisions`.** Lists everything on a project that waits for a person: stopped work, spend and tool approvals, questions, proposals and project health, oldest first, with counts and a dashboard link that opens each one. Read-only; answering, approving and reviewing stay with a signed-in person in the dashboard. Needs a MindGraph Cloud that serves `GET /v1/projects/{project_uid}/decisions`; older servers get a clear error.
+
 ### Fixed
 
 - **Hooks act on the desktop server's tools.** The PreToolUse and Claude Code PostToolUse matchers, and the hook runner itself, match `mcp__mindgraph__*` and `mcp__mindgraph-desktop__*` (never a hosted connector such as `mcp__claude_ai_MindGraph__*`).

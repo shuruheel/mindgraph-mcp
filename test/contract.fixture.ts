@@ -113,6 +113,8 @@ export const ENDPOINT_ACTIONS: Record<string, readonly string[]> = {
   ],
   "/retrieve": [...RETRIEVE_ACTIONS],
   "/traverse": ["chain", "neighborhood", "path", "subgraph"],
+  // REST read, no action field: what on a project waits for a person (agents workspace).
+  "/v1/projects/{project_uid}/decisions": ["GET"],
   "/evolve": [
     "update",
     "tombstone",
@@ -146,7 +148,7 @@ export interface WorkActionContractEntry {
   toolAction: string;
   endpoint: keyof typeof ENDPOINT_ACTIONS;
   serverAction: string;
-  clientMethod: "plan" | "execution" | "governance" | "procedure" | "risk";
+  clientMethod: "plan" | "execution" | "governance" | "procedure" | "risk" | "request";
   mutability: "read" | "write";
   schemaFields: readonly string[];
 }
@@ -359,6 +361,14 @@ export const WORK_ACTION_CONTRACT: readonly WorkActionContractEntry[] = [
     clientMethod: "governance",
     mutability: "read",
     schemaFields: ["agent_id"],
+  },
+  {
+    toolAction: "get_decisions",
+    endpoint: "/v1/projects/{project_uid}/decisions",
+    serverAction: "GET",
+    clientMethod: "request",
+    mutability: "read",
+    schemaFields: ["project_uid"],
   },
   {
     toolAction: "create_flow",
