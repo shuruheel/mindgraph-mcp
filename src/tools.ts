@@ -22,7 +22,13 @@ import {
 } from "./code-tool.js";
 import { adapterFor, CodegraphAdapter, NotOptedInRepositoryError } from "./codegraph.js";
 import { refusalResult } from "./consent-refusal.js";
-import { withRepositorySpace } from "./repository-space.js";
+import {
+  anchorSpaceFor,
+  ensureSpaceForAnchor,
+  repositoryLabel,
+  repositorySpaceResult,
+  withRepositorySpace,
+} from "./repository-space.js";
 import { handleSyncTool, SYNC_TOOL } from "./sync-tool.js";
 import {
   handleNavigateTool,
@@ -1682,6 +1688,8 @@ export async function handleTool(
     return await attachCodeRefsToToolResult(client, result, args, undefined, runtime);
   } catch (e: unknown) {
     if (e instanceof NotOptedInRepositoryError) return refusalResult(e.payload);
+    const spaceRefusal = repositorySpaceResult(e, runtime.credential);
+    if (spaceRefusal) return spaceRefusal;
     const scopeRefusal = missingScopeResult(e, name, args, runtime.credential);
     if (scopeRefusal) return scopeRefusal;
     const cardUid =
@@ -2300,7 +2308,12 @@ async function repositoryScopeUidsForTask(
   }
 
   const agentId = options.agentId ?? process.env.MINDGRAPH_AGENT_ID ?? "mcp";
-  const fallbackSpaceUid = options.repoSpaceUid ?? `space:agent:${agentId}`;
+  // No private fallback Space: an agent's own Space is not the repository's,
+  // and no server lets this client create one. A repository with no Space
+  // is reported as unlinked.
+  // Under an on decision the pin alone names the Space (anchorSpaceFor).
+  const consent = options.runtime?.consent;
+  const fallbackSpaceUid = consent?.state === "on" ? undefined : options.repoSpaceUid;
   let adapter: CodegraphAdapter;
   if (options.runtime?.consent || runsLocalCode(options.runtime ?? {})) {
     // Inside consent the pin decides; the caller's cwd and repoId do not.
@@ -2316,10 +2329,14 @@ async function repositoryScopeUidsForTask(
     });
   }
   const repository = await adapter.resolveRepository(options.repo, fallbackSpaceUid);
+  const space = anchorSpaceFor(consent, repository, options.repoSpaceUid);
+  // The anchor places a node in the Space it names, so the Space must exist
+  // first; a refused ensure_space anchors nothing.
+  await ensureSpaceForAnchor(client, space, repositoryLabel(repository.repoRoot));
   const anchored = await anchorRepository(
     client as unknown as CodeClient,
     repository,
-    repository.spaceUid ?? fallbackSpaceUid,
+    space,
     agentId,
   );
   if (!anchored.uid) {

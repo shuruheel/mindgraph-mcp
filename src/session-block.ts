@@ -147,6 +147,25 @@ export interface SpaceRead {
   /** When `more` and even the last day holds more than one read: `items` are
    * a sample of the items changed after this time. */
   sampleSince?: number;
+  /** The Space does not exist yet (404 `scope_not_found`): nothing is saved
+   * there, which is not a failed read. */
+  missing?: boolean;
+}
+
+/** What a read of a repository Space that does not exist yet says. */
+export const NO_SAVED_MEMORY_TEXT = "This repository has no saved memory yet.";
+
+/** What a repository-Space read says when the server's full-text index
+ * fails on it (a known server issue). */
+export const SEARCH_UNAVAILABLE_TEXT =
+  "Search in this repository's Space is unavailable on the server (known issue); nothing is lost.";
+
+/** The server's full-text candidate step failed: a known server issue, not
+ * missing or lost memory. */
+export function isSearchUnavailable(error: unknown): boolean {
+  const e = error as { message?: unknown; body?: unknown } | null;
+  const body = e?.body && typeof e.body === "object" ? (e.body as Record<string, unknown>) : {};
+  return [e?.message, body.error, body.message].some((text) => typeof text === "string" && text.includes("FTS candidates"));
 }
 
 /** The live, current items of `memory/v1` `list` items, with handles. With
@@ -271,7 +290,7 @@ export async function readSpace(
     // A consented place's Space is created by its first write (the server's
     // `ensure_space`), so until then the server answers 404 scope_not_found.
     // That is an empty memory, not a failed read.
-    if (isMissingSpace(error)) return { items: [], more: false, read: 0, withheld: 0 };
+    if (isMissingSpace(error)) return { items: [], more: false, read: 0, withheld: 0, missing: true };
     throw error;
   }
   // The first read's items stay in what is returned, so a handle listed from

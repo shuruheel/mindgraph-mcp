@@ -54,6 +54,31 @@ export interface ConsentStore {
   roots: ConsentRoot[];
 }
 
+/** `consented_with.command` on an entry automatic recognition wrote (auto-link.ts). */
+export const AUTO_LINK_COMMAND = "desktop-auto";
+
+/**
+ * An automatic link into an agent's own Space (`space:agent:*`). Earlier
+ * versions could store one; it files a repository under one coding app's
+ * private Space, which no server lets this client create. Consent treats it
+ * as absent, with no network call, and `desktop reconcile` removes it. A link
+ * a person made with `on` is left as they chose it.
+ */
+export function isVoidAgentLink(entry: ConsentRoot): boolean {
+  return (
+    entry.consented_with?.command === AUTO_LINK_COMMAND &&
+    entry.repositories.some((repository) => repository.space_uid?.startsWith("space:agent:") === true)
+  );
+}
+
+/** Remove every void agent link from `store` (inside `writeConsent`), and
+ * return what was removed so the caller can record it. */
+export function removeVoidAgentLinks(store: ConsentStore): ConsentRoot[] {
+  const removed = store.roots.filter(isVoidAgentLink);
+  if (removed.length > 0) store.roots = store.roots.filter((entry) => !isVoidAgentLink(entry));
+  return removed;
+}
+
 export type StoreStatus =
   | "ok"
   | "missing"
@@ -86,7 +111,11 @@ export type ConsentReason =
   | "root_not_enabled"
   | "workspace_changed"
   | "workspace_missing"
-  | "hooks_paused";
+  | "hooks_paused"
+  /** Runtime recognition: a repository without an origin has no shared Space. */
+  | "no_remote"
+  /** Runtime recognition: the lookup failed for a reason that may pass. */
+  | "could_not_check";
 
 export interface OnDecision {
   state: "on";
@@ -662,7 +691,9 @@ export function resolveConsent(
   }
   const ctx: Resolution = {
     fs: options.fs ?? nodeConsentFs,
-    store: loaded.store,
+    // A void agent link speaks for nothing: the directory resolves as if it
+    // were not there.
+    store: { ...loaded.store, roots: loaded.store.roots.filter((entry) => !isVoidAgentLink(entry)) },
     acknowledged,
     hashOk: new Map(),
   };

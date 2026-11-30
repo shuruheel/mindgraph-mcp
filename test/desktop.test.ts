@@ -10,7 +10,9 @@ import { loadConsentStore, writeConsent } from "../src/consent.js";
 import { connection, graphClient, linkProject, setupConnection } from "../src/desktop-setup.js";
 import { loadHookEnv, mindgraphRuntimeDir } from "../src/hook-env.js";
 import { updateMenu } from "../src/omarchy-menu.js";
-import { loadDesktopExclusions } from "../src/checkout-recognition.js";
+import { loadDesktopExclusions, projectSpaceUid } from "../src/checkout-recognition.js";
+import { NO_REMOTE_TEXT } from "../src/consent-refusal.js";
+import { clearRepositorySpaceCache } from "../src/repository-space.js";
 import { git, makeWorkspace, makeRepo, tempDir } from "./fixtures/consent.js";
 
 let tmp: string;
@@ -50,6 +52,7 @@ beforeEach(async () => {
   respond(() => { throw new Error("Unexpected request"); });
 });
 afterEach(() => {
+  clearRepositorySpaceCache();
   vi.unstubAllGlobals();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -93,6 +96,22 @@ it("reads only the selected Space and displays its cited context", async () => {
   expect(calls).toHaveLength(1);
   expect(calls[0]).toMatchObject({ route: "/memory/v1/context", body: { query: "driver", scope: { space_uid: space } } });
   expect(shown.join("\n")).toContain(source);
+});
+
+it("answers a recall of a Space that does not exist yet, or of a failing index, without an error", async () => {
+  const answer = (status: number, body: object) =>
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify(body), {
+      status, headers: { "content-type": "application/json", "x-mindgraph-contract": "memory.v1" },
+    }));
+  answer(404, { error: "scope not found", code: "scope_not_found" });
+  answers = ["driver"];
+  await runDesktop(["recall"], io);
+  expect(shown.at(-1)).toBe("This repository has no saved memory yet.");
+
+  answer(500, { error: "failed to compute FTS candidates" });
+  answers = ["driver"];
+  await runDesktop(["recall"], io);
+  expect(shown.at(-1)).toBe("Search in this repository's Space is unavailable on the server (known issue); nothing is lost.");
 });
 
 it("never runs an unscoped resume when the repository has no graph identity", async () => {
@@ -204,11 +223,75 @@ it("links a recognized checkout on first recall and continues the original actio
 
 it("declining enable creates neither the proposed Space nor a local approval", async () => {
   writeConsent(s => { s.roots = []; }, { env: io.env });
+  git(["remote", "add", "origin", "git@example.org:team/display.git"], io.cwd);
+  respond(route => route === "/reality/entity" ? { status: "absent" } : { items: [], has_more: false });
+  answers = ["y", "2"]; // look it up; no Spaces yet, so no Space picker; then not now
+  const saved = connection(io);
+  expect(await linkProject(io, saved, graphClient(saved), io.cwd)).toBeUndefined();
+  expect(calls.map(c => c.route)).toEqual(["/reality/entity", "/nodes"]);
+  // The proposed Space is the origin's shared project Space, not one named
+  // from this machine's folder.
+  expect(shown.join("\n")).toContain(`Create Space “repository display” (${projectSpaceUid("example.org/team/display")}) when you enable this project.`);
+  expect(loadConsentStore(io.env).store?.roots).toEqual([]);
+});
+
+it("offers no Space to create for a repository without an origin", async () => {
+  writeConsent(s => { s.roots = []; }, { env: io.env });
   respond(() => ({ items: [], has_more: false }));
-  answers = ["2"]; // no Spaces yet, so no Space picker
   const saved = connection(io);
   expect(await linkProject(io, saved, graphClient(saved), io.cwd)).toBeUndefined();
   expect(calls.map(c => c.route)).toEqual(["/nodes"]);
+  expect(shown.join("\n")).toContain(NO_REMOTE_TEXT);
+  expect(loadConsentStore(io.env).store?.roots).toEqual([]);
+});
+
+it("offers no Space to create when the origin's shared Space is already listed", async () => {
+  writeConsent(s => { s.roots = []; }, { env: io.env });
+  git(["remote", "add", "origin", "git@example.org:team/display.git"], io.cwd);
+  const shared = projectSpaceUid("example.org/team/display");
+  respond((route, body) => {
+    if (route === "/reality/entity" && body.action === "resolve_identity") return { status: "absent" };
+    if (route === "/nodes") return { items: [{ uid: shared, label: "Display" }], has_more: false };
+    throw new Error("Unexpected route: " + route);
+  });
+  answers = ["y", "1", "2"]; // look it up; pick the listed Space; then not now
+  const saved = connection(io);
+  expect(await linkProject(io, saved, graphClient(saved), io.cwd)).toBeUndefined();
+  expect(shown.join("\n")).toContain(`1. Display (${shared}) · existing repository Space`);
+  expect(shown.join("\n")).not.toContain("Create a project Space");
+  expect(calls.map(c => c.route)).toEqual(["/reality/entity", "/nodes"]);
+});
+
+it("creating the shared Space reads first, and a refused ensure_space anchors nothing and says why", async () => {
+  // Failure prevented: ensure_space went first, unconditionally, so a
+  // browser sign-in got a raw 403 even when another clone had made the Space.
+  writeConsent(s => { s.roots = []; }, { env: io.env });
+  git(["remote", "add", "origin", "git@example.org:team/display.git"], io.cwd);
+  const shared = projectSpaceUid("example.org/team/display");
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    const route = new URL(url).pathname;
+    const body = options.body ? JSON.parse(String(options.body)) : undefined;
+    calls.push({ route, body });
+    const json = (status: number, value: object) => Response.json(value, { status, headers: { "x-mindgraph-contract": "memory.v1" } });
+    if (route === "/reality/entity" && body.action === "resolve_identity") return json(200, { status: "absent" });
+    if (route === "/nodes") return json(200, { items: [{ uid: "space:other", label: "Another Space" }], has_more: false });
+    if (route === `/node/${encodeURIComponent(shared)}`) return json(404, { error: "not found", code: "node_not_found" });
+    if (route === "/memory/v1/list") return json(404, { error: "no such Space", code: "scope_not_found" });
+    if (route === "/memory/config") return json(403, { error: "needs an unscoped principal", code: "unscoped_principal_required" });
+    throw new Error("Unexpected route: " + route);
+  });
+  answers = ["y", "2", "1"]; // look it up; Create a project Space; turn on
+  const saved = connection(io);
+  await expect(linkProject(io, saved, graphClient(saved), io.cwd)).rejects.toThrow(
+    `This repository's Space (${shared}) does not exist yet, and this sign-in cannot create it`,
+  );
+  expect(calls.map(c => [c.route, c.body?.action ?? null])).toEqual([
+    ["/reality/entity", "resolve_identity"],
+    ["/nodes", null],
+    [`/node/${encodeURIComponent(shared)}`, null],
+    ["/memory/v1/list", null],
+    ["/memory/config", "ensure_space"],
+  ]);
   expect(loadConsentStore(io.env).store?.roots).toEqual([]);
 });
 
@@ -259,6 +342,8 @@ it("allows choosing a Space by name for an approved workspace member with no map
   const saved = connection(io);
   respond((route, body) => {
     if (route === "/nodes") return { items: [{ uid: space, label: "Display" }], has_more: false };
+    // The anchor goes in only after a read confirms the Space exists.
+    if (route === `/node/${encodeURIComponent(space)}`) return { uid: space, node_type: "Space", label: "Display" };
     if (route === "/reality/entity") return body.action === "create" ? { status: "created", uid: "repo1" } : { status: "absent" };
     throw new Error(route);
   });

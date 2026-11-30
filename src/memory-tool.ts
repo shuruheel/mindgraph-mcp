@@ -7,15 +7,18 @@ import { renderContext, renderResumeContext } from "./render.js";
 import {
   CHANGED_MARK,
   cleanTitle,
+  isSearchUnavailable,
   LIST_CAP,
   LIST_PAGES_ON_DEMAND,
   localNoteName,
   localNotes,
   matchHandle,
   memoryListOf,
+  NO_SAVED_MEMORY_TEXT,
   OPEN_LINE,
   placeName,
   readSpace,
+  SEARCH_UNAVAILABLE_TEXT,
   selectIndex,
   titleList,
   TITLES_LINE,
@@ -838,7 +841,7 @@ export async function handleMemoryTool(
         );
       }
       workspace = await config.resolveWorkspaceScope(agentId ?? "mcp");
-      if (workspace.uids.length === 0) {
+      if (workspace.uids.length === 0 && (workspace.failures.length > 0 || !workspace.absent?.length)) {
         // Unscoped would select from every task in the org and call it the
         // workspace.
         return error(
@@ -853,16 +856,21 @@ export async function handleMemoryTool(
         ...(workspace?.uids ?? []),
       ]),
     );
-    raw = await client.plan(
-      defined({
-        action: "resume_work",
-        task_uid: text(args.task_uid),
-        session_uid: text(args.session_uid),
-        scope_uids: scopeUids.length > 0 ? scopeUids : undefined,
-        limit: workspace ? WORKSPACE_RESUME_LIMIT : 1,
-        agent_id: agentId,
-      }) as never,
-    );
+    // Repositories with no identity yet hold no work: an empty brief, never
+    // an unscoped selection.
+    raw =
+      workspace && scopeUids.length === 0 && !text(args.task_uid)
+        ? { action: "resume_work", task: null, status: "no_eligible_work" }
+        : await client.plan(
+            defined({
+              action: "resume_work",
+              task_uid: text(args.task_uid),
+              session_uid: text(args.session_uid),
+              scope_uids: scopeUids.length > 0 ? scopeUids : undefined,
+              limit: workspace ? WORKSPACE_RESUME_LIMIT : 1,
+              agent_id: agentId,
+            }) as never,
+          );
     rendered =
       renderResumeContext(raw, budget, workspace?.names) ??
       "No eligible work was found in the requested scope.";
@@ -1019,8 +1027,22 @@ async function openOrIndex(
   let read: Awaited<ReturnType<typeof readSpace>>;
   try {
     read = await readSpace(list, decision.space_uid, { pages: LIST_PAGES_ON_DEMAND });
-  } catch {
+  } catch (cause) {
+    if (isSearchUnavailable(cause)) return coded("search_unavailable", SEARCH_UNAVAILABLE_TEXT);
     return coded("memory_unavailable", "MindGraph could not read this memory; try again later.", true);
+  }
+  if (read.missing) {
+    // The Space is created by the first repository write; until then there
+    // is nothing to list or open.
+    if (action === "open") return coded("unknown_handle", `No item with handle ${handle} here. ${NO_SAVED_MEMORY_TEXT}`);
+    const result = {
+      schema_version: RESULT_SCHEMA_VERSION,
+      action: "index",
+      rendered_context: NO_SAVED_MEMORY_TEXT,
+      items: [],
+      note: NO_SAVED_MEMORY_TEXT,
+    };
+    return { content: [{ type: "text", text: NO_SAVED_MEMORY_TEXT }], structuredContent: result };
   }
   const root = decision.repo?.root ?? decision.root;
   const local = localNotes({ root, space_uid: decision.space_uid });

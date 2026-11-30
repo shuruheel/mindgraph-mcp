@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MindGraph } from "mindgraph";
+import { MindGraphError, type MindGraph } from "mindgraph";
+import { clearRepositorySpaceCache, RepositorySpaceUnavailable } from "../src/repository-space.js";
 import {
   AUTO_LINK_COMMAND,
   autoLinkCheckout,
@@ -205,12 +206,40 @@ describe("autoLinkCheckout", () => {
 describe("createGraphRemoteResolver", () => {
   const connection = { baseUrl: "http://127.0.0.1:9", apiKey: "k", orgId: "org_1", agentId: "u-test" };
 
-  function fakeClient(identity: Record<string, unknown>) {
+  /** A graph with no repository Space yet: GET /node and the memory list
+   * both answer 404, unless `space` names one that exists. */
+  function fakeClient(identity: Record<string, unknown>, space?: string) {
     const entity = vi.fn(async (req: Record<string, unknown>) =>
       req.action === "resolve_identity" ? identity : { uid: "ent_new", status: "created" });
     const memoryConfig = vi.fn(async () => ({ created: true }));
-    return { client: { entity, memoryConfig } as unknown as MindGraph, entity, memoryConfig };
+    const getNode = vi.fn(async (uid: string) => {
+      if (uid === space) return { uid, node_type: "Space", tombstone_at: null };
+      throw new MindGraphError("node not found", 404, { error: "node not found" });
+    });
+    const post = vi.fn(async () => {
+      throw new MindGraphError("scope not found", 404, { code: "scope_not_found" });
+    });
+    return { client: { entity, memoryConfig, getNode, post } as unknown as MindGraph, entity, memoryConfig };
   }
+
+  afterEach(() => clearRepositorySpaceCache());
+
+  it("uses a project Space that already exists without asking to create it", async () => {
+    const spaceUid = projectSpaceUid(ORIGIN);
+    const { client, entity, memoryConfig } = fakeClient({ status: "absent" }, spaceUid);
+    const resolve = createGraphRemoteResolver({ client, connection, root: "/work/widgets" });
+    expect(await resolve({ normalizedOrigin: ORIGIN })).toEqual({ status: "new_identity", spaceUid });
+    expect(memoryConfig).not.toHaveBeenCalled();
+    expect(entity.mock.calls.map((c) => c[0].action)).toEqual(["resolve_identity", "create"]);
+  });
+
+  it("anchors nothing when the missing Space may not be created", async () => {
+    const { client, entity, memoryConfig } = fakeClient({ status: "absent" });
+    memoryConfig.mockRejectedValue(new MindGraphError("no", 403, { code: "unscoped_principal_required" }));
+    const resolve = createGraphRemoteResolver({ client, connection, root: "/work/widgets" });
+    await expect(resolve({ normalizedOrigin: ORIGIN })).rejects.toBeInstanceOf(RepositorySpaceUnavailable);
+    expect(entity.mock.calls.map((c) => c[0].action)).toEqual(["resolve_identity"]);
+  });
 
   it("creates a project Space and anchors the identity for an unknown repository", async () => {
     const { client, entity, memoryConfig } = fakeClient({ status: "absent" });
@@ -219,7 +248,7 @@ describe("createGraphRemoteResolver", () => {
     const spaceUid = projectSpaceUid(ORIGIN);
     expect(spaceUid).toMatch(/^space:project:widgets-[0-9a-f]{12}$/);
     expect(await resolve({ normalizedOrigin: ORIGIN })).toEqual({ status: "new_identity", spaceUid });
-    expect(memoryConfig).toHaveBeenCalledWith({ action: "ensure_space", space_uid: spaceUid, label: "widgets" });
+    expect(memoryConfig).toHaveBeenCalledWith({ action: "ensure_space", space_uid: spaceUid, label: "repository widgets" });
     const create = entity.mock.calls.map((c) => c[0]).find((req) => req.action === "create");
     expect(create).toMatchObject({
       identity_space_uid: spaceUid,

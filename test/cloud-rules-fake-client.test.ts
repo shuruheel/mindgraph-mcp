@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { browserDeviceSignIn } from "../src/browser-connect.js";
 import type { OnDecision } from "../src/consent.js";
 import { getValidDesktopToken, loadDeviceAuth, revokeDeviceAuth, saveDeviceAuth } from "../src/device-auth.js";
-import { withRepositorySpace } from "../src/repository-space.js";
+import { clearRepositorySpaceCache, RepositorySpaceUnavailable, withRepositorySpace } from "../src/repository-space.js";
 import { CloudRulesFake, type CloudRulesFakeOptions } from "./support/cloud-rules-fake.js";
 
 // The client's own sign-in, refresh, revocation and repository-Space code,
@@ -19,6 +19,7 @@ async function startFake(options: CloudRulesFakeOptions = {}): Promise<CloudRule
 }
 
 afterEach(async () => {
+  clearRepositorySpaceCache();
   await Promise.all(fakes.splice(0).map((fake) => fake.close()));
 });
 
@@ -106,7 +107,7 @@ describe("the desktop client against the cloud-rules fake", () => {
     expect(await refresh.json()).toMatchObject({ error: "invalid_grant", error_description: "the refresh token was revoked" });
   });
 
-  it("member-with-roles: a repository write gets 404, one refused ensure_space, and keeps the 404", async () => {
+  it("member-with-roles: a repository write gets 404, one refused ensure_space, and an honest refusal", async () => {
     const fake = await startFake();
     const record = fake.issueDeviceSession();
     const client = new MindGraph({ baseUrl: fake.baseUrl, apiKey: record.accessToken, orgId: record.orgId, maxRetries: 0 });
@@ -114,9 +115,8 @@ describe("the desktop client against the cloud-rules fake", () => {
     const error = await withRepositorySpace(client, { consent: consentFor(space) }, (scoped) =>
       scoped.capture({ action: "observation", label: "x", description: "y" } as never),
     ).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(MindGraphError);
-    expect((error as MindGraphError).status).toBe(404);
-    expect((error as MindGraphError).code).toBe("scope_not_found");
+    expect(error).toBeInstanceOf(RepositorySpaceUnavailable);
+    expect(error).toMatchObject({ spaceUid: space, refusal: "unscoped_principal_required" });
     expect(fake.requests.map((r) => [r.path, r.action, r.status, r.code])).toEqual([
       ["/reality/capture", "observation", 404, "scope_not_found"],
       ["/memory/config", "ensure_space", 403, "unscoped_principal_required"],

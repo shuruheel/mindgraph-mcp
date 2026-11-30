@@ -17,6 +17,7 @@ import { errorDetail } from "../src/error-detail.js";
 import { handleSyncTool } from "../src/sync-tool.js";
 import { classifyMcpAddFailure, parseArgs } from "../src/cli-args.js";
 import { loadHookEnv, saveHookEnv } from "../src/hook-env.js";
+import { clearRepositorySpaceCache } from "../src/repository-space.js";
 import { built, consentOn, pinned, writeStore, repoEntry } from "./fixtures/consent.js";
 import { childEnv } from "./support/child-env.js";
 
@@ -151,15 +152,22 @@ describe("R3 — composite actions forward execution_uid (field drift)", () => {
   );
 });
 
+const R18_SPACE = "space:project:repository-0123456789ab";
+
 /** The decision of a coding server whose session is in `root`, a repository
- * the user turned on under the hook-reported id. */
-function r18Consent(root: string) {
+ * the user turned on under the hook-reported id, with its project Space. */
+function r18Consent(root: string, space: string | null = R18_SPACE) {
   return consentOn(root, [
-    { root, repo_id: "github.com/example/repository", space_uid: null },
+    { root, repo_id: "github.com/example/repository", space_uid: space },
   ]);
 }
 
+/** GET /node/{space}: the repository's Space exists. */
+const liveSpace = () => vi.fn(async (uid: string) => ({ uid, node_type: "Space", tombstone_at: null }));
+
 describe("R18 — created Tasks carry the repository topology SessionStart filters on", () => {
+  afterEach(() => clearRepositorySpaceCache());
+
   it("materializes the hook-owned repository and adds its UID to create_task scope_uids", async () => {
     // Failure pinned: create_task accepted repo/scope fields but persisted no
     // Task→repository TARGETS edge. Unscoped resume_work found the handoff,
@@ -169,7 +177,8 @@ describe("R18 — created Tasks carry the repository topology SessionStart filte
       status: "created",
     });
     const plan = vi.fn().mockResolvedValue({ uid: "task-1" });
-    const client = { entity, plan } as unknown as MindGraph;
+    const getNode = liveSpace();
+    const client = { entity, plan, getNode } as unknown as MindGraph;
     const r18Repo = fs.realpathSync.native(tempDir("mindgraph-r18-cwd-"));
     fs.mkdirSync(path.join(r18Repo, ".git"));
 
@@ -181,9 +190,8 @@ describe("R18 — created Tasks carry the repository topology SessionStart filte
       invocation_context: {
         // A hermetic cwd: process.cwd() made the space assertion depend on
         // whether a parent overlay above the CHECKOUT declares this repo in
-        // .mindgraph/workspace.json (space:project:* would then beat the
-        // space:agent:* fallback asserted below) — exactly the layout the
-        // product recommends for dev machines.
+        // .mindgraph/workspace.json — exactly the layout the product
+        // recommends for dev machines.
         cwd: r18Repo,
         repoId: "github.com/example/repository",
         harness: "codex",
@@ -194,11 +202,13 @@ describe("R18 — created Tasks carry the repository topology SessionStart filte
       // there from the repository the user turned on.
     }, {}, { profile: "coding", consent: r18Consent(r18Repo) });
 
+    // The anchor goes into the repository's own Space, checked first.
+    expect(getNode).toHaveBeenCalledWith(R18_SPACE);
     expect(entity).toHaveBeenCalledWith(
       expect.objectContaining({
         action: "create",
         label: "github.com/example/repository",
-        identity_space_uid: "space:agent:codex-release-test",
+        identity_space_uid: R18_SPACE,
         identity: {
           namespace: "external.code",
           key_version: 1,
@@ -218,12 +228,39 @@ describe("R18 — created Tasks carry the repository topology SessionStart filte
     );
   });
 
+  it("never falls back to an agent's own Space: a repository with no Space is unlinked", async () => {
+    // Failure pinned (MCP-26): with no Space pinned, the anchor went into
+    // space:agent:<local id>, a Space no server-side agent owns.
+    const entity = vi.fn();
+    const plan = vi.fn();
+    const client = { entity, plan, getNode: liveSpace() } as unknown as MindGraph;
+    const r18Repo = fs.realpathSync.native(tempDir("mindgraph-r18-cwd-"));
+    fs.mkdirSync(path.join(r18Repo, ".git"));
+
+    const result = await handleTool(client, "mindgraph_plan", {
+      action: "create_task",
+      label: "No Space to anchor in",
+      agent_id: "codex-release-test",
+      invocation_context: { cwd: r18Repo, repoId: "github.com/example/repository", injectedBy: "hook" },
+    }, {}, { profile: "coding", consent: r18Consent(r18Repo, null) });
+
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      code: "repository_unlinked",
+      repo_id: "github.com/example/repository",
+      retriable: false,
+    });
+    expect(result.content[0].text).not.toContain("space:agent:");
+    expect(entity).not.toHaveBeenCalled();
+    expect(plan).not.toHaveBeenCalled();
+  });
+
   it("does not create an unscoped Task when the repository identity is inaccessible", async () => {
     const entity = vi.fn().mockResolvedValue({
       status: "exists_but_inaccessible",
     });
     const plan = vi.fn();
-    const client = { entity, plan } as unknown as MindGraph;
+    const client = { entity, plan, getNode: liveSpace() } as unknown as MindGraph;
     const r18Repo = fs.realpathSync.native(tempDir("mindgraph-r18-cwd-"));
     fs.mkdirSync(path.join(r18Repo, ".git"));
 
@@ -1123,12 +1160,15 @@ describe("R25 — structured conflict state survives the tool error envelope", (
   });
 });
 
-describe("R26 — an unanchored repository is anchored at SessionStart, not skipped", () => {
-  it("creates the repository identity and scopes resume with its uid", async () => {
-    // Failure pinned (caught by the local E2E): resolve_identity returning
-    // "absent" was silently skipped, so a repo whose identity had never
-    // been anchored ran every session UNSCOPED — a task scoped to repo B
-    // surfaced in repo A's sessions.
+describe("R26 — an unanchored repository is never run unscoped, and SessionStart anchors nothing", () => {
+  it("resolves only: an empty brief, no anchor, and no selection outside the repository", async () => {
+    // Failures pinned:
+    // - (local E2E) resolve_identity returning "absent" was silently skipped,
+    //   so a repo whose identity had never been anchored ran every session
+    //   UNSCOPED — a task scoped to repo B surfaced in repo A's sessions.
+    // - (MCP-08) anchoring at SessionStart placed a node in a Space that did
+    //   not exist yet, so opening a repository made its Space exist as a
+    //   bare tag. The anchor now waits for the first repository write.
     const root = tempDir("mindgraph-r26-root-");
     fs.mkdirSync(path.join(root, ".git"));
     const plans: Array<Record<string, unknown>> = [];
@@ -1149,7 +1189,7 @@ describe("R26 — an unanchored repository is anchored at SessionStart, not skip
         return { uid: "anchored-repo-uid", status: "created" };
       },
     } as unknown as HookClient;
-    await runClaudeHook(
+    const output = await runClaudeHook(
       {
         hook_event_name: "SessionStart",
         session_id: "r26-session",
@@ -1159,14 +1199,11 @@ describe("R26 — an unanchored repository is anchored at SessionStart, not skip
       client,
       { consent: on(root), agentId: "r26-agent", runtimeDir: tempDir("mindgraph-r26-runtime-") },
     );
-    const anchor = entityCalls.find((call) => call.action === "create");
-    expect(anchor).toBeDefined();
-    expect(anchor).toMatchObject({
-      identity: expect.objectContaining({ namespace: "external.code" }),
-    });
-    expect(plans.find((request) => request.action === "resume_work")).toMatchObject({
-      scope_uids: ["anchored-repo-uid"],
-    });
+    expect(entityCalls.map((call) => call.action)).toEqual(["resolve_identity"]);
+    expect(entityCalls.find((call) => "identity_space_uid" in call)).toBeUndefined();
+    // No identity, no work: nothing is selected, scoped or not.
+    expect(plans.filter((request) => request.action === "resume_work")).toEqual([]);
+    expect(JSON.stringify(output)).not.toContain("Durable work was not loaded");
   });
 });
 

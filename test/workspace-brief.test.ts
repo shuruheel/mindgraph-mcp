@@ -332,6 +332,36 @@ describe("H2 — mindgraph_memory resume accepts scope: workspace", () => {
     expect(c.plan).not.toHaveBeenCalled();
   });
 
+  it("repositories with no identity yet give an empty brief, never an unscoped one", async () => {
+    // Opening a repository no longer anchors it, so a fresh repository
+    // resolves to no uid. It holds no work; selecting with no scope would
+    // present the whole organization's work as this workspace's.
+    const c = memoryClient();
+    const result = await handleMemoryTool(
+      c,
+      { action: "context", mode: "resume", scope: "workspace" },
+      { resolveWorkspaceScope: async () => ({ uids: [], names: {}, failures: [], absent: ["example/a"] }) },
+    );
+    expect(result.isError).toBeFalsy();
+    expect(c.plan).not.toHaveBeenCalled();
+    expect((result.structuredContent as { items: unknown[] }).items).toEqual([]);
+  });
+
+  it("resolves an absent identity without anchoring it", async () => {
+    const { workspace } = workspaceUnderParent();
+    const calls: Array<Record<string, unknown>> = [];
+    const client = {
+      async entity(request: Record<string, unknown>) {
+        calls.push(request);
+        const key = (request.identity as { key: { repo_id: string } }).key;
+        return key.repo_id === "example/a" ? { status: "absent" } : { status: "existing", uid: `uid:${key.repo_id}` };
+      },
+    };
+    const scope = await resolveRepositoryScope(workspace, client, "agent");
+    expect(scope).toEqual({ uids: ["uid:example/b"], names: { "uid:example/b": "example/b" }, failures: [], absent: ["example/a"] });
+    expect(calls.map((call) => call.action)).toEqual(["resolve_identity", "resolve_identity"]);
+  });
+
   it("without scope, the request and the output are unchanged", async () => {
     const c = memoryClient({ ...WORKSPACE_BRIEF, other_eligible: [] });
     const result = await handleMemoryTool(c, { action: "context", mode: "resume" }, {

@@ -14,9 +14,11 @@ import {
 } from "./codegraph.js";
 import type { OnDecision } from "./consent.js";
 import { refusalResult } from "./consent-refusal.js";
+import type { CredentialSource } from "./governance.js";
+import { anchorSpaceFor, ensureSpaceForAnchor, repositoryLabel, repositorySpaceResult } from "./repository-space.js";
 
 /** What a code tool needs from the server's runtime to pick its adapter. */
-export type CodeRuntime = { consent?: OnDecision; profile?: string; hosted?: boolean };
+export type CodeRuntime = { consent?: OnDecision; profile?: string; hosted?: boolean; credential?: CredentialSource };
 
 export type ToolResult = {
   content: Array<{ type: "text"; text: string }>;
@@ -144,11 +146,14 @@ export async function handleCodeTool(
   const agentId = typeof args.agent_id === "string" ? args.agent_id : "mcp";
   // No implicit space: anchors written without an explicit shared space would
   // silently fragment repository identity across per-agent private spaces.
-  const fallbackSpaceUid =
+  const requestedSpaceUid =
     typeof args.repo_space_uid === "string" ? args.repo_space_uid : undefined;
+  // Under an on decision the pin alone names a repository's Space
+  // (anchorSpaceFor); the call's repo_space_uid never fills a missing one.
+  const pinned = runtime.consent?.state === "on";
   const options = {
     repo: typeof args.repo === "string" ? args.repo : undefined,
-    fallbackSpaceUid,
+    fallbackSpaceUid: pinned ? undefined : requestedSpaceUid,
   };
   const limit = typeof args.limit === "number" ? args.limit : undefined;
 
@@ -166,9 +171,20 @@ export async function handleCodeTool(
         if (resolved.length === 0) {
           return ok({ ...resolution, anchors: [], wrote: false });
         }
+        // Every Space is settled before anything is written.
+        const anchorSpaces = new Map<string, string>();
+        for (const { repository } of resolved) {
+          if (pinned) {
+            anchorSpaces.set(
+              repository.repoRoot,
+              anchorSpaceFor(runtime.consent, repository, requestedSpaceUid),
+            );
+          } else if (requestedSpaceUid ?? repository.spaceUid) {
+            anchorSpaces.set(repository.repoRoot, (requestedSpaceUid ?? repository.spaceUid)!);
+          }
+        }
         const missingSpace = resolved.find(
-          ({ repository }) =>
-            typeof args.repo_space_uid !== "string" && !repository.spaceUid,
+          ({ repository }) => !anchorSpaces.has(repository.repoRoot),
         );
         if (missingSpace) {
           return err(
@@ -182,10 +198,10 @@ export async function handleCodeTool(
         >();
         for (const { repository } of resolved) {
           if (repositoryAnchors.has(repository.repoRoot)) continue;
-          const spaceUid =
-            typeof args.repo_space_uid === "string"
-              ? args.repo_space_uid
-              : repository.spaceUid!;
+          const spaceUid = anchorSpaces.get(repository.repoRoot)!;
+          // Anchors go only into a Space that exists: a refused
+          // ensure_space anchors nothing, so no Space appears as a bare tag.
+          await ensureSpaceForAnchor(client, spaceUid, repositoryLabel(repository.repoRoot));
           const anchored = await anchorRepository(
             codeClient,
             repository,
@@ -201,10 +217,7 @@ export async function handleCodeTool(
         for (const { ref, repository } of resolved) {
           const repositoryAnchor = repositoryAnchors.get(repository.repoRoot)!;
           if (!repositoryAnchor.uid) continue;
-          const spaceUid =
-            typeof args.repo_space_uid === "string"
-              ? args.repo_space_uid
-              : repository.spaceUid!;
+          const spaceUid = anchorSpaces.get(repository.repoRoot)!;
           const anchor = await anchorCodeRef(
             codeClient,
             ref,
@@ -364,6 +377,8 @@ export async function handleCodeTool(
     if (cause instanceof UnknownRepositoryError) {
       return err("unknown_repository", cause.message);
     }
+    const spaceRefusal = repositorySpaceResult(cause, runtime.credential);
+    if (spaceRefusal) return spaceRefusal;
     return toolError(cause, "code_tool_failed");
   }
 }

@@ -1,3 +1,4 @@
+import { originProjectSpace } from "./checkout-recognition.js";
 import { loadDeviceAuth } from "./device-auth.js";
 import { sessionConsent } from "./session-consent.js";
 import crypto from "node:crypto";
@@ -6,6 +7,7 @@ import path from "node:path";
 import { requireHumanTerminal } from "./agent-shell.js";
 import { evalHomeRefusal, evalMode, isLoopbackUrl } from "./eval-guard.js";
 import {
+  isVoidAgentLink,
   loadConsentStore,
   nodeConsentFs,
   pathContains,
@@ -384,13 +386,17 @@ export async function runOn(target: string | undefined, io: ConsentIo, spaceUid?
     io.err("Set space_uid on the repository in .mindgraph/workspace.json and run on at the workspace root.");
     return 1;
   }
+  // A repository with an origin gets its shared project Space, the one every
+  // other clone and recognition derive; one without an origin keeps a link on
+  // this machine only, with no Space.
+  const originSpace = plan.kind === "repo" && !spaceUid ? originProjectSpace(plan.root)?.spaceUid : undefined;
   const current = resolveConsent(plan.target, loaded, { env: resolutionEnv(io.env) });
   if (
     !io.prepareRepository &&
     current.state === "on" &&
     current.root === plan.root &&
     (plan.kind === "repo" || current.repo !== undefined) &&
-    (!spaceUid || spaceUid === current.space_uid)
+    (spaceUid ? spaceUid === current.space_uid : !originSpace || current.space_uid !== null)
   ) {
     io.out(
       `MindGraph is already on in ${displayPath(current.repo?.root ?? current.root)}. Check: ${COMMAND} status`,
@@ -404,7 +410,8 @@ export async function runOn(target: string | undefined, io: ConsentIo, spaceUid?
   let entry: ConsentRoot;
   let summary: string;
   if (plan.kind === "repo") {
-    if (spaceUid) out(`Repository memory will use ${spaceUid}.`);
+    const space = spaceUid ?? originSpace;
+    if (space) out(`Repository memory will use ${space}.`);
     for (const line of repoCard(plan, stored, remoteRepositoryId(plan.root, git))) out(line);
     const choice = await chooseMain(io, 3, 2, 3);
     if (choice !== 1) {
@@ -414,7 +421,7 @@ export async function runOn(target: string | undefined, io: ConsentIo, spaceUid?
     const repository: PinnedRepository = {
       root: plan.root,
       repo_id: resolveRepositoryId(plan.root, undefined, git),
-      space_uid: spaceUid ?? null,
+      space_uid: space ?? null,
     };
     await io.prepareRepository?.(repository);
     entry = {
@@ -742,7 +749,9 @@ export function consentStatusLines(cwd: string, env: NodeJS.ProcessEnv = process
     lines.push(
       root.kind === "workspace"
         ? `  ${displayPath(root.root)}  workspace ${root.workspace_id ?? path.basename(root.root)}: root ${root.root_enabled ? "on" : "off"}, ${repositories(root.repositories.length)}`
-        : `  ${displayPath(root.root)}  repository ${root.repositories[0]?.repo_id ?? ""}`,
+        : `  ${displayPath(root.root)}  repository ${root.repositories[0]?.repo_id ?? ""}${
+            isVoidAgentLink(root) ? " (ignored: linked to an agent's own Space; mindgraph-mcp desktop reconcile removes it)" : ""
+          }`,
     );
   }
   return lines;

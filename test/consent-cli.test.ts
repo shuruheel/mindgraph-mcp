@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { loadConsentStore, resolveConsent } from "../src/consent.js";
+import { projectSpaceUid } from "../src/checkout-recognition.js";
+import { loadConsentStore, resolveConsent, writeConsent } from "../src/consent.js";
 import {
   consentStatusLines,
   refreshRunnerForConsent,
@@ -178,6 +179,8 @@ describe("on: a repository", () => {
     expect(text).toContain("(github.com/acme/app)");
     expect(text).toContain(`MindGraph is on in ${repo} from the next session.`);
     expect(text).toContain(`Turn off: npx -y mindgraph-mcp@latest off ${repo}`);
+    // The origin names the repository's shared project Space.
+    expect(text).toContain(`Repository memory will use ${projectSpaceUid("github.com/acme/app")}.`);
     const raw = JSON.parse(fs.readFileSync(p.hooksJson, "utf8"));
     expect(raw.apiKey).toBe("mg_file_key");
     expect(raw.consent.acknowledged_at).toBe("2026-11-16T12:00:00.000Z");
@@ -185,7 +188,7 @@ describe("on: a repository", () => {
       {
         root: repo,
         kind: "repo",
-        repositories: [{ root: repo, repo_id: "github.com/acme/app", space_uid: null }],
+        repositories: [{ root: repo, repo_id: "github.com/acme/app", space_uid: projectSpaceUid("github.com/acme/app") }],
         consented_at: "2026-11-16T12:00:00.000Z",
         consented_with: { command: "on", version: "0.0.0-test" },
       },
@@ -225,6 +228,39 @@ describe("on: a repository", () => {
     expect(await runOn(undefined, p.io)).toBe(0);
     const id = fs.readFileSync(path.join(repo, ".git", "mindgraph", "repository-id"), "utf8").trim();
     expect(storedRoots(p.store)[0].repositories[0].repo_id).toBe(id);
+    // No origin, no shared project Space: the link stays on this machine.
+    expect(storedRoots(p.store)[0].repositories[0].space_uid).toBeNull();
+    expect(p.out.join("\n")).not.toContain("Repository memory will use");
+  });
+
+  it("fills an older Space-less entry with the origin's Space, and keeps a Space already chosen", async () => {
+    const repo = makeRepo(path.join(scratch(), "app"));
+    git(["-C", repo, "remote", "add", "origin", "https://github.com/acme/app.git"]);
+    const p = person(["1"], { cwd: repo });
+    writeConnection(p.store);
+    writeConsent(
+      (store) => {
+        store.roots = [
+          {
+            root: repo,
+            kind: "repo",
+            repositories: [{ root: repo, repo_id: "github.com/acme/app", space_uid: null }],
+            consented_at: "2026-11-01T00:00:00.000Z",
+            consented_with: { command: "on", version: "0.36.0" },
+          },
+        ];
+      },
+      { env: p.io.env },
+    );
+    expect(await runOn(undefined, p.io)).toBe(0);
+    expect(p.asked).toEqual(["Choose 1-3. Enter chooses 2. "]);
+    expect(storedRoots(p.store)[0].repositories[0].space_uid).toBe(projectSpaceUid("github.com/acme/app"));
+
+    writeConsent((store) => { store.roots[0].repositories[0].space_uid = "space:project:chosen"; }, { env: p.io.env });
+    const again = person([], { cwd: repo, store: p.store });
+    expect(await runOn(undefined, again.io)).toBe(0);
+    expect(again.out.join("\n")).toContain("MindGraph is already on in");
+    expect(storedRoots(p.store)[0].repositories[0].space_uid).toBe("space:project:chosen");
   });
 
   it("running on again where it is already on says so and changes nothing", async () => {

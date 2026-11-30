@@ -34,6 +34,35 @@ import { sessionConsent } from "./session-consent.js";
 export const DESKTOP_EXCLUSIONS_FILENAME = "desktop-exclusions.json";
 export const LOCAL_FOLDERS_FILENAME = "local-folders.json";
 
+/**
+ * The shared project Space of a repository: one per origin, named from the
+ * origin alone, so every clone on every machine, under any credential,
+ * derives the same one. `normalizedOrigin` is `normalizeGitOrigin`'s output.
+ */
+export function projectSpaceUid(normalizedOrigin: string): string {
+  const name = (normalizedOrigin.split("/").pop() || "project").replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 70);
+  const suffix = crypto.createHash("sha256").update(normalizedOrigin).digest("hex").slice(0, 12);
+  return `space:project:${name}-${suffix}`;
+}
+
+/**
+ * The Space a recognised repository uses. A project Space the server names
+ * is kept; any other answer (a per-member `space:personal:` Space, a
+ * `space:repo:` row id, an ambiguous match) gives the origin's project Space,
+ * which is created by the first repository write that needs it.
+ */
+export function recognizedSpaceUid(normalizedOrigin: string, serverSpaceUid?: string): string {
+  return serverSpaceUid?.startsWith("space:project:") ? serverSpaceUid : projectSpaceUid(normalizedOrigin);
+}
+
+/** The project Space of the repository checked out at `gitRoot`, from its
+ * origin; undefined when it has no origin this client can name. */
+export function originProjectSpace(gitRoot: string): { normalizedOrigin: string; spaceUid: string } | undefined {
+  const raw = readGitOriginUrl(gitRoot);
+  const normalizedOrigin = raw ? normalizeGitOrigin(raw) : null;
+  return normalizedOrigin ? { normalizedOrigin, spaceUid: projectSpaceUid(normalizedOrigin) } : undefined;
+}
+
 const ALLOWED_PROTOCOLS = new Set(["https:", "http:", "ssh:", "git:"]);
 const DEFAULT_PORTS: Record<string, string> = {
   "https:": "443",
@@ -723,6 +752,26 @@ export async function recognizeCheckout(
   }
 }
 
+/** `/v1/checkouts/resolve` answered with an error status. */
+export class CheckoutResolutionError extends Error {
+  constructor(readonly status: number) {
+    super(`Cloud checkout resolution failed with HTTP ${status}`);
+    this.name = "CheckoutResolutionError";
+  }
+}
+
+/** A lookup failure that asking again will not change: a 4xx other than an
+ * expired sign-in, a timeout or a rate limit. Anything else (offline, slow,
+ * a 5xx, a refresh that failed) means the repository could not be checked. */
+function definitiveLookupFailure(error: unknown): boolean {
+  return (
+    error instanceof CheckoutResolutionError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    ![401, 408, 429].includes(error.status)
+  );
+}
+
 export interface CloudRemoteResolverOptions {
   baseUrl: string;
   getAccessToken: () => Promise<string> | string;
@@ -756,7 +805,7 @@ export function createCloudRemoteResolver(
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
-      throw new Error(`Cloud checkout resolution failed with HTTP ${res.status}`);
+      throw new CheckoutResolutionError(res.status);
     }
     const data = (await res.json()) as Record<string, unknown>;
     if (
@@ -807,11 +856,16 @@ function fileStamp(filePath: string): string {
  *
  * Precedence:
  * 1. Explicit consent / workspace / sibling reconnect via `sessionConsent()` always wins.
- * 2. Without an active PKCE desktop device grant (`device-auth.json`), stays strictly
- *    synchronous with zero network I/O (preserving classic per-repo opt-in semantics).
- * 3. With a desktop device grant, falls back to `recognizeCheckout()` backed by
- *    `POST /v1/checkouts/resolve`, honoring `desktop-exclusions.json` and failing closed
- *    on exclusions, ambiguity, or network errors.
+ * 2. With automatic recognition off (`autoRecognize` not set in the consent
+ *    store), or without an active PKCE desktop device grant (`device-auth.json`),
+ *    stays strictly synchronous with zero network I/O (classic per-repo opt-in).
+ * 3. With both, falls back to `recognizeCheckout()` backed by
+ *    `POST /v1/checkouts/resolve`, honoring `desktop-exclusions.json`. A
+ *    recognised repository uses its origin's project Space unless the server
+ *    names a project Space (`recognizedSpaceUid`); a repository without an
+ *    origin stays off (`no_remote`). A lookup that fails for a reason that may
+ *    pass (offline, slow, a 5xx) is `could_not_check`: off, never on, and not
+ *    cached.
  */
 export async function resolveRuntimeConsent(
   cwd: unknown,
@@ -822,12 +876,16 @@ export async function resolveRuntimeConsent(
   } = {},
 ): Promise<ConsentDecision> {
   const env = opts.env ?? process.env;
-  const syncDecision = sessionConsent(cwd, env);
+  const loaded = loadConsentStore(env);
+  const syncDecision = sessionConsent(cwd, env, loaded);
   if (syncDecision.state === "on") return syncDecision;
   if (syncDecision.reason !== "not_consented" && syncDecision.reason !== "store_missing") {
     return syncDecision;
   }
   if (typeof cwd !== "string" || !cwd) return syncDecision;
+  // Recognition follows the person's setting, checked on every call before
+  // anything is cached or sent.
+  if (loaded.store?.autoRecognize !== true) return syncDecision;
 
   const device = loadDeviceAuth(env);
   if (!device) return syncDecision;
@@ -850,13 +908,32 @@ export async function resolveRuntimeConsent(
       getAccessToken: async () => (await getValidDesktopToken(env))?.token ?? device.accessToken,
     });
 
+  // Only a failure of the lookup itself can mean "could not check"; anything
+  // else that throws here keeps the stored decision, as before.
+  let lookupFailure: { error: unknown } | undefined;
+  const lookup: RemoteResolver = async (input) => {
+    try {
+      return await resolveRemote(input);
+    } catch (error) {
+      lookupFailure = { error };
+      throw error;
+    }
+  };
   try {
-    const recognized = await recognizeCheckout(cwd, { env, resolveRemote });
-    if (recognized.kind === "recognized" || recognized.kind === "personal_provisioned") {
+    const recognized = await recognizeCheckout(cwd, { env, loadedConsent: loaded, resolveRemote: lookup });
+    if (
+      recognized.kind === "recognized" ||
+      recognized.kind === "personal_provisioned" ||
+      recognized.kind === "ambiguous_personal"
+    ) {
+      const spaceUid = recognizedSpaceUid(
+        recognized.normalizedOrigin,
+        recognized.kind === "ambiguous_personal" ? undefined : recognized.spaceUid,
+      );
       const repo: PinnedRepository = {
         root: recognized.root,
         repo_id: recognized.normalizedOrigin,
-        space_uid: recognized.spaceUid,
+        space_uid: spaceUid,
       };
       const decision: OnDecision = {
         state: "on",
@@ -865,7 +942,7 @@ export async function resolveRuntimeConsent(
         root: recognized.root,
         kind: "repo",
         repo,
-        space_uid: recognized.spaceUid,
+        space_uid: spaceUid,
         repositories: [repo],
         storeAcknowledged: true,
       };
@@ -875,8 +952,14 @@ export async function resolveRuntimeConsent(
     if (recognized.kind === "excluded") {
       runtimeConsentCache.set(cacheKey, syncDecision);
     }
+    if (recognized.kind === "git_unlinked" && !recognized.normalizedOrigin) {
+      return { ...syncDecision, reason: "no_remote" };
+    }
   } catch {
-    // Fail closed on network/resolver errors without caching transient failures.
+    // Transient failures are never cached and never turn MindGraph on.
+    if (lookupFailure && !definitiveLookupFailure(lookupFailure.error)) {
+      return { ...syncDecision, reason: "could_not_check" };
+    }
   }
   return syncDecision;
 }
