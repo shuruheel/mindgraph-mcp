@@ -1,3 +1,4 @@
+import { clearRecognitions } from "./recognition-store.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -477,6 +478,8 @@ export async function runOffAll(io: ConsentIo, options: ResidueOptions = {}): Pr
     io.err(`${(error as Error).message} No files were removed.`);
     return 1;
   }
+  // The hooks' recognition entries go with the consent they stood for.
+  clearRecognitions(io.env);
 
   let failed = 0;
   const tally = (removed: boolean) => {

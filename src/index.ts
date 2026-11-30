@@ -9,6 +9,7 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import type { MindGraph } from "mindgraph";
 import { installCallSignalFetch } from "./call-signal.js";
 import { createMindGraphClients } from "./long-operations.js";
+import { BUILD_ID } from "./build-info.js";
 import {
   HOME_REFUSED_EXIT_CODE,
   homeIsAccountHome,
@@ -23,6 +24,7 @@ import { resolveRepositoryScope, type ScopeClient } from "./workspace-scope.js";
 import path from "node:path";
 import {
   gateFloorWarning,
+  installedRunnerSource,
   refreshHookRunner,
   refreshOwnedClaudeHooks,
   runnerPredatesGate,
@@ -160,10 +162,11 @@ const consentGate = GATED
 // never self-heals: the trial's runner and settings are the ones its harness
 // installed, whatever MINDGRAPH_HOOK_AUTOUPDATE says.
 const INSIDE_CONSENT = START_DECISION?.state === "on";
-// Under a browser sign-in (or signed out, waiting for one) 0.37.1 changes no
-// hook runner or entry: those installs get their hooks with the next update.
+// The runner is copied only from an installed bundle (the package's or
+// npm's), never from a working tree, and only when its build id differs.
+const RUNNER_SOURCE = path.join(__dirname, "cli.js");
 const REFRESH_SCOPES = (() => {
-  if (evalMode() || DESKTOP_AUTH) return undefined;
+  if (evalMode() || !installedRunnerSource(RUNNER_SOURCE)) return undefined;
   try {
     return runnerRefreshScopes(
       INSIDE_CONSENT,
@@ -177,7 +180,7 @@ const REFRESH_SCOPES = (() => {
 const RUNNER_REFRESH = (() => {
   if (!REFRESH_SCOPES) return undefined;
   try {
-    return refreshHookRunner(__PACKAGE_VERSION__, path.join(__dirname, "cli.js"));
+    return refreshHookRunner(BUILD_ID, RUNNER_SOURCE);
   } catch {
     return undefined;
   }

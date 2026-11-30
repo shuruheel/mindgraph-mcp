@@ -16,6 +16,8 @@ import {
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { mindgraphRuntimeDir } from "./hook-env.js";
+import { clearRuntimeConsentCache, forgetRecognitionsAt, resolveRuntimeConsent } from "./checkout-recognition.js";
+import { loadRecognitionEntries } from "./recognition-store.js";
 import {
   SHELL_CADENCES,
   WIDGET_KINDS,
@@ -416,6 +418,12 @@ export interface ShellDaemonOptions {
   log?: (line: string) => void;
   /** Renews the browser sign-in when it is due (tests); see `refreshTokenIfDue`. */
   refreshTokenAhead?: () => Promise<boolean>;
+  /** Whether MindGraph Cloud keeps session presence private to its member
+   * (tests); see `presenceIsPrivate`. */
+  presencePrivate?: () => boolean;
+  /** Re-checks one recognised repository for the hooks (tests); see
+   * `refreshRecognitionsIfDue`. */
+  refreshRecognition?: (root: string) => Promise<void>;
 }
 
 export interface ShellDaemon {
@@ -434,6 +442,12 @@ export interface ShellDaemon {
    * refresh ran and succeeded.
    */
   refreshTokenIfDue(): Promise<boolean>;
+  /**
+   * Re-check, at most every `RECOGNITION_REFRESH_MS`, the hooks' recognition
+   * entries of repositories with an active session, so an entry the server
+   * no longer confirms goes. Returns how many were checked.
+   */
+  refreshRecognitionsIfDue(): Promise<number>;
   clearOnDisconnect(): void;
   getState(): ShellDaemonState;
 }
@@ -1241,6 +1255,36 @@ async function defaultRefreshTokenAhead(env: NodeJS.ProcessEnv, now: () => numbe
   return true;
 }
 
+/** What `desktop doctor` and `desktop status` say while presence is held. */
+export const PRESENCE_HELD_TEXT = "Session presence: held until MindGraph Cloud keeps it private";
+
+/**
+ * Whether MindGraph Cloud keeps session presence visible to its own member
+ * only. Presence carries each session's repository, goal,
+ * branch and next steps, so it is published only when this is true.
+ *
+ * Cloud offers no capability or response field that says so yet, and this
+ * client has no way to know that an organization has a single member, so
+ * the answer is "not private": nothing is published. When Cloud adds such a
+ * signal, it is read here.
+ */
+export function presenceIsPrivate(): boolean {
+  return false;
+}
+
+/** How often the daemon re-checks an active repository's recognition entry. */
+export const RECOGNITION_REFRESH_MS = 30 * 60_000;
+
+/** Ask Cloud again about a recognised repository: a confirmed one is
+ * recorded afresh; one that is no longer on loses its entry. A lookup that
+ * could not be made leaves the entry. */
+async function defaultRefreshRecognition(env: NodeJS.ProcessEnv, root: string): Promise<void> {
+  clearRuntimeConsentCache();
+  const decision = await resolveRuntimeConsent(root, { env });
+  if (decision.state === "on" || decision.reason === "could_not_check") return;
+  forgetRecognitionsAt(root, env);
+}
+
 export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const env = opts.env ?? process.env;
   const sockPath = opts.socketPath ?? shellSocketPath(env);
@@ -1288,6 +1332,10 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const pollIntervalMs = opts.pollIntervalMs ?? 0;
   const refreshTokenAhead = opts.refreshTokenAhead ?? (() => defaultRefreshTokenAhead(env, now));
   const tokenRenewal = { inFlight: false, failures: 0, retryAt: 0 };
+  const presencePrivate = opts.presencePrivate ?? presenceIsPrivate;
+  const refreshRecognition = opts.refreshRecognition ?? ((root: string) => defaultRefreshRecognition(env, root));
+  const recognitionCheckedAt = new Map<string, number>();
+  let recognitionInFlight = false;
 
   let server: net.Server | undefined;
   const activeSockets = new Set<net.Socket>();
@@ -1454,6 +1502,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
   /** Why session presence is not sent to Cloud right now, if it is held back. */
   function presenceHold(t: number): string | undefined {
+    // Nothing about a session leaves this machine while other
+    // members could read it. Checked before anything else.
+    if (!presencePrivate()) return "Session presence was not sent: it is held until MindGraph Cloud keeps it private to you.";
     const blocked = backgroundBlock();
     if (blocked === "needs_sign_in") return `Session presence was not sent. ${SIGN_IN_AGAIN_TEXT}`;
     if (blocked === "limit_reached") return `Session presence was not sent. ${QUOTA_TEXT}`;
@@ -2528,6 +2579,39 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     }
   }
 
+  async function refreshRecognitionsIfDue(): Promise<number> {
+    if (disconnected || recognitionInFlight) return 0;
+    const status = currentConnection();
+    if (!status.connected || status.authMode !== "device_grant" || backgroundBlock()) return 0;
+    const t = now();
+    // The repository the MCP server last reported (report_active_project),
+    // and those of active presence sessions.
+    const active = new Set<string>();
+    if (activeProject?.repo_id) active.add(activeProject.repo_id);
+    if (presenceActive(t)) for (const record of sessionPresence) active.add(record.repo_id);
+    if (!active.size) return 0;
+    const due = [...new Set(
+      loadRecognitionEntries(env)
+        .filter((entry) => active.has(entry.origin))
+        .map((entry) => entry.root),
+    )].filter((root) => t - (recognitionCheckedAt.get(root) ?? -Infinity) >= RECOGNITION_REFRESH_MS);
+    if (!due.length) return 0;
+    recognitionInFlight = true;
+    try {
+      for (const root of due) {
+        recognitionCheckedAt.set(root, t);
+        try {
+          await refreshRecognition(root);
+        } catch (error) {
+          note("recognition", `Could not re-check a recognised repository: ${errorText(error)}`);
+        }
+      }
+    } finally {
+      recognitionInFlight = false;
+    }
+    return due.length;
+  }
+
   function getState(): ShellDaemonState {
     const status = currentConnection();
     return {
@@ -2550,6 +2634,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     syncNow,
     syncIfDue,
     refreshTokenIfDue,
+    refreshRecognitionsIfDue,
     clearOnDisconnect,
     getState,
   };

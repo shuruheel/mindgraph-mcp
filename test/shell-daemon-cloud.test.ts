@@ -61,6 +61,8 @@ async function startDaemon(extra: Partial<ShellDaemonOptions> = {}) {
   const clock = { t: Date.now() };
   const lines: string[] = [];
   const daemon = createShellDaemon({
+    // Cloud keeps presence private here (the default holds it).
+    presencePrivate: () => true,
     env,
     notify: () => {},
     now: () => clock.t,

@@ -190,7 +190,7 @@ describe("one device id for the sign-in and the daemon", () => {
   }
 
   async function publish(env: NodeJS.ProcessEnv): Promise<ShellPublishPresenceResult> {
-    const daemon = createShellDaemon({ env, notify: () => {} });
+    const daemon = createShellDaemon({ env, notify: () => {}, presencePrivate: () => true });
     daemons.push(daemon);
     await daemon.start();
     const reply = await queryShellDaemon<ShellPublishPresenceResult>(daemon.socketPath, {

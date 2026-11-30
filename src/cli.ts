@@ -62,6 +62,8 @@ import { codexHookOutput, runCodexHook } from "./codex-hooks.js";
 import { installCursor, uninstallCursor } from "./cursor-install.js";
 import { formatHookStats, offOutput, previewCapture, readHookStats, recordFailOpen } from "./hook-core.js";
 import { formatScope } from "./action-line.js";
+import { readHookHealth, recordHookFailure, recordHookSuccess } from "./hook-health.js";
+import { scopeCacheTenant } from "./workspace-scope.js";
 import {
   gateFloorWarning,
   installClaudeHooks,
@@ -69,7 +71,9 @@ import {
   type InstallResult,
   HookRunnerDowngradeError,
   installHookRunner,
+  HOOKS_UNCHANGED_PREFIX,
   overrideRunner,
+  packagedHookBinary,
   refreshPortableRunnerBelowGate,
   type HookScope,
   uninstallClaudeHooks,
@@ -88,66 +92,33 @@ function installOrgPin(clearOrg: boolean): string | null | undefined {
   return process.env.MINDGRAPH_ORG_ID || undefined;
 }
 
-// ── Hook health marker ────────────────────────────────────────────────
+// ── Hook health marker (hook-health.ts) ───────────────────────────────
 
-/**
- * Record a hook failure where a human can find it. Hooks fail open by
- * design (a broken hook must never block the harness), which previously
- * meant a revoked key or persistent transport error turned session
- * continuity off with ZERO observable signal anywhere. `mindgraph-mcp
- * status` and support can read this file; each failure also emits one
- * stderr line (visible in harness debug logs).
- */
-function recordHookHealth(harness: string, error: string): void {
-  try {
-    const dir = mindgraphRuntimeDir();
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const file = path.join(dir, "hook-health.json");
-    let failures = 0;
+const recordHookHealth = (harness: string, error: string): void => recordHookFailure(harness, error);
+
+/** Wrap `fetch` so the hook knows whether an authenticated request to its
+ * own server succeeded; only that clears the health marker. */
+function watchAuthenticatedSuccess(baseUrl: string): { succeeded(): boolean } {
+  let ok = false;
+  const inner = globalThis.fetch;
+  const origin = (() => {
     try {
-      failures =
-        Number(JSON.parse(fs.readFileSync(file, "utf8")).consecutiveFailures) ||
-        0;
+      return new URL(baseUrl).origin;
     } catch {
-      // First failure, or an unreadable marker — start counting fresh.
+      return undefined;
     }
-    fs.writeFileSync(
-      file,
-      `${JSON.stringify({
-        harness,
-        lastError: error.slice(0, 500),
-        lastFailureAt: new Date().toISOString(),
-        consecutiveFailures: failures + 1,
-      })}\n`,
-      { mode: 0o600 },
-    );
-  } catch {
-    // Health reporting must never break the fail-open contract.
-  }
-}
-
-/** Reset the failure counter once a hook call succeeds again. */
-function clearHookHealth(harness: string): void {
-  try {
-    const file = path.join(
-      mindgraphRuntimeDir(),
-      "hook-health.json",
-    );
-    if (!fs.existsSync(file)) return;
-    const current = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!Number(current.consecutiveFailures)) return;
-    fs.writeFileSync(
-      file,
-      `${JSON.stringify({
-        harness,
-        lastOkAt: new Date().toISOString(),
-        consecutiveFailures: 0,
-      })}\n`,
-      { mode: 0o600 },
-    );
-  } catch {
-    // Health reporting must never break the fail-open contract.
-  }
+  })();
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const response = await inner(input, init);
+    try {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (response.ok && origin && new URL(url).origin === origin) ok = true;
+    } catch {
+      // An unparseable URL is not this server.
+    }
+    return response;
+  }) as typeof fetch;
+  return { succeeded: () => ok };
 }
 
 // ── Config Paths ──────────────────────────────────────────────────────
@@ -391,20 +362,17 @@ function printStatus(): void {
 
   // Hook health — the one observable trace of fail-open hook failures.
   try {
-    const healthFile = path.join(
-      mindgraphRuntimeDir(),
-      "hook-health.json",
-    );
-    if (fs.existsSync(healthFile)) {
-      const health = JSON.parse(fs.readFileSync(healthFile, "utf8"));
-      const failures = Number(health.consecutiveFailures) || 0;
-      console.log(
-        failures > 0
-          ? `Hooks: FAILING (${failures} consecutive; last: ${health.lastError} at ${health.lastFailureAt})`
-          : `Hooks: healthy (last recovery ${health.lastOkAt || "unknown"})`,
-      );
-    } else {
+    const health = readHookHealth();
+    if (!health || !Object.keys(health).length) {
       console.log("Hooks: no health marker (no hook failures recorded)");
+    } else {
+      for (const entry of Object.values(health)) {
+        console.log(
+          entry.consecutiveFailures > 0
+            ? `Hooks (${entry.harness}): FAILING (${entry.consecutiveFailures} consecutive; last: ${entry.lastError} at ${entry.lastFailureAt})`
+            : `Hooks (${entry.harness}): healthy (last recovery ${entry.lastOkAt || "unknown"})`,
+        );
+      }
     }
   } catch {
     console.log("Hooks: health marker unreadable");
@@ -495,7 +463,7 @@ function finishCodeInstall(
   agentId?: string
 ): void {
   if (withHooks) {
-    const runner = installHookRunner(__filename, undefined, __PACKAGE_VERSION__);
+    const runner = installHookRunner(__filename, undefined, BUILD_ID);
     console.log(`Installed pinned hook runner at ${runner}`);
     const features = claudeHookFeatures();
     const result = installClaudeHooks("user", undefined, features);
@@ -793,7 +761,7 @@ async function main(): Promise<void> {
       const io = desktopTerminal();
       const args = process.argv.slice(3);
       // Under a browser sign-in, linking a checkout leaves the hooks as they are.
-      io.refreshRunner = desktopRunnerRefresh(io.env, __PACKAGE_VERSION__, __filename);
+      io.refreshRunner = desktopRunnerRefresh(io.env, BUILD_ID, __filename);
       const fromMenu = args.at(-1) === "--from-menu";
       if (fromMenu) args.pop();
       try {
@@ -1010,28 +978,40 @@ async function main(): Promise<void> {
         );
         process.exit(1);
       }
-      let runner: string;
+      // Run from the package (/usr/bin/mindgraph-mcp), user hooks get the
+      // stable packaged command, which no upgrade changes. Project settings
+      // are committed, so they keep the portable runner form.
+      const packaged = scope === "user" && !evalMode() && packagedHookBinary(__filename) !== undefined;
       try {
-        runner = installHookRunner(__filename, undefined, __PACKAGE_VERSION__, { allowDowngrade });
+        // The sidecar records the build id, which the self-heal compares.
+        const runner = installHookRunner(__filename, undefined, BUILD_ID, { allowDowngrade });
+        console.log(`Installed pinned hook runner at ${runner}`);
       } catch (error) {
         if (!(error instanceof HookRunnerDowngradeError)) throw error;
-        console.error(`Error: ${error.message}`);
-        process.exit(1);
+        // The packaged entries do not run the pinned runner: a newer one is
+        // kept and the entries are still written.
+        if (!packaged) {
+          console.error(`Error: ${error.message}`);
+          process.exit(1);
+        }
+        console.log("Kept the newer pinned hook runner; the packaged hook entries do not use it.");
       }
-      console.log(`Installed pinned hook runner at ${runner}`);
       // Entries written before MINDGRAPH_HOME moved the runner (and committed
       // project settings) still run the one under $HOME: one that ignores
       // consent is brought up to this version too.
-      const portable = refreshPortableRunnerBelowGate(__filename, __PACKAGE_VERSION__);
+      const portable = refreshPortableRunnerBelowGate(__filename, BUILD_ID);
       if (portable) console.log(`Updated the older hook runner at ${portable} so it checks where MindGraph is on`);
       const features =
         hookHarness === "claude-code" ? claudeHookFeatures() : undefined;
       const result =
         hookHarness === "codex"
-          ? installCodexHooks(scope, projectDir)
-          : installClaudeHooks(scope, projectDir, features);
+          ? installCodexHooks(scope, projectDir, undefined, { packaged })
+          : installClaudeHooks(scope, projectDir, features, { packaged });
+      const appName = hookHarness === "codex" ? "Codex" : "Claude Code";
       console.log(
-        `Installed ${result.added} and refreshed ${result.updated} MindGraph ${hookHarness === "codex" ? "Codex" : "Claude Code"} hook entries in ${result.path}`
+        result.changed
+          ? `Installed ${result.added} and refreshed ${result.updated} MindGraph ${appName} hook entries in ${result.path}`
+          : `${HOOKS_UNCHANGED_PREFIX} ${appName} hook entries in ${result.path} are already current`
       );
       if (features) {
         printClaudeHookFeatures(features);
@@ -1129,7 +1109,7 @@ async function main(): Promise<void> {
       // recognized via an active desktop device grant). Outside one, the hook
       // checks no key, writes no file and builds no client.
       // Recognition, too, never refreshes the token in a hook.
-      const decision = await resolveRuntimeConsent(eventDirectory(input), { refresh: "never" });
+      const decision = await resolveRuntimeConsent(eventDirectory(input), { refresh: "never", local: true });
       if (decision.state !== "on") {
         process.stdout.write(`${JSON.stringify(wire(offOutput(input, decision)))}\n`);
         break;
@@ -1175,6 +1155,7 @@ async function main(): Promise<void> {
         process.stdout.write("{}\n");
         break;
       }
+      const authenticated = watchAuthenticatedSuccess(hookBaseUrl);
       try {
         const client = new MindGraph({
           baseUrl: hookBaseUrl,
@@ -1203,16 +1184,17 @@ async function main(): Promise<void> {
           // per-user default shared by both harnesses, which is what lets a
           // task claimed under Codex rebind under Claude Code.
           agentId: process.env.MINDGRAPH_AGENT_ID || creds.agentId,
-          scopeCacheTenant: crypto.createHash("sha256")
-            .update([hookBaseUrl, hookApiKey, hookOrgId || ""].join("\n"))
-            .digest("hex")
-            .slice(0, 16),
+          // Keyed by who is asking, never by the bearer: a browser sign-in's
+          // token rotates every hour.
+          scopeCacheTenant: scopeCacheTenant(hookBaseUrl, hookOrgId, creds),
         };
         const output =
           hookHarness === "codex"
             ? await runCodexHook(input, client as unknown as HookClient, hookOptions)
             : await runClaudeHook(input, client as unknown as HookClient, hookOptions);
-        clearHookHealth(hookHarness);
+        // Cleared only by an authenticated success: a local-only event keeps
+        // the last error (for example token-expired) visible.
+        if (authenticated.succeeded()) recordHookSuccess(hookHarness);
         process.stdout.write(`${JSON.stringify(output)}\n`, () => {
           // A recall that hit its deadline can leave a socket open that keeps
           // the process alive past the 5s hook budget; the answer is already

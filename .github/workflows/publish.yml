@@ -57,3 +57,65 @@ jobs:
       # dist-tag; the maintainer moves it to `latest` after acceptance with
       # `npm dist-tag add mindgraph-mcp@<version> latest`.
       - run: npm publish --access public --tag next
+
+  # The Omarchy package, built from the tag in an Arch container, installed
+  # with pacman, checked through /usr/bin/mindgraph-mcp against the
+  # cloud-rules fake, and attached to the GitHub release with its sha256 and
+  # a build-provenance attestation. It runs only after the tested npm
+  # publish succeeded, so no package is attached to a release that npm lacks.
+  package-on-tag:
+    needs: publish
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed base-devel git nodejs npm sudo github-cli wl-clipboard
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build the package from the tag
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # makepkg refuses to run as root.
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          sudo -u builder git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # `omarchy` is not in the Arch repositories, so the build skips the
+          # runtime dependency check.
+          sudo -u builder env PKGDEST="$GITHUB_WORKSPACE/out" packaging/omarchy/install --build-only --nodeps
+          ls -l out
+
+      - name: Install it
+        # Without --nodeps pacman would refuse the missing `omarchy`.
+        run: pacman -U --noconfirm --nodeps --nodeps out/mindgraph-mcp-omarchy-*-any.pkg.tar.zst
+
+      - name: initialize and tools/list through /usr/bin/mindgraph-mcp
+        run: |
+          /usr/bin/mindgraph-mcp --version
+          npm ci
+          MINDGRAPH_PACKAGED_SMOKE=1 npx vitest run test/packaged-binary.test.ts
+
+      - name: Checksum
+        run: |
+          cd out
+          for f in mindgraph-mcp-omarchy-*-any.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/mindgraph-mcp-omarchy-*-any.pkg.tar.zst
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$tag" --notes "See CHANGELOG.md."
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber out/mindgraph-mcp-omarchy-*-any.pkg.tar.zst out/mindgraph-mcp-omarchy-*-any.pkg.tar.zst.sha256

@@ -28,6 +28,7 @@ import {
   type CuratorTurnPair,
 } from "./hook-memory.js";
 import { nodeGit } from "./consent-plan.js";
+import { isMindgraphTool } from "./server-names.js";
 import {
   actionCandidate,
   actionSpentLine,
@@ -1418,7 +1419,7 @@ async function postTool(
       }
     }
     // A replaced item is not named again at action time this session.
-    if (name.startsWith("mcp__mindgraph__") && typeof args.supersedes_uid === "string" && !payload?.error) {
+    if (isMindgraphTool(name) && typeof args.supersedes_uid === "string" && !payload?.error) {
       const replaced = ((ledger.scope ??= {}).replaced ??= []);
       if (!replaced.includes(args.supersedes_uid) && replaced.length < SCOPE_RECORD_MAX) replaced.push(args.supersedes_uid);
     }
@@ -2193,7 +2194,7 @@ async function dispatchHook(
       sweepStaleTemporaries(runtimeDir(options));
       return sessionStart(input, client, options);
     case "PreToolUse":
-      if (!input.tool_name?.startsWith("mcp__mindgraph__")) return NOOP;
+      if (!isMindgraphTool(input.tool_name)) return NOOP;
       return preTool(input, options);
     case "PostToolUse":
       return postTool(input, client, options);

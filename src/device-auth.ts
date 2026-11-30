@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { clearRecognitions } from "./recognition-store.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -340,6 +341,17 @@ export function saveDeviceAuth(
   assertEvalBaseUrl(record.baseUrl, env);
   const file = deviceAuthPath(env);
   const dir = path.dirname(file);
+  // A sign-in to another server, organization or account: the hooks'
+  // recognition entries belonged to the old one.
+  const previous = loadDeviceAuth(env);
+  if (
+    previous &&
+    (normalizeBaseUrl(previous.baseUrl) !== normalizeBaseUrl(record.baseUrl) ||
+      (previous.orgId ?? "") !== (record.orgId ?? "") ||
+      (previous.accountId ?? "") !== (record.accountId ?? ""))
+  ) {
+    clearRecognitions(env);
+  }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const normalized: DeviceAuthRecord = {
     ...record,
