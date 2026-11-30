@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { defaultDeviceLabel, getOrCreateDeviceId, type DeviceAuthRecord } from "./device-auth.js";
+import { defaultDeviceLabel, type DeviceAuthRecord } from "./device-auth.js";
+import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { assertEvalBaseUrl, EvalLoopbackError, isLoopbackUrl } from "./eval-guard.js";
 
 const POLL_INTERVAL = 2000; // 2 seconds
@@ -247,7 +248,9 @@ export async function browserDeviceSignIn(
   const verifier = generatePkceVerifier();
   const challenge = pkceChallengeS256(verifier);
   const state = crypto.randomBytes(24).toString("base64url");
-  const deviceId = nonEmptyString(opts.deviceId) ?? getOrCreateDeviceId(env);
+  // The machine's one device id (device.json). When it cannot be persisted,
+  // none is sent: a fresh id on every sign-in would mint a new grant each time.
+  const deviceId = nonEmptyString(opts.deviceId) ?? loadOrCreateDeviceIdentity(env)?.device_id;
   const deviceLabel = nonEmptyString(opts.deviceLabel) ?? defaultDeviceLabel();
 
   const authorizeParams = new URLSearchParams({
@@ -256,7 +259,7 @@ export async function browserDeviceSignIn(
     code_challenge_method: "S256",
     state,
     scope: scopes.join(" "),
-    device_id: deviceId,
+    ...(deviceId ? { device_id: deviceId } : {}),
     device_label: deviceLabel,
   });
   const authorizeUrl = `${dashboard}/dashboard/connect/device?${authorizeParams.toString()}`;

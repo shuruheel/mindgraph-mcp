@@ -23,6 +23,7 @@ import {
   snapshotTree,
   tempDir,
 } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 
 const CLI = path.join(__dirname, "..", "dist", "cli.js");
 const RECORDER = path.join(__dirname, "fixtures", "fetch-recorder.cjs");
@@ -623,12 +624,12 @@ function runCli(
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd: options.cwd,
-      env: {
+      env: childEnv({
         PATH: process.env.PATH ?? "",
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
         ...env,
-      },
+      }),
     });
     let stdout = "";
     let stderr = "";
@@ -755,7 +756,7 @@ describe.runIf(ready)("a store written by on drives the hook gate", () => {
       (resolve, reject) => {
         const child = spawn(process.execPath, [CLI, "hook", "--harness", "claude-code"], {
           cwd: worktree,
-          env: {
+          env: childEnv({
             PATH: process.env.PATH ?? "",
             HOME: scratch(),
             MINDGRAPH_HOME: store,
@@ -763,7 +764,7 @@ describe.runIf(ready)("a store written by on drives the hook gate", () => {
             NODE_OPTIONS: `--require=${RECORDER}`,
             MINDGRAPH_TEST_REQUESTS: log,
             MINDGRAPH_SKIP_MCP_REGISTRATION_CHECK: "1",
-          },
+          }),
         });
         let stdout = "";
         let stderr = "";

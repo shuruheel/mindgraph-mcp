@@ -12,7 +12,10 @@ import { execFileSync } from "child_process";
 import { MindGraph } from "mindgraph";
 import {
   assertHookConfigReadable,
+  HOME_REFUSED_EXIT_CODE,
   loadHookEnv,
+  mindgraphHomeRefusal,
+  MindgraphHomeRefusedError,
   mindgraphRuntimeDir,
   resolvedHookFeatures,
   saveHookEnv,
@@ -633,6 +636,17 @@ No install needed for chat apps: add the hosted connector https://mindgraph.clou
 }
 
 
+/** Print a refused-home error and exit 78 (EX_CONFIG). A set MINDGRAPH_HOME
+ * that is empty, not absolute or inside a git work tree, or
+ * MINDGRAPH_REQUIRE_HOME=1 without an accepted one, stops every command
+ * before it reads or writes any MindGraph file. */
+function exitOnHomeRefusal(error: MindgraphHomeRefusedError): never {
+  // A hook still answers its harness with an empty result.
+  if (process.argv[2] === "hook") process.stdout.write("{}\n");
+  console.error(`Error: ${error.message}`);
+  process.exit(HOME_REFUSED_EXIT_CODE);
+}
+
 /** Print an evaluation-run refusal and exit 1; nothing when undefined. */
 function exitOnEvalRefusal(refusal: string | undefined): void {
   if (!refusal) return;
@@ -739,6 +753,8 @@ async function interactiveInit(baseUrl?: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  const homeRefusal = mindgraphHomeRefusal();
+  if (homeRefusal) exitOnHomeRefusal(homeRefusal);
   // A browser sign-in binds the agent identity on the server; see agent-identity.ts.
   installBoundAgentFetch();
   const {
@@ -1361,6 +1377,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
+  if (error instanceof MindgraphHomeRefusedError) exitOnHomeRefusal(error);
   console.error("Error:", error.message || error);
   process.exit(1);
 });

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { assertEvalBaseUrl, isLoopbackUrl } from "./eval-guard.js";
-import { loadHookEnv, mindgraphConfigDir, mindgraphRuntimeDir } from "./hook-env.js";
+import { loadHookEnv, mindgraphConfigDir } from "./hook-env.js";
 
 /**
  * Multi-process safe desktop device-grant store and refresh-token coordinator.
@@ -13,12 +13,14 @@ import { loadHookEnv, mindgraphConfigDir, mindgraphRuntimeDir } from "./hook-env
  * `device-auth.json` file (mode 0600) and serialize refresh-token rotation
  * through an exclusive lock file (`token.lock`) with double-checked re-read so
  * concurrent callers never double-rotate a refresh token.
+ *
+ * Every path here comes from `resolveMindgraphHome`, so a refused
+ * `MINDGRAPH_HOME` throws `MindgraphHomeRefusedError` before any file is
+ * read or written. The per-machine device id lives in `device-identity.ts`.
  */
 
 export const DEVICE_AUTH_FILENAME = "device-auth.json";
-export const DEVICE_ID_FILENAME = "device-id";
 const TOKEN_LOCK_FILENAME = "token.lock";
-const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const REFRESH_SKEW_MS = 60_000;
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 10_000;
@@ -71,33 +73,6 @@ export function deviceAuthPath(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(mindgraphConfigDir(env).dir, DEVICE_AUTH_FILENAME);
 }
 
-export function deviceIdPath(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(mindgraphConfigDir(env).dir, DEVICE_ID_FILENAME);
-}
-
-/**
- * Returns a stable per-machine device ID persisted under `~/.config/mindgraph/device-id`.
- * Re-authenticating the same machine reuses the same ID so its grant is updated
- * in place, while a second machine gets its own independent OAuth grant.
- */
-export function getOrCreateDeviceId(env: NodeJS.ProcessEnv = process.env): string {
-  const filePath = deviceIdPath(env);
-  try {
-    const existing = fs.readFileSync(filePath, "utf8").trim();
-    if (DEVICE_ID_RE.test(existing)) return existing;
-  } catch {
-    // Not created yet.
-  }
-  const generated = crypto.randomUUID();
-  try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(filePath, `${generated}\n`, { mode: 0o600 });
-  } catch {
-    // Non-fatal in read-only or ephemeral test environments.
-  }
-  return generated;
-}
-
 /** Human-readable label for this machine (sanitized hostname, max 80 chars). */
 export function defaultDeviceLabel(): string {
   const host = (os.hostname() || "desktop")
@@ -107,8 +82,16 @@ export function defaultDeviceLabel(): string {
   return host || "desktop";
 }
 
-function tokenLockPath(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(mindgraphRuntimeDir(env), TOKEN_LOCK_FILENAME);
+/**
+ * The refresh lock: `runtime/token.lock` beside `device-auth.json`, so every
+ * process that can rotate that file's refresh token takes the same lock.
+ * `MINDGRAPH_RUNTIME_DIR` does not move it. With neither `MINDGRAPH_HOME`
+ * nor `MINDGRAPH_RUNTIME_DIR` set, and `$HOME` the account's home, this is
+ * `~/.mindgraph/runtime/token.lock`, the file earlier versions lock, so old
+ * and new processes still exclude each other during an upgrade.
+ */
+export function tokenLockPath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(mindgraphConfigDir(env).dir, "runtime", TOKEN_LOCK_FILENAME);
 }
 
 function isValidDeviceAuthRecord(value: unknown): value is DeviceAuthRecord {

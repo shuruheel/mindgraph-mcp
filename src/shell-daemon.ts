@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import {
   desktopConnectionStatus,
@@ -10,7 +9,8 @@ import {
   type DesktopConnectionStatus,
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
-import { mindgraphConfigDir, mindgraphRuntimeDir } from "./hook-env.js";
+import { loadOrCreateDeviceIdentity } from "./device-identity.js";
+import { mindgraphRuntimeDir } from "./hook-env.js";
 import {
   WIDGET_KINDS,
   blockerEpisodeKey,
@@ -498,24 +498,7 @@ export const FEED_UNSUPPORTED_RECHECK_MS = 60 * 60_000;
 /** Renew server-side 180s device leases every 60s even when telemetry is unchanged. */
 export const PRESENCE_KEEPALIVE_MS = 60_000;
 
-const DEVICE_FILENAME = "device.json";
-const DEVICE_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const SAFE_PATH_SEGMENT_RE = /^[a-zA-Z0-9._:@-]{1,128}$/;
-
-function sanitizeDeviceIdValue(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (
-    !trimmed ||
-    trimmed === "." ||
-    trimmed === ".." ||
-    trimmed.includes("..") ||
-    !DEVICE_ID_RE.test(trimmed)
-  ) {
-    return null;
-  }
-  return trimmed;
-}
 
 function sanitizePathSegmentId(raw: unknown, maxLen = 128): string {
   const cleaned = boundedString(raw, maxLen);
@@ -531,105 +514,6 @@ function sanitizePathSegmentId(raw: unknown, maxLen = 128): string {
     return "";
   }
   return cleaned;
-}
-
-export function deviceIdentityPath(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(mindgraphConfigDir(env).dir, DEVICE_FILENAME);
-}
-
-/**
- * Loads or generates a stable local device identity persisted at
- * `~/.mindgraph/device.json` (mode `0600`). Allows `MINDGRAPH_DEVICE_ID`
- * override when valid. Refuses to follow symlinks.
- */
-export function loadOrCreateDeviceIdentity(
-  env: NodeJS.ProcessEnv = process.env,
-): LocalDeviceIdentity {
-  const hostRaw =
-    (os.hostname() || "desktop").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 32) || "desktop";
-  const envOverride = sanitizeDeviceIdValue(env.MINDGRAPH_DEVICE_ID);
-  if (envOverride) {
-    return {
-      device_id: envOverride,
-      display_name: hostRaw,
-      platform: process.platform,
-    };
-  }
-
-  const filePath = deviceIdentityPath(env);
-  let targetIsSymlink = false;
-  try {
-    const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink()) {
-      targetIsSymlink = true;
-    } else if (st.isFile()) {
-      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
-      const existingId = sanitizeDeviceIdValue(parsed.device_id);
-      if (existingId) {
-        return {
-          device_id: existingId,
-          display_name: boundedString(parsed.display_name, 64) || hostRaw,
-          platform: boundedString(parsed.platform, 32) || process.platform,
-        };
-      }
-    }
-  } catch {
-    // File missing or corrupt — generate fresh stable identity below.
-  }
-
-  const suffix = crypto.randomBytes(4).toString("hex");
-  const slug =
-    hostRaw
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 24) || "device";
-  const identity: LocalDeviceIdentity = {
-    device_id: `${slug}-${suffix}`,
-    display_name: hostRaw,
-    platform: process.platform,
-  };
-
-  if (targetIsSymlink) {
-    // Never follow or overwrite a planted symlink at device.json.
-    return identity;
-  }
-
-  let tmp: string | undefined;
-  try {
-    const dir = path.dirname(filePath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    // Re-check symlink before creating temp file / renaming.
-    try {
-      if (fs.lstatSync(filePath).isSymbolicLink()) {
-        return identity;
-      }
-    } catch {
-      // ENOENT is expected on first run.
-    }
-    tmp = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    const fd = fs.openSync(tmp, "wx", 0o600);
-    try {
-      fs.writeFileSync(fd, `${JSON.stringify(identity, null, 2)}\n`, "utf8");
-      fs.fchmodSync(fd, 0o600);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, filePath);
-    tmp = undefined;
-  } catch {
-    if (tmp) {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        // Ignore cleanup failure.
-      }
-    }
-    // Best-effort persistence (e.g., read-only filesystem); still return generated identity.
-  }
-
-  return identity;
 }
 
 const VALID_BINDING_MODES = new Set([
@@ -812,7 +696,7 @@ class ShellRpcStatusError extends Error {
 async function defaultPushPresence(
   env: NodeJS.ProcessEnv,
   sessions: SessionPresenceRecord[],
-  device: LocalDeviceIdentity,
+  device: LocalDeviceIdentity | undefined,
 ): Promise<void> {
   const auth = await getValidDesktopToken(env);
   if (!auth) {
@@ -828,27 +712,32 @@ async function defaultPushPresence(
     headers["X-MindGraph-Org"] = auth.orgId;
   }
 
-  const deviceUrl = new URL(
-    `${base}/v1/work-dashboard/devices/${encodeURIComponent(device.device_id)}/sessions`,
-  );
-  const deviceResp = await fetch(deviceUrl, {
-    method: "PUT",
-    headers,
-    body: JSON.stringify({
-      device: {
-        display_name: device.display_name,
-        platform: device.platform,
-      },
-      sessions,
-    }),
-    redirect: "error",
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (deviceResp.ok) {
+  // Without a saved device id there is no device route to use: publish
+  // through the member-level route that predates it.
+  const deviceResp = device
+    ? await fetch(
+        new URL(`${base}/v1/work-dashboard/devices/${encodeURIComponent(device.device_id)}/sessions`),
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({
+            device: {
+              display_name: device.display_name,
+              platform: device.platform,
+            },
+            sessions,
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+        },
+      )
+    : undefined;
+  if (deviceResp?.ok) {
     return;
   }
-  // Backward-compatible fallback for older servers before Phase 1 deployment.
-  if (deviceResp.status === 404 || deviceResp.status === 405) {
+  // Backward-compatible fallback for older servers before Phase 1 deployment,
+  // and the only route without a device id.
+  if (!deviceResp || deviceResp.status === 404 || deviceResp.status === 405) {
     const legacyUrl = new URL(`${base}/v1/work-dashboard/sessions`);
     const legacyResp = await fetch(legacyUrl, {
       method: "PUT",
@@ -1001,13 +890,15 @@ async function defaultEnqueueSessionCommand(
 
 async function defaultPollDeviceCommands(
   env: NodeJS.ProcessEnv,
-  device: LocalDeviceIdentity,
+  device: LocalDeviceIdentity | undefined,
   includeRecent = false,
 ): Promise<{
   device_id: string;
   commands: ExecutionCommandRecord[];
   expired_count?: number;
 }> {
+  // No saved device id: no command queue can be addressed to this machine.
+  if (!device) return { device_id: "", commands: [], expired_count: 0 };
   const qs = includeRecent ? "?include_recent=true" : "";
   const { status, data } = await authedCloudJsonRequest(
     env,
@@ -1033,9 +924,15 @@ async function defaultPollDeviceCommands(
 
 async function defaultAckDeviceCommand(
   env: NodeJS.ProcessEnv,
-  device: LocalDeviceIdentity,
+  device: LocalDeviceIdentity | undefined,
   params: ShellAckCommandParams,
 ): Promise<ExecutionCommandRecord> {
+  if (!device) {
+    throw new ShellRpcStatusError(
+      "not_available",
+      "This machine has no saved device id, so it has no device commands to acknowledge.",
+    );
+  }
   const { status, data } = await authedCloudJsonRequest(
     env,
     "POST",
@@ -1133,7 +1030,11 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     throw new Error(`Shell daemon requires an absolute Unix socket path, got: ${sockPath}`);
   }
 
-  const deviceIdentity = loadOrCreateDeviceIdentity(env);
+  // Undefined when the id cannot be persisted: presence then uses the
+  // member-level route and device commands are unavailable. A refused
+  // MINDGRAPH_HOME throws here, before the socket is bound.
+  const deviceIdentity: LocalDeviceIdentity | undefined = loadOrCreateDeviceIdentity(env);
+  const deviceId = deviceIdentity?.device_id ?? "";
   const fetchFeed: ShellFeedFetcher =
     opts.fetchFeed ?? ((cursor) => defaultFetchFeed(env, cursor));
   const pushPresence: ShellPresencePusher =
@@ -1612,7 +1513,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           const result: ShellWorkTargetsResponse = !status.connected
             ? {
                 connected: false,
-                deviceId: deviceIdentity.device_id,
+                deviceId,
                 syncedAt: null,
                 objectives: [],
                 lanes: [],
@@ -1621,7 +1522,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               }
             : {
                 connected: true,
-                deviceId: deviceIdentity.device_id,
+                deviceId,
                 syncedAt: snapshot?.syncedAt ?? null,
                 objectives: snapshot ? snapshot.objectives.map((item) => ({ ...item })) : [],
                 lanes: snapshot ? snapshot.lanes.map((item) => ({ ...item })) : [],
@@ -1700,7 +1601,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
           const result: ShellPublishPresenceResult = {
             accepted: sanitized.length,
-            deviceId: deviceIdentity.device_id,
+            deviceId,
             updatedAt,
             cloudSynced,
             ...(cloudError ? { cloudError } : {}),
@@ -1713,13 +1614,13 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           const result: ShellPresenceResponse = !status.connected
             ? {
                 connected: false,
-                deviceId: deviceIdentity.device_id,
+                deviceId,
                 updatedAt: null,
                 sessions: [],
               }
             : {
                 connected: true,
-                deviceId: deviceIdentity.device_id,
+                deviceId,
                 updatedAt: presenceUpdatedAt,
                 sessions: clonePresenceRecords(sessionPresence),
               };
@@ -1828,7 +1729,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               ok: true,
               result: {
                 connected: false,
-                device_id: deviceIdentity.device_id,
+                device_id: deviceId,
                 commands: [],
                 expired_count: 0,
               },
@@ -1841,7 +1742,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               ok: true,
               result: {
                 connected: false,
-                device_id: deviceIdentity.device_id,
+                device_id: deviceId,
                 commands: [],
                 expired_count: 0,
               },

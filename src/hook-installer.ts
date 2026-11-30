@@ -106,7 +106,7 @@ function writeRunner(sourceFile: string, target: string, version?: string): void
 /** The runner under an accepted `MINDGRAPH_HOME`, or undefined when there is
  * no override (or an explicit `homeDir`). */
 export function overrideRunner(homeDir?: string): string | undefined {
-  if (homeDir || !process.env.MINDGRAPH_HOME) return undefined;
+  if (homeDir || process.env.MINDGRAPH_HOME === undefined) return undefined;
   if (mindgraphConfigDir().source !== "override") return undefined;
   return runnerPath();
 }

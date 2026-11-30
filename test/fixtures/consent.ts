@@ -38,8 +38,11 @@ export function tempDir(prefix = "mindgraph-consent-"): string {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
+// Every inherited GIT_* variable is dropped: a GIT_DIR or GIT_WORK_TREE from
+// a git hook that runs the suite would otherwise point these commands at the
+// real repository.
 const GIT_ENV = {
-  ...process.env,
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_AUTHOR_NAME: "test",

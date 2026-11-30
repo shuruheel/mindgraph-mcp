@@ -25,7 +25,13 @@ import {
   isLoopbackUrl,
 } from "../src/eval-guard.js";
 import { refreshRunnerForConsent } from "../src/consent-cli.js";
-import { mindgraphDataDir, mindgraphRuntimeDir } from "../src/hook-env.js";
+import {
+  HOME_REFUSED,
+  HOME_REFUSED_EXIT_CODE,
+  mindgraphDataDir,
+  MindgraphHomeRefusedError,
+  mindgraphRuntimeDir,
+} from "../src/hook-env.js";
 import {
   gateFloorWarning,
   installClaudeHooks,
@@ -40,6 +46,7 @@ import {
   uninstallHookRunner,
 } from "../src/hook-installer.js";
 import { built, makeRepo, repoEntry, snapshotTree, tempDir, writeStore } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 
 const ENTRY = path.join(__dirname, "..", "dist", "index.js");
 const CLI = path.join(__dirname, "..", "dist", "cli.js");
@@ -170,7 +177,7 @@ describe("evalBaseUrlRefusal", () => {
 
 describe.runIf(built(ENTRY))("the MCP server under MINDGRAPH_EVAL=1", () => {
   function env(base: string, baseUrl: string): Record<string, string> {
-    return {
+    return childEnv({
       PATH: process.env.PATH ?? "",
       HOME: path.join(base, "home"),
       MINDGRAPH_HOME: path.join(base, "store"),
@@ -180,7 +187,7 @@ describe.runIf(built(ENTRY))("the MCP server under MINDGRAPH_EVAL=1", () => {
       MINDGRAPH_EVAL: "1",
       NODE_OPTIONS: `--require=${RECORDER}`,
       MINDGRAPH_TEST_REQUESTS: path.join(base, "requests.jsonl"),
-    };
+    });
   }
 
   it("exits before building a client when the base URL is not loopback", async () => {
@@ -197,13 +204,17 @@ describe.runIf(built(ENTRY))("the MCP server under MINDGRAPH_EVAL=1", () => {
   it("exits before reading anything without an accepted MINDGRAPH_HOME", async () => {
     const base = scratch();
     const repo = makeRepo(path.join(base, "repo"));
+    // Missing: the evaluation run's own refusal. Refused: the home refusal,
+    // which stops every process, evaluation run or not.
     for (const home of [undefined, path.join(repo, "store"), "relative"]) {
       const e = env(base, "http://127.0.0.1:9");
-      if (home === undefined) delete (e as Record<string, string | undefined>).MINDGRAPH_HOME;
-      else e.MINDGRAPH_HOME = home;
+      if (home === undefined) {
+        delete (e as Record<string, string | undefined>).MINDGRAPH_HOME;
+        delete (e as Record<string, string | undefined>).MINDGRAPH_REQUIRE_HOME;
+      } else e.MINDGRAPH_HOME = home;
       const result = await run([ENTRY], e, { cwd: base });
-      expect(result.code, String(home)).toBe(1);
-      expect(result.stderr).toContain(EVAL_REQUIRES_HOME);
+      expect(result.code, String(home)).toBe(home === undefined ? 1 : HOME_REFUSED_EXIT_CODE);
+      expect(result.stderr).toContain(home === undefined ? EVAL_REQUIRES_HOME : HOME_REFUSED);
       expect(result.stdout).toBe("");
     }
     expect(fs.existsSync(path.join(repo, "store"))).toBe(false);
@@ -237,7 +248,7 @@ describe.runIf(built(CLI))("hooks under MINDGRAPH_EVAL=1", () => {
     writeStore(store, [repoEntry(repo)], { apiKey: "mg_file_key", ...(baseUrl ? { baseUrl } : {}) });
     const log = path.join(base, "requests.jsonl");
     // No MINDGRAPH_RUNTIME_DIR: the runtime directory follows MINDGRAPH_HOME.
-    const env = {
+    const env = childEnv({
       PATH: process.env.PATH ?? "",
       HOME: home,
       MINDGRAPH_HOME: store,
@@ -246,7 +257,7 @@ describe.runIf(built(CLI))("hooks under MINDGRAPH_EVAL=1", () => {
       MINDGRAPH_TEST_REQUESTS: log,
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: "/dev/null",
-    };
+    });
     return { base, store, home, repo, log, env };
   }
 
@@ -320,24 +331,29 @@ describe.runIf(built(CLI))("hooks under MINDGRAPH_EVAL=1", () => {
     // Refused (inside a git work tree), relative, and missing.
     for (const home of [path.join(m.repo, "store"), "relative", undefined]) {
       const env: Record<string, string> = { ...m.env, MINDGRAPH_RUNTIME_DIR: runtime };
-      if (home === undefined) delete env.MINDGRAPH_HOME;
-      else env.MINDGRAPH_HOME = home;
+      if (home === undefined) {
+        delete env.MINDGRAPH_HOME;
+        delete env.MINDGRAPH_REQUIRE_HOME;
+      } else env.MINDGRAPH_HOME = home;
       const result = await run([CLI, "hook", "--harness", "claude-code"], env, {
         cwd: m.repo,
         stdin: event(m.repo, "SessionStart"),
       });
-      expect(result.code, String(home)).toBe(0);
+      // A refused home stops the process before anything is read, even the
+      // runtime directory; a missing one is the evaluation run's refusal.
+      expect(result.code, String(home)).toBe(home === undefined ? 0 : HOME_REFUSED_EXIT_CODE);
       expect(result.stdout.trim()).toBe("{}");
-      expect(result.stderr).toContain(EVAL_REQUIRES_HOME);
+      expect(result.stderr).toContain(home === undefined ? EVAL_REQUIRES_HOME : HOME_REFUSED);
     }
     expect(requests(m.log)).toEqual([]);
     expect(fs.existsSync(path.join(m.repo, "store"))).toBe(false);
     expect(snapshotTree(m.home)).toEqual({});
-    // Recorded only in the runtime directory the environment named.
+    // Recorded only in the runtime directory the environment named, and
+    // only for the missing home.
     const ledgers = fs.readdirSync(runtime).filter((name) => /^[0-9a-f]{64}\.json$/.test(name));
     expect(ledgers).toHaveLength(1);
     const ledger = JSON.parse(fs.readFileSync(path.join(runtime, ledgers[0]), "utf8"));
-    expect(ledger.failOpen).toMatchObject({ count: 3, last: { reason: EVAL_REQUIRES_HOME } });
+    expect(ledger.failOpen).toMatchObject({ count: 1, last: { reason: EVAL_REQUIRES_HOME } });
   }, 30_000);
 
   it("reaches a loopback base URL", async () => {
@@ -366,11 +382,17 @@ describe("MINDGRAPH_HOME moves the runner and the runtime directory with hooks.j
     expect(mindgraphDataDir(process.env, "/h")).toBe(path.join("/h", ".mindgraph"));
   });
 
-  it("a refused or missing override falls back to ~/.mindgraph", () => {
+  it("a refused override throws and never falls back; a missing one means ~/.mindgraph", () => {
     const repo = makeRepo(path.join(scratch(), "repo"));
     const fallback = path.join(os.homedir(), ".mindgraph");
-    expect(mindgraphDataDir({ MINDGRAPH_HOME: path.join(repo, "store") })).toBe(fallback);
-    expect(mindgraphDataDir({ MINDGRAPH_HOME: "relative" })).toBe(fallback);
+    for (const home of [path.join(repo, "store"), "relative"]) {
+      expect(() => mindgraphDataDir({ MINDGRAPH_HOME: home })).toThrow(MindgraphHomeRefusedError);
+      expect(() => mindgraphRuntimeDir({ MINDGRAPH_HOME: home })).toThrow(HOME_REFUSED);
+      // An explicit runtime directory does not make a refused home usable.
+      expect(() => mindgraphRuntimeDir({ MINDGRAPH_HOME: home, MINDGRAPH_RUNTIME_DIR: "/elsewhere" })).toThrow(
+        HOME_REFUSED,
+      );
+    }
     expect(mindgraphDataDir({})).toBe(fallback);
     expect(mindgraphRuntimeDir({})).toBe(path.join(fallback, "runtime"));
   });
@@ -689,7 +711,7 @@ describe.runIf(built(CLI))("installs and other commands under MINDGRAPH_EVAL=1",
       `${JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: 'node "$HOME/.mindgraph/bin/mindgraph-hook.cjs" hook --harness claude-code --owner mindgraph' }] }] } }, null, 2)}\n`,
     );
     const log = path.join(base, "requests.jsonl");
-    const env: Record<string, string> = {
+    const env: Record<string, string> = childEnv({
       PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
       HOME: home,
       MINDGRAPH_HOME: store,
@@ -698,7 +720,7 @@ describe.runIf(built(CLI))("installs and other commands under MINDGRAPH_EVAL=1",
       MINDGRAPH_TEST_REQUESTS: log,
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: "/dev/null",
-    };
+    });
     return { base, home, store, marker, log, env, userSettings, snapshot: () => snapshotTree(home) };
   }
 
@@ -767,8 +789,8 @@ describe.runIf(built(CLI))("installs and other commands under MINDGRAPH_EVAL=1",
     const refused = { ...m.env, MINDGRAPH_HOME: path.join(repo, "store") };
     for (const args of [["off"], ["off", "--all", "--dry-run"]]) {
       const result = await run([CLI, ...args], refused, { cwd: repo });
-      expect(result.code, args.join(" ")).toBe(1);
-      expect(result.stderr, args.join(" ")).toContain(EVAL_REQUIRES_HOME);
+      expect(result.code, args.join(" ")).toBe(HOME_REFUSED_EXIT_CODE);
+      expect(result.stderr, args.join(" ")).toContain(HOME_REFUSED);
     }
     const dryRun = await run([CLI, "off", "--all", "--dry-run"], m.env, { cwd: repo });
     expect(dryRun.code).toBe(1);
@@ -802,8 +824,8 @@ describe.runIf(built(CLI))("installs and other commands under MINDGRAPH_EVAL=1",
       ["install-code", "--hooks", "--api-key", "mg_test_not_real"],
     ]) {
       const result = await run([CLI, ...args], env, { cwd: repo });
-      expect(result.code, args.join(" ")).toBe(1);
-      expect(result.stderr).toContain(EVAL_REQUIRES_HOME);
+      expect(result.code, args.join(" ")).toBe(HOME_REFUSED_EXIT_CODE);
+      expect(result.stderr).toContain(HOME_REFUSED);
     }
     expect(m.snapshot()).toEqual(before);
     expect(fs.existsSync(path.join(repo, "store"))).toBe(false);

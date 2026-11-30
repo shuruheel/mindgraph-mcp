@@ -7,7 +7,13 @@ import fs from "node:fs";
 import { resolvePendingCall } from "./call-ledger.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { MindGraph } from "mindgraph";
-import { homeIsAccountHome, loadHookEnv, stableAgentId } from "./hook-env.js";
+import {
+  HOME_REFUSED_EXIT_CODE,
+  homeIsAccountHome,
+  loadHookEnv,
+  mindgraphHomeRefusal,
+  stableAgentId,
+} from "./hook-env.js";
 import { buildMindGraphServer } from "./server.js";
 import { buildInstructions, CONSENT_OFF_INSTRUCTION } from "./instructions.js";
 import { resolveRepositoryScope, type ScopeClient } from "./workspace-scope.js";
@@ -31,6 +37,14 @@ declare const __PACKAGE_VERSION__: string;
 const API_KEY = process.env.MINDGRAPH_API_KEY || "";
 const BASE_URL =
   process.env.MINDGRAPH_BASE_URL || "https://api.mindgraph.cloud";
+
+// A refused MINDGRAPH_HOME (or MINDGRAPH_REQUIRE_HOME=1 without an accepted
+// one) stops the server before any MindGraph file is read.
+const HOME_REFUSAL = mindgraphHomeRefusal();
+if (HOME_REFUSAL) {
+  console.error(`Error: ${HOME_REFUSAL.message}`);
+  process.exit(HOME_REFUSED_EXIT_CODE);
+}
 
 // An evaluation run (MINDGRAPH_EVAL=1) talks only to a loopback server and
 // keeps its state in its own MINDGRAPH_HOME. The server exits here, before

@@ -17,6 +17,7 @@ import {
   workspaceEntry,
   writeStore,
 } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 
 const CLI = path.join(__dirname, "..", "dist", "cli.js");
 const RECORDER = path.join(__dirname, "fixtures", "fetch-recorder.cjs");
@@ -73,7 +74,7 @@ function runHook(
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, "hook", "--harness", harness], {
       cwd: options.cwd ?? String(input.cwd),
-      env: {
+      env: childEnv({
         PATH: process.env.PATH ?? "",
         HOME: m.home,
         MINDGRAPH_HOME: m.store,
@@ -87,7 +88,7 @@ function runHook(
         MINDGRAPH_ORG_ID: "org_env",
         MINDGRAPH_SKIP_MCP_REGISTRATION_CHECK: "1",
         ...options.env,
-      },
+      }),
     });
     let stdout = "";
     let stderr = "";

@@ -78,16 +78,60 @@ export function stableAgentId(): string {
  * `$HOME`: an environment that redirects `$HOME` must not be able to point the
  * hooks at a store it wrote. `MINDGRAPH_HOME` names the directory that holds
  * `hooks.json`, but only outside every git work tree, so a repository can
- * never supply its own store. A refused override falls back to the account's
- * home directory and says why in `refused`; the consent store treats that as
- * unsafe (no consent anywhere). An accepted override also holds the hook
- * runner (`bin/`) and the runtime directory (`runtime/`); see
+ * never supply its own store. A refused override never falls back to the
+ * account's home directory: `resolveMindgraphHome` throws
+ * `MindgraphHomeRefusedError` instead. An accepted override also holds the
+ * hook runner (`bin/`) and the runtime directory (`runtime/`); see
  * `mindgraphDataDir`.
  */
 export interface ConfigDir {
   dir: string;
   source: "passwd" | "override" | "home";
-  /** Set when the chosen location is not trusted for consent. */
+  /** Set only when there is no account entry and `$HOME` is inside a git
+   * work tree: the directory is used, but not trusted for consent. */
+  refused?: string;
+}
+
+/** The code of `MindgraphHomeRefusedError`. */
+export const HOME_REFUSED = "home_refused";
+/** The CLI's exit status for a refused home: EX_CONFIG from sysexits.h. */
+export const HOME_REFUSED_EXIT_CODE = 78;
+
+/**
+ * `MINDGRAPH_HOME` is set but cannot be used (it is empty, it is not
+ * absolute, or it is inside a git work tree), or `MINDGRAPH_REQUIRE_HOME=1`
+ * is set without one.
+ * Every reader and writer of MindGraph's files throws this before touching a
+ * file, instead of falling back to the account's own `~/.mindgraph`: a
+ * scratch or test home must never reach the real store. The CLI prints the
+ * message and exits with `HOME_REFUSED_EXIT_CODE`.
+ */
+export class MindgraphHomeRefusedError extends Error {
+  readonly code = HOME_REFUSED;
+  readonly exitCode = HOME_REFUSED_EXIT_CODE;
+  /** The cause alone, without the remedy. */
+  readonly reason: string;
+  constructor(reason: string) {
+    super(
+      `${HOME_REFUSED}: ${reason}, so MindGraph stopped without reading or writing any of its files. ` +
+        "Unset MINDGRAPH_HOME, or set it to an absolute path outside every git work tree.",
+    );
+    this.name = "MindgraphHomeRefusedError";
+    this.reason = reason;
+  }
+}
+
+/** Every directory MindGraph reads and writes, from one resolution. */
+export interface MindgraphHome {
+  /** `hooks.json`, `device-auth.json`, `device.json`, the consent store and
+   * the other settings files. */
+  configDir: string;
+  /** The pinned hook runner (`bin/`) and, by default, `runtime/`. */
+  dataDir: string;
+  /** `MINDGRAPH_RUNTIME_DIR` when set, else `runtime/` in `dataDir`. */
+  runtimeDir: string;
+  source: ConfigDir["source"];
+  /** See `ConfigDir.refused`. */
   refused?: string;
 }
 
@@ -112,7 +156,47 @@ export function homeIsAccountHome(home: string = os.homedir()): boolean {
   }
 }
 
-/** The nearest directory at or above `target` that contains `.git`. */
+/** `candidate` marks a git work tree: a `.git` directory holding `HEAD`, or a
+ * `.git` file whose first line starts with `gitdir:` (a linked worktree or
+ * a submodule). An empty `.git` directory, which some sandboxes create for a
+ * moment, is not one. A `.git` that cannot be checked (a permission error,
+ * say) counts as one, so the check fails closed: only a missing path is not
+ * a marker. */
+function isGitMarker(candidate: string): boolean {
+  const absent = (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  };
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(candidate);
+  } catch (error) {
+    return !absent(error);
+  }
+  if (stat.isDirectory()) {
+    try {
+      fs.statSync(path.join(candidate, "HEAD"));
+      return true;
+    } catch (error) {
+      return !absent(error);
+    }
+  }
+  if (!stat.isFile()) return false;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(candidate, "r");
+    const head = Buffer.alloc(256);
+    const read = fs.readSync(fd, head, 0, head.length, 0);
+    return head.subarray(0, read).toString("utf8").split(/\r?\n/, 1)[0].startsWith("gitdir:");
+  } catch (error) {
+    return !absent(error);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** The nearest directory at or above `target` that is a git work tree (see
+ * `isGitMarker`). */
 export function gitWorkTreeAbove(target: string): string | undefined {
   let current = path.resolve(target);
   // Resolve the nearest existing ancestor, so a store directory that does not
@@ -128,41 +212,118 @@ export function gitWorkTreeAbove(target: string): string | undefined {
     }
   }
   for (;;) {
-    if (fs.existsSync(path.join(current, ".git"))) return current;
+    if (isGitMarker(path.join(current, ".git"))) return current;
     const parent = path.dirname(current);
     if (parent === current) return undefined;
     current = parent;
   }
 }
 
+type Resolution = MindgraphHome | { refusedHome: string };
+
+/** One resolution per process and environment value: a long-running server
+ * keeps the home it started with, even if a `.git` appears above it later.
+ * This is safe only because a refusal throws instead of falling back. */
+const resolutions = new Map<string, Resolution>();
+
+function resolveUncached(
+  override: string | undefined,
+  env: NodeJS.ProcessEnv,
+  account: string | undefined,
+  home: string,
+): Resolution {
+  if (override !== undefined) {
+    // `MINDGRAPH_HOME="$dir"` with `$dir` unassigned or misspelled: still a
+    // scratch run, so it must not reach the account's store.
+    if (override === "") return { refusedHome: "MINDGRAPH_HOME is set but empty" };
+    if (!path.isAbsolute(override)) {
+      return { refusedHome: `MINDGRAPH_HOME (${override}) is not an absolute path` };
+    }
+    const tree = gitWorkTreeAbove(override);
+    if (tree) {
+      return { refusedHome: `MINDGRAPH_HOME (${override}) is inside a git work tree (${tree})` };
+    }
+    const dir = path.normalize(override);
+    return {
+      configDir: dir,
+      dataDir: dir,
+      runtimeDir: env.MINDGRAPH_RUNTIME_DIR || path.join(dir, "runtime"),
+      source: "override",
+    };
+  }
+  if (env.MINDGRAPH_REQUIRE_HOME === "1") {
+    return { refusedHome: "MINDGRAPH_REQUIRE_HOME=1 is set, but MINDGRAPH_HOME is not" };
+  }
+  // Without an override, the runner and runtime state stay under $HOME (the
+  // portable "$HOME/.mindgraph/bin" entries name that runner), while the
+  // settings come from the account's home directory.
+  const dataDir = path.join(home, ".mindgraph");
+  const runtimeDir = env.MINDGRAPH_RUNTIME_DIR || path.join(dataDir, "runtime");
+  if (account) {
+    return { configDir: path.join(account, ".mindgraph"), dataDir, runtimeDir, source: "passwd" };
+  }
+  const tree = gitWorkTreeAbove(home);
+  return {
+    configDir: dataDir,
+    dataDir,
+    runtimeDir,
+    source: "home",
+    ...(tree
+      ? { refused: `the home directory (${home}) is inside a git work tree (${tree}) and has no account entry` }
+      : {}),
+  };
+}
+
+/**
+ * Resolve every MindGraph directory at once, failing closed: a set but
+ * refused `MINDGRAPH_HOME`, or `MINDGRAPH_REQUIRE_HOME=1` without an
+ * accepted one, throws `MindgraphHomeRefusedError`. Every reader and writer
+ * goes through this (directly or through `mindgraphConfigDir`,
+ * `mindgraphDataDir`, `mindgraphRuntimeDir` and `hookEnvPath`), so no
+ * operation can read from one home and write to another.
+ */
+export function resolveMindgraphHome(env: NodeJS.ProcessEnv = process.env): MindgraphHome {
+  const override = env.MINDGRAPH_HOME;
+  const account = passwdHome();
+  const home = os.homedir();
+  const key = JSON.stringify([
+    override ?? null,
+    env.MINDGRAPH_RUNTIME_DIR || null,
+    env.MINDGRAPH_REQUIRE_HOME === "1",
+    account ?? null,
+    home,
+  ]);
+  let resolved = resolutions.get(key);
+  if (!resolved) {
+    resolved = resolveUncached(override, env, account, home);
+    resolutions.set(key, resolved);
+  }
+  if ("refusedHome" in resolved) throw new MindgraphHomeRefusedError(resolved.refusedHome);
+  return { ...resolved };
+}
+
+/** The refusal `resolveMindgraphHome` would throw for `env`, or undefined
+ * when the home is usable. */
+export function mindgraphHomeRefusal(
+  env: NodeJS.ProcessEnv = process.env,
+): MindgraphHomeRefusedError | undefined {
+  try {
+    resolveMindgraphHome(env);
+    return undefined;
+  } catch (error) {
+    if (error instanceof MindgraphHomeRefusedError) return error;
+    throw error;
+  }
+}
+
 export function mindgraphConfigDir(
   env: NodeJS.ProcessEnv = process.env,
 ): ConfigDir {
-  let refused: string | undefined;
-  const override = env.MINDGRAPH_HOME;
-  if (override !== undefined && override !== "") {
-    if (!path.isAbsolute(override)) {
-      refused = `MINDGRAPH_HOME (${override}) is not an absolute path, so it is ignored`;
-    } else {
-      const tree = gitWorkTreeAbove(override);
-      if (!tree) return { dir: path.normalize(override), source: "override" };
-      refused = `MINDGRAPH_HOME (${override}) is inside a git work tree (${tree}), so it is ignored`;
-    }
-  }
-  const home = passwdHome();
-  if (home) {
-    return { dir: path.join(home, ".mindgraph"), source: "passwd", refused };
-  }
-  const fallback = os.homedir();
-  const tree = gitWorkTreeAbove(fallback);
+  const home = resolveMindgraphHome(env);
   return {
-    dir: path.join(fallback, ".mindgraph"),
-    source: "home",
-    refused:
-      refused ??
-      (tree
-        ? `the home directory (${fallback}) is inside a git work tree (${tree}) and has no account entry`
-        : undefined),
+    dir: home.configDir,
+    source: home.source,
+    ...(home.refused ? { refused: home.refused } : {}),
   };
 }
 
@@ -172,24 +333,21 @@ export function mindgraphConfigDir(
  * home) means `<homeDir>/.mindgraph`. Otherwise an accepted `MINDGRAPH_HOME`
  * is used, so one override moves `hooks.json`, the runner and the runtime
  * state together; without one, `~/.mindgraph` under `os.homedir()` as
- * before. A refused override is ignored here as it is for `hooks.json`.
+ * before. A refused override throws, as it does for `hooks.json`.
  */
 export function mindgraphDataDir(
   env: NodeJS.ProcessEnv = process.env,
   homeDir?: string,
 ): string {
   if (homeDir) return path.join(homeDir, ".mindgraph");
-  if (env.MINDGRAPH_HOME) {
-    const where = mindgraphConfigDir(env);
-    if (where.source === "override") return where.dir;
-  }
-  return path.join(os.homedir(), ".mindgraph");
+  return resolveMindgraphHome(env).dataDir;
 }
 
 /** The runtime directory hooks, the call ledger and `status` use:
- * `MINDGRAPH_RUNTIME_DIR` when set, else `runtime/` in `mindgraphDataDir`. */
+ * `MINDGRAPH_RUNTIME_DIR` when set, else `runtime/` in `mindgraphDataDir`.
+ * A refused home throws even when `MINDGRAPH_RUNTIME_DIR` is set. */
 export function mindgraphRuntimeDir(env: NodeJS.ProcessEnv = process.env): string {
-  return env.MINDGRAPH_RUNTIME_DIR || path.join(mindgraphDataDir(env), "runtime");
+  return resolveMindgraphHome(env).runtimeDir;
 }
 
 export function hookEnvPath(dir?: string, env?: NodeJS.ProcessEnv): string {
@@ -224,8 +382,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function loadHookEnv(dir?: string): HookEnv {
+  // Resolved outside the try: a refused home throws, never reads as empty.
+  const file = hookEnvPath(dir);
   try {
-    const raw = fs.readFileSync(hookEnvPath(dir), "utf8");
+    const raw = fs.readFileSync(file, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return hookEnvFromRecord(parsed);
   } catch {

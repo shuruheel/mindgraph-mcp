@@ -4,8 +4,10 @@ import path from "node:path";
 import {
   hookEnvPath,
   mindgraphConfigDir,
+  MindgraphHomeRefusedError,
   passwdHome,
   updateHookConfig,
+  type ConfigDir,
 } from "./hook-env.js";
 
 /**
@@ -381,7 +383,15 @@ export function loadConsentStore(
   options: { fs?: ConsentFs } = {},
 ): LoadedConsentStore {
   const cfs = options.fs ?? nodeConsentFs;
-  const where = mindgraphConfigDir(env);
+  let where: ConfigDir;
+  try {
+    where = mindgraphConfigDir(env);
+  } catch (error) {
+    // A refused MINDGRAPH_HOME: no consent anywhere, and no file is touched.
+    if (!(error instanceof MindgraphHomeRefusedError)) throw error;
+    const named = env.MINDGRAPH_HOME ?? "";
+    return { status: "unsafe_location", path: path.join(named, "hooks.json"), detail: error.reason };
+  }
   const file = hookEnvPath(where.dir);
   if (where.refused) {
     return { status: "unsafe_location", path: file, detail: where.refused };
@@ -418,6 +428,7 @@ export function writeConsent(
   mutate: (store: ConsentStore) => void,
   options: { env?: NodeJS.ProcessEnv; now?: () => Date } = {},
 ): string {
+  // A refused MINDGRAPH_HOME throws MindgraphHomeRefusedError here.
   const where = mindgraphConfigDir(options.env ?? process.env);
   if (where.refused) {
     throw new Error(`${where.refused}; nothing was saved.`);
