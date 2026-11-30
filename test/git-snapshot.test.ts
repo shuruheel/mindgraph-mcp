@@ -1,8 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { gitSnapshot } from "../src/hook-core.js";
 import { git, makeRepo, tempDir } from "./fixtures/consent.js";
+
+const cleanup: string[] = [];
+afterAll(() => {
+  for (const dir of cleanup.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+function scratch(prefix: string): string {
+  const dir = tempDir(prefix);
+  cleanup.push(dir);
+  return dir;
+}
 
 /** What the three separate commands said before they became one. */
 function threeCommands(cwd: string) {
@@ -23,7 +33,7 @@ function threeCommands(cwd: string) {
 
 describe("gitSnapshot", () => {
   it("matches branch, rev-parse HEAD and status --porcelain in every state", () => {
-    const repo = makeRepo(path.join(tempDir("mindgraph-git-"), "repo"));
+    const repo = makeRepo(path.join(scratch("mindgraph-git-"), "repo"));
     // No commit yet: a branch, no commit, clean.
     expect(gitSnapshot(repo)).toEqual(threeCommands(repo));
     expect(gitSnapshot(repo).commit).toBeUndefined();
@@ -51,7 +61,7 @@ describe("gitSnapshot", () => {
   });
 
   it("knows nothing outside a repository", () => {
-    const dir = tempDir("mindgraph-nogit-");
+    const dir = scratch("mindgraph-nogit-");
     expect(gitSnapshot(dir)).toEqual({ worktreeState: "unknown" });
     expect(threeCommands(dir).worktreeState).toBe("unknown");
   });

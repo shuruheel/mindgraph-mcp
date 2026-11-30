@@ -19,6 +19,7 @@ import {
   workspaceEntry,
   writeStore,
 } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 
 const CLI = path.join(__dirname, "..", "dist", "cli.js");
 const ready = built(CLI);
@@ -416,12 +417,12 @@ function runCli(args: string[], env: Record<string, string>, cwd: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd,
-      env: {
+      env: childEnv({
         PATH: process.env.PATH ?? "",
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
         ...env,
-      },
+      }),
     });
     let stdout = "";
     let stderr = "";

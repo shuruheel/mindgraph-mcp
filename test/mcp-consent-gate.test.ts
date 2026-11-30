@@ -25,6 +25,7 @@ import {
   workspaceEntry,
   writeStore,
 } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 
 const ENTRY = path.join(__dirname, "..", "dist", "index.js");
 const RECORDER = path.join(__dirname, "fixtures", "fetch-recorder.cjs");
@@ -85,7 +86,7 @@ async function serve(
     command: process.execPath,
     args: [ENTRY],
     cwd,
-    env: {
+    env: childEnv({
       PATH: process.env.PATH ?? "",
       HOME: m.home,
       MINDGRAPH_HOME: m.store,
@@ -96,7 +97,7 @@ async function serve(
       NODE_OPTIONS: `--require=${RECORDER}`,
       MINDGRAPH_TEST_REQUESTS: m.log,
       ...env,
-    },
+    }),
     stderr: "pipe",
   });
   let err = "";

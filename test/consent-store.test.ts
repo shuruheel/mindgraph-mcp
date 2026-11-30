@@ -9,9 +9,11 @@ import {
   writeConsent,
 } from "../src/consent.js";
 import {
+  HOME_REFUSED,
   hookEnvPath,
   loadHookEnv,
   mindgraphConfigDir,
+  MindgraphHomeRefusedError,
   resolvedHookFeatures,
   RETIRED_KEYS,
   saveHookEnv,
@@ -76,24 +78,23 @@ describe("where hooks.json lives", () => {
   it("refuses a MINDGRAPH_HOME inside a git work tree, without reading any store", () => {
     const repo = makeRepo(path.join(home(), "repo"));
     const inside = path.join(repo, "not-yet", "created");
-    const where = mindgraphConfigDir({ MINDGRAPH_HOME: inside });
-    expect(where.refused).toMatch(/inside a git work tree/);
-    expect(where.dir).not.toContain(repo);
+    // No fallback to the account's home: the resolution itself throws.
+    expect(() => mindgraphConfigDir({ MINDGRAPH_HOME: inside })).toThrow(MindgraphHomeRefusedError);
+    expect(() => mindgraphConfigDir({ MINDGRAPH_HOME: inside })).toThrow(/inside a git work tree/);
 
     const counter = countingFs();
     const loaded = loadConsentStore({ MINDGRAPH_HOME: inside }, { fs: counter.fs });
     expect(loaded.status).toBe("unsafe_location");
+    expect(loaded.detail).toMatch(/inside a git work tree/);
     expect(counter.counts).toEqual({ reads: 0, heads: 0, stats: 0, realpaths: 0 });
     expect(() =>
       writeConsent(() => undefined, { env: { MINDGRAPH_HOME: inside } }),
-    ).toThrow(/nothing was saved/);
+    ).toThrow(HOME_REFUSED);
     expect(fs.existsSync(path.join(inside, "hooks.json"))).toBe(false);
   });
 
   it("refuses a relative MINDGRAPH_HOME", () => {
-    expect(mindgraphConfigDir({ MINDGRAPH_HOME: "relative/dir" }).refused).toMatch(
-      /absolute/,
-    );
+    expect(() => mindgraphConfigDir({ MINDGRAPH_HOME: "relative/dir" })).toThrow(/absolute/);
     expect(loadConsentStore({ MINDGRAPH_HOME: "relative/dir" }).status).toBe(
       "unsafe_location",
     );

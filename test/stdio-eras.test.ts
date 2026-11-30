@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { built } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 
 const ENTRY = path.join(__dirname, "..", "dist", "index.js");
 const cleanup: string[] = [];
@@ -24,7 +25,7 @@ async function connect(mode: "auto" | "legacy") {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [ENTRY],
-    env: {
+    env: childEnv({
       PATH: process.env.PATH ?? "",
       HOME: home,
       // hooks.json is found through the account's home directory, not HOME.
@@ -32,7 +33,7 @@ async function connect(mode: "auto" | "legacy") {
       MINDGRAPH_API_KEY: "mg_live_test_not_a_real_key",
       MINDGRAPH_BASE_URL: "http://127.0.0.1:9",
       MINDGRAPH_GOVERNANCE: "off",
-    },
+    }),
     stderr: "ignore",
   });
   const mcp = new Client({ name: "era-test", version: "0" }, { versionNegotiation: { mode } });

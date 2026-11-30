@@ -8,6 +8,7 @@ import {
   installHookRunner,
 } from "../src/hook-installer.js";
 import { built, repoEntry, writeStore } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 
 const cleanup: string[] = [];
 
@@ -144,7 +145,7 @@ global.fetch = async (url, init = {}) => {
         ? hook.commandWindows
         : hook.command;
     };
-    const env = {
+    const env = childEnv({
       ...process.env,
       HOME: home,
       USERPROFILE: home,
@@ -155,7 +156,7 @@ global.fetch = async (url, init = {}) => {
       MINDGRAPH_AGENT_ID: "runner-agent",
       MINDGRAPH_RUNTIME_DIR: path.join(home, "runtime"),
       MINDGRAPH_TEST_REQUESTS: requestLog,
-    };
+    });
     const start = {
       hook_event_name: "SessionStart",
       session_id: "runner-thread",

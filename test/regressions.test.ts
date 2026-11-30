@@ -18,6 +18,7 @@ import { handleSyncTool } from "../src/sync-tool.js";
 import { classifyMcpAddFailure, parseArgs } from "../src/cli-args.js";
 import { loadHookEnv, saveHookEnv } from "../src/hook-env.js";
 import { built, consentOn, pinned, writeStore, repoEntry } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 
 /** MindGraph turned on for the single repository at `root`. */
 function on(root: string) {
@@ -450,13 +451,13 @@ describe("R7 — pinned hook runner replaces per-invocation npx", () => {
           tool_name: "mcp__mindgraph__mindgraph_memory",
           tool_input: { action: "status" },
         }),
-        env: {
+        env: childEnv({
           ...process.env,
           MINDGRAPH_API_KEY: "",
           MINDGRAPH_RUNTIME_DIR: runtime,
           HOME: home,
           MINDGRAPH_HOME: home,
-        },
+        }),
       })
         .toString()
         .trim();
@@ -747,14 +748,14 @@ describe("R16 — the verbatim Codex hook command is self-contained", () => {
       const out = execFileSync(executable, args, {
         cwd: isolated,
         input: JSON.stringify(event),
-        env: {
+        env: childEnv({
           ...process.env,
           HOME: home,
           USERPROFILE: home,
           MINDGRAPH_HOME: path.join(home, ".mindgraph"),
           MINDGRAPH_API_KEY: "",
           MINDGRAPH_RUNTIME_DIR: path.join(home, "runtime"),
-        },
+        }),
       });
       // Missing connection settings are the harness no-op, never a crash.
       expect(out.toString().trim()).toBe("{}");

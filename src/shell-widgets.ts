@@ -94,8 +94,10 @@ function writeAtomicJson(file: string, payload: unknown): void {
 }
 
 export function loadWidgetPreferences(env: NodeJS.ProcessEnv = process.env): WidgetPreferences {
+  // Resolved outside the try: a refused home throws, never reads as defaults.
+  const file = widgetPreferencesPath(env);
   try {
-    const parsed = JSON.parse(fs.readFileSync(widgetPreferencesPath(env), "utf8")) as Record<string, unknown>;
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
     const validSet = new Set<string>(WIDGET_KINDS);
     const enabled = Array.isArray(parsed.enabledWidgets)
       ? [...new Set(parsed.enabledWidgets.filter((w): w is WidgetKind => typeof w === "string" && validSet.has(w)))]
@@ -129,8 +131,9 @@ export function saveWidgetPreferences(
 }
 
 export function loadShellRuntimeState(env: NodeJS.ProcessEnv = process.env): ShellRuntimeState {
+  const file = shellRuntimeStatePath(env);
   try {
-    const parsed = JSON.parse(fs.readFileSync(shellRuntimeStatePath(env), "utf8")) as Record<string, unknown>;
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
     return {
       v: 1,
       cursor: typeof parsed.cursor === "string" ? parsed.cursor : undefined,

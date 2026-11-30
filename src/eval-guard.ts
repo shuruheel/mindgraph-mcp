@@ -22,7 +22,7 @@
  */
 
 import path from "node:path";
-import { mindgraphConfigDir } from "./hook-env.js";
+import { mindgraphConfigDir, mindgraphHomeRefusal } from "./hook-env.js";
 
 export const EVAL_REQUIRES_LOOPBACK = "eval_requires_loopback";
 export const EVAL_REQUIRES_HOME = "eval_requires_home";
@@ -101,9 +101,9 @@ export function assertEvalBaseUrl(
  * state there, so it stops instead. */
 export function evalHomeRefusal(env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (!evalMode(env)) return undefined;
-  const where = mindgraphConfigDir(env);
-  if (where.source === "override") return undefined;
-  const why = where.refused ?? "MINDGRAPH_HOME is not set";
+  const refusal = mindgraphHomeRefusal(env);
+  if (!refusal && mindgraphConfigDir(env).source === "override") return undefined;
+  const why = refusal?.reason ?? "MINDGRAPH_HOME is not set";
   return (
     `${EVAL_REQUIRES_HOME}: MINDGRAPH_EVAL=1 is set, so MindGraph needs its own MINDGRAPH_HOME ` +
     `(an absolute path outside every git work tree); ${why}. Nothing was read or sent.`
