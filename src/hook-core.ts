@@ -848,7 +848,7 @@ function claudeMcpRegistrationNote(
  * the scope fully resolved. */
 function scopeUnloadedReason(
   client: HookClient,
-  scope: { uids: string[]; failures: string[] },
+  scope: { uids: string[]; failures: string[]; absent?: string[] },
 ): string | undefined {
   if (!client.entity) {
     return "this connection cannot resolve repositories";
@@ -856,7 +856,8 @@ function scopeUnloadedReason(
   if (scope.failures.length > 0) {
     return `the repository scope could not be resolved (${scope.failures.join("; ")})`;
   }
-  if (scope.uids.length === 0) {
+  // Every repository resolved; those with no identity yet simply hold no work.
+  if (scope.uids.length === 0 && !scope.absent?.length) {
     return "no repository is turned on here";
   }
   return undefined;
@@ -914,19 +915,23 @@ async function sessionStart(
   if (unloaded) {
     console.error(`mindgraph-hook: durable work not loaded (${unloaded})`);
   }
-  let brief = unloaded
+  // A repository with no identity yet holds no work: its brief is empty, and
+  // nothing is selected outside it.
+  let brief: Record<string, unknown> | undefined = unloaded
     ? undefined
-    : object(
-        await client.plan({
-          action: "resume_work",
-          session_uid: sessionUid,
-          scope_uids: scopeUids,
-          // Above several repositories one task is not the picture: ask for
-          // the work ranked behind it too. An older server ignores the field.
-          ...(scopeUids.length > 1 ? { limit: WORKSPACE_RESUME_LIMIT } : {}),
-          agent_id: agentId,
-        }),
-      );
+    : scopeUids.length === 0
+      ? { status: "no_eligible_work" }
+      : object(
+          await client.plan({
+            action: "resume_work",
+            session_uid: sessionUid,
+            scope_uids: scopeUids,
+            // Above several repositories one task is not the picture: ask for
+            // the work ranked behind it too. An older server ignores the field.
+            ...(scopeUids.length > 1 ? { limit: WORKSPACE_RESUME_LIMIT } : {}),
+            agent_id: agentId,
+          }),
+        );
   const workspaceList = {
     task_scope_uids: brief?.task_scope_uids,
     other_eligible: brief?.other_eligible,

@@ -33,6 +33,7 @@ import { Writable } from "node:stream";
 import { updateMenu } from "./omarchy-menu.js";
 import { installBarPlugin, uninstallBarPlugin } from "./omarchy-bar.js";
 import { renderContext, renderResumeContext } from "./render.js";
+import { isMissingSpace, isSearchUnavailable, NO_SAVED_MEMORY_TEXT, SEARCH_UNAVAILABLE_TEXT } from "./session-block.js";
 
 /** True for MindGraph Cloud's API; false for a self-hosted or loopback server. */
 export function isCloudApiUrl(baseUrl: string | undefined): boolean {
@@ -221,7 +222,11 @@ async function resume(io: DesktopIo, client: MindGraph, repo: PinnedRepository, 
         io.out(display(renderContext(related, 2200) ?? ""));
       }
     } catch (error) {
-      io.out(`Related project memory unavailable (${printable(error instanceof Error ? error.message : String(error))}).`);
+      // A Space that does not exist yet holds nothing related.
+      if (isSearchUnavailable(error)) io.out(SEARCH_UNAVAILABLE_TEXT);
+      else if (!isMissingSpace(error)) {
+        io.out(`Related project memory unavailable (${printable(error instanceof Error ? error.message : String(error))}).`);
+      }
     }
   }
   const targets = Array.isArray(brief.code_targets) ? brief.code_targets : [];
@@ -243,7 +248,16 @@ async function recall(io: DesktopIo, client: MindGraph, repo: PinnedRepository):
   const query = (await io.ask("Search for (Enter to close): ")).trim();
   if (!query) return;
   checkProject(repo, io);
-  const result = await memory.context({ query, format: "text", max_tokens: 1200, node_limit: 8 });
+  let result: Awaited<ReturnType<typeof memory.context>>;
+  try {
+    result = await memory.context({ query, format: "text", max_tokens: 1200, node_limit: 8 });
+  } catch (error) {
+    // The Space is created by the repository's first write; until then
+    // there is nothing to search.
+    if (isMissingSpace(error)) return io.out(NO_SAVED_MEMORY_TEXT);
+    if (isSearchUnavailable(error)) return io.out(SEARCH_UNAVAILABLE_TEXT);
+    throw error;
+  }
   io.out(display(renderContext(result, 6000) ?? "No matching records in this Space."));
 }
 
@@ -678,7 +692,10 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   if (action === "setup" && !projects.length && !hadDeviceAuth) {
     await configureSelectedAgents(io, saved);
     if (loadDeviceAuth(io.env)) {
-      io.out("Git repositories are recognized automatically when you open a configured coding app.");
+      // Recognition runs only with the setting on (mindgraph-mcp desktop recognition).
+      io.out(loadConsentStore(io.env).store?.autoRecognize === true
+        ? "Git repositories are recognized automatically when you open a configured coding app."
+        : "Automatic recognition is off, so link each repository here or with mindgraph-mcp on. Turn it on: mindgraph-mcp desktop recognition on");
       if ((await io.ask("Link a local checkout now? [y/N] ")).trim().toLowerCase() !== "y") return;
     }
     repo = await linkProject(io, saved, client);

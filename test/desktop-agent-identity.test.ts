@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { installBoundAgentFetch } from "../src/agent-identity.js";
+import { projectSpaceUid } from "../src/checkout-recognition.js";
 import { configureSelectedAgents } from "../src/desktop-agent.js";
 import { connection, type DesktopIo } from "../src/desktop-setup.js";
 import { saveDeviceAuth } from "../src/device-auth.js";
@@ -192,7 +193,14 @@ describe.runIf(built(CLI))("the bound agent identity, end to end", () => {
     const { mcp, stderr } = await startDesktopAgent(s);
     await runSuite(mcp);
 
-    const requests = s.fake.requests;
+    // Before anchoring, auto-link reads whether the repository's Space
+    // exists; both reads answer 404 for a new one, and nothing else fails.
+    const ensureAt = s.fake.requests.findIndex((r) => r.action === "ensure_space");
+    expect(s.fake.requests.slice(ensureAt - 2, ensureAt).map((r) => [route(r), r.status])).toEqual([
+      [`GET /node/${encodeURIComponent(projectSpaceUid(ORIGIN))}`, 404],
+      ["POST /memory/v1/list", 404],
+    ]);
+    const requests = s.fake.requests.filter((_, i) => i !== ensureAt - 2 && i !== ensureAt - 1);
     expect(requests.every((r) => r.status === 200), stderr()).toBe(true);
     expect(requests.every((r) => r.credential === "apikey")).toBe(true);
     expect(s.fake.count((r) => r.agentId === "foreign")).toBe(0);

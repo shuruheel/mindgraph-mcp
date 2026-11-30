@@ -19,6 +19,7 @@ import { resolveDesktopCredentials } from "../src/desktop-credentials.js";
 import { saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
 import { runDesktop } from "../src/desktop.js";
 import { connection, type DesktopIo } from "../src/desktop-setup.js";
+import { writeConsent } from "../src/consent.js";
 import { git, makeRepo, tempDir } from "./fixtures/consent.js";
 
 let tmp: string;
@@ -65,6 +66,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+/** The person turned automatic recognition on (`desktop recognition on`). */
+function recognitionOn(): void {
+  writeConsent((store) => { store.autoRecognize = true; }, { env });
+}
 
 describe("Tier 1 Omarchy wiring", () => {
   it("prefers PKCE device-auth credentials over hooks.json and refreshes expiring tokens", async () => {
@@ -117,6 +123,7 @@ describe("Tier 1 Omarchy wiring", () => {
     }) as typeof fetch;
 
     // Without device-auth.json, classic fail-closed zero-network behavior holds.
+    recognitionOn();
     const withoutDevice = await resolveRuntimeConsent(repoDir, { env, fetchImpl });
     expect(withoutDevice.state).toBe("off");
     expect(fetchCount).toBe(0);
@@ -147,6 +154,7 @@ describe("Tier 1 Omarchy wiring", () => {
     const repoDir = makeRepo(path.join(tmp, "private-repo"));
     git(["remote", "add", "origin", "git@github.com:acme/secret.git"], repoDir);
     saveDeviceAuth(makeDeviceRecord(), env);
+    recognitionOn();
     addExcludedDirectory(repoDir, env);
 
     let fetchCount = 0;
@@ -226,6 +234,7 @@ describe("Tier 1 Omarchy wiring", () => {
     const repoDir = makeRepo(path.join(tmp, "live-exclude-repo"));
     git(["remote", "add", "origin", "git@github.com:acme/live.git"], repoDir);
     saveDeviceAuth(makeDeviceRecord(), env);
+    recognitionOn();
 
     const fetchImpl = (async () =>
       Response.json({

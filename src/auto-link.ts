@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { recognizeCheckout, type RemoteResolver } from "./checkout-recognition.js";
+import { projectSpaceUid, recognizeCheckout, type RemoteResolver } from "./checkout-recognition.js";
 import { anchorRepository, type CodeClient } from "./code-tool.js";
-import { loadConsentStore, pathContains, writeConsent } from "./consent.js";
+import { AUTO_LINK_COMMAND, loadConsentStore, pathContains, writeConsent } from "./consent.js";
 import { ConsentPlanError, nodeGit, planConsent, remoteRepositoryId, type GitRunner } from "./consent-plan.js";
 import { owningSpace, projectIdentity, type Connection } from "./desktop-setup.js";
+import { ensureSpaceForAnchor, originName } from "./repository-space.js";
 import { sessionConsent } from "./session-consent.js";
 import type { MindGraph } from "mindgraph";
 
@@ -25,18 +25,13 @@ import type { MindGraph } from "mindgraph";
  */
 
 /** `consented_with.command` on an entry this module wrote. */
-export const AUTO_LINK_COMMAND = "desktop-auto";
+export { AUTO_LINK_COMMAND };
+/** The Space a repository gets when the graph has none for it: the one
+ * naming rule, shared with runtime recognition, `on` and desktop setup. */
+export { projectSpaceUid };
 
 const SPACE_UID = /^space:[A-Za-z0-9_.:-]+$/;
 const LOOKUP_TIMEOUT_MS = 8000;
-
-/** The Space a repository gets when the graph has none for it. The name is
- * taken from the origin, so every clone on every machine derives the same one. */
-export function projectSpaceUid(repoId: string): string {
-  const name = (repoId.split("/").pop() || "project").replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 70);
-  const suffix = createHash("sha256").update(repoId).digest("hex").slice(0, 12);
-  return `space:project:${name}-${suffix}`;
-}
 
 export interface GraphResolverOptions {
   client: MindGraph;
@@ -71,11 +66,10 @@ export function createGraphRemoteResolver(options: GraphResolverOptions): Remote
     // falls back to runtime recognition, which needs no stored link.
     if (options.canCreateSpace === false) return { status: "ambiguous", candidateCount: 0 };
     const spaceUid = projectSpaceUid(normalizedOrigin);
-    await client.memoryConfig({
-      action: "ensure_space",
-      space_uid: spaceUid,
-      label: normalizedOrigin.split("/").pop() || normalizedOrigin,
-    } as never);
+    // The anchor goes only into a Space that exists: one another clone
+    // already created is used as it is, and ensure_space is asked only for a
+    // missing one. A refusal anchors nothing and links nothing.
+    await ensureSpaceForAnchor(client, spaceUid, `repository ${originName(normalizedOrigin)}`);
     const linked = await anchorRepository(
       client as unknown as CodeClient,
       { repoRoot: root, repoId: normalizedOrigin },

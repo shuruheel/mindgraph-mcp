@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { loadConsentStore, resolveConsent, type ConsentDecision, type LoadedConsentStore } from "./consent.js";
+import { isVoidAgentLink, loadConsentStore, resolveConsent, type ConsentDecision, type LoadedConsentStore } from "./consent.js";
 import { normalizeRemote } from "./codegraph.js";
 
 export function sessionConsent(cwd: unknown, env = process.env, loaded: LoadedConsentStore = loadConsentStore(env)): ConsentDecision {
@@ -12,7 +12,7 @@ export function sessionConsent(cwd: unknown, env = process.env, loaded: LoadedCo
   if (!store?.reconnectSiblings || decision.state !== "off" || decision.reason !== "not_consented" ||
       !decision.inRepository || !decision.directory) return decision;
   const directory = decision.directory;
-  const candidates = store.roots.filter(r => r.kind === "repo" && r.repositories[0].space_uid &&
+  const candidates = store.roots.filter(r => r.kind === "repo" && r.repositories[0].space_uid && !isVoidAgentLink(r) &&
     directory.startsWith(path.dirname(r.root) + path.sep));
   if (!candidates.length) return decision;
   // Use only a direct sibling with its own .git directory, never a nested

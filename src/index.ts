@@ -28,7 +28,7 @@ import {
   versionSkewNote,
 } from "./hook-installer.js";
 import { type ConsentDecision } from "./consent.js";
-import { notOptedIn, otherRoot, type ConsentCheck } from "./consent-refusal.js";
+import { otherRoot, refusalFor, type ConsentCheck } from "./consent-refusal.js";
 import { evalBaseUrlRefusal, evalHomeRefusal, evalMode, isLoopbackUrl } from "./eval-guard.js";
 
 declare const __PACKAGE_VERSION__: string;
@@ -136,18 +136,20 @@ if (GATED && START_DECISION?.state !== "on") {
 }
 
 /** Asked on every request: `on` and `off` can run mid-session, or a desktop
- * device grant may recognize the repository automatically on open. */
+ * device grant may recognize the repository automatically on open. A lookup
+ * that could not be made is its own answer (`could_not_check`, retriable),
+ * never "allowed" and never "off". */
 const consentGate = GATED
   ? async (callCwd?: unknown): Promise<ConsentCheck> => {
       const session = await sessionDecisionAsync();
       if (session.state !== "on") {
-        return { allowed: false, payload: notOptedIn(session, process.cwd()) };
+        return { allowed: false, payload: refusalFor(session, process.cwd()) };
       }
       if (callCwd === undefined) return { allowed: true, decision: session };
       const call = await resolveRuntimeConsent(callCwd);
       if (call.state !== "on") {
         // A call's directory that did not resolve is never echoed back.
-        return { allowed: false, payload: notOptedIn(call) };
+        return { allowed: false, payload: refusalFor(call) };
       }
       if (call.root !== session.root) {
         return { allowed: false, payload: otherRoot(session, call) };
@@ -300,6 +302,12 @@ const buildServer = () => buildMindGraphServer({
 async function main() {
   if (GATED) {
     const resolved = START_DECISION?.state === "on" ? START_DECISION : await sessionDecisionAsync();
+    // A lookup that failed at startup is not "off": the instructions must not
+    // tell the model to leave the tools alone for the whole connection, since
+    // the next call checks again.
+    if (resolved.state !== "on" && resolved.reason === "could_not_check") {
+      INSTRUCTIONS = INSTRUCTIONS.replace(`\n\n${CONSENT_OFF_INSTRUCTION}`, "");
+    }
     if (resolved.state === "on") {
       if (START_DECISION?.state !== "on") {
         INSTRUCTIONS = INSTRUCTIONS.replace(`\n\n${CONSENT_OFF_INSTRUCTION}`, "");

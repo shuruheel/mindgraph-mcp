@@ -5,7 +5,6 @@ import {
   repositoryIdentityKey,
   type RepositoryIdentity,
 } from "./codegraph.js";
-import { anchorRepository, type CodeClient } from "./code-tool.js";
 import type { PinnedRepository } from "./consent.js";
 
 export interface RepositoryScope {
@@ -18,6 +17,10 @@ export interface RepositoryScope {
    * in the 2026-07-29 auto-claim incident: the cloud identity 403 emptied the
    * scope and resume ran against the global pool with no signal anywhere. */
   failures: string[];
+  /** Repo ids with no identity in the graph yet. No task can target them, so
+   * they hold no work; when every repository is absent the brief is empty,
+   * never unscoped. */
+  absent?: string[];
 }
 
 export interface ScopeClient {
@@ -91,6 +94,12 @@ function record(value: unknown): Record<string, unknown> | undefined {
 /**
  * The repositories a session's durable work is selected from.
  *
+ * Reads only: an identity that does not exist yet is reported in `absent`
+ * and never created here. Opening a repository (SessionStart, a workspace
+ * resume) must not anchor it, because the anchor would place a node in a
+ * Space that may not exist yet and so make that Space exist as a bare tag.
+ * The anchor is made by the first explicit repository-scoped write.
+ *
  * With `repositories` (the set the user turned on), exactly those: no
  * discovery, no git, no file written into any repository, and `[]` resolves
  * nothing. Without it (the MCP server's own workspace scope): every
@@ -130,6 +139,7 @@ export async function resolveRepositoryScope(
   }
   if (repositories.length === 0) return { uids: [], names: {}, failures: [] };
   const failures: string[] = [];
+  const absent: string[] = [];
   const names: Record<string, string> = {};
   const cached = readScopeCache(options.cache);
   const fresh: CachedScopes = {};
@@ -159,26 +169,11 @@ export async function resolveRepositoryScope(
           return payload.uid;
         }
         if (payload?.status === "absent") {
-          // Anchor the repository identity NOW (the same idempotent upsert
-          // create_task uses). Skipping "absent" repos meant a repo whose
-          // identity had never been anchored ran every session UNSCOPED —
-          // silently mixing other repositories' tasks into its briefs
-          // (caught live by the E2E: a task scoped to repo B surfaced in
-          // repo A's session because A had no anchor).
-          const anchored = await anchorRepository(
-            client as unknown as CodeClient,
-            repository,
-            repository.spaceUid ?? `space:agent:${agentId}`,
-            agentId,
-          );
-          if (anchored?.uid) {
-            names[anchored.uid] = repository.repoId;
-            fresh[repository.repoId] = { uid: anchored.uid, at: stamp };
-            return anchored.uid;
-          }
-          failures.push(
-            `${repository.repoId}: anchor ${anchored?.status ?? "failed"}`,
-          );
+          // No identity yet, so no task targets this repository. It is
+          // reported, not anchored: callers must not read an empty scope as
+          // "no scope" (an unscoped resume once mixed other repositories'
+          // tasks into this one's briefs).
+          absent.push(repository.repoId);
           return undefined;
         }
         failures.push(
@@ -200,5 +195,6 @@ export async function resolveRepositoryScope(
     uids: [...new Set(resolved.filter((uid): uid is string => Boolean(uid)))],
     names,
     failures,
+    ...(absent.length > 0 ? { absent } : {}),
   };
 }

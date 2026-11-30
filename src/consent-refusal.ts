@@ -5,6 +5,10 @@ import type { ConsentDecision, OnDecision } from "./consent.js";
 
 export const TURN_ON = "npx -y mindgraph-mcp@latest on";
 
+/** What a repository without an origin says instead of turning on: with no
+ * origin there is no name every clone would share. */
+export const NO_REMOTE_TEXT = `This repository has no remote, so it has no shared project Space. Add a remote, or run ${TURN_ON} to keep a link on this machine only.`;
+
 export interface NotOptedInPayload {
   [key: string]: unknown;
   error: string;
@@ -16,10 +20,45 @@ export interface NotOptedInPayload {
   command: string;
 }
 
+/** The repository could not be checked just now (offline, slow, a server
+ * error): neither on nor off, and worth asking again. */
+export interface CouldNotCheckPayload {
+  [key: string]: unknown;
+  error: string;
+  code: "could_not_check";
+  retriable: true;
+  state: string;
+  reason: "could_not_check";
+  directory: string;
+}
+
+export const COULD_NOT_CHECK_TEXT =
+  "MindGraph could not check this repository just now (offline or slow); try again.";
+
 /** What the coding server's gate returns for one request. */
 export type ConsentCheck =
   | { allowed: true; decision: OnDecision }
-  | { allowed: false; payload: NotOptedInPayload };
+  | { allowed: false; payload: NotOptedInPayload | CouldNotCheckPayload };
+
+/** The gate's answer for a decision that is not on: "could not check" for
+ * a failed lookup, which is never allowed and never read as off; otherwise
+ * the not-opted-in refusal. */
+export function refusalFor(
+  decision: Pick<ConsentDecision, "state" | "reason" | "directory" | "root">,
+  requested?: string,
+): NotOptedInPayload | CouldNotCheckPayload {
+  if (decision.reason === "could_not_check") {
+    return {
+      error: `${COULD_NOT_CHECK_TEXT} Nothing was sent.`,
+      code: "could_not_check",
+      retriable: true,
+      state: decision.state,
+      reason: "could_not_check",
+      directory: decision.directory ?? requested ?? "",
+    };
+  }
+  return notOptedIn(decision, requested);
+}
 
 /** Quoted unless every character is safe. A leading `~` or `=` is quoted
  * too: a shell would expand it (`~user`, zsh's `=cmd`) into another path. */
@@ -49,6 +88,17 @@ export function notOptedIn(
       reason: decision.reason,
       directory: "",
       command: TURN_ON,
+    };
+  }
+  if (decision.reason === "no_remote") {
+    return {
+      error: `MindGraph is off in ${directory}. ${NO_REMOTE_TEXT} Nothing was sent.`,
+      code: "not_opted_in",
+      retriable: false,
+      state: decision.state,
+      reason: decision.reason,
+      directory,
+      command: `${TURN_ON} ${shellArg(directory)}`,
     };
   }
   if (decision.state === "needs_reapproval" && decision.root) {
@@ -118,7 +168,7 @@ export function noConsentDecision(): NotOptedInPayload {
   };
 }
 
-export function refusalResult(payload: NotOptedInPayload) {
+export function refusalResult(payload: NotOptedInPayload | CouldNotCheckPayload) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(payload) }],
     structuredContent: payload as Record<string, unknown>,

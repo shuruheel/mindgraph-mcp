@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import { MindGraph } from "mindgraph";
 import { browserDeviceSignIn } from "./browser-connect.js";
+import { originProjectSpace } from "./checkout-recognition.js";
+import { NO_REMOTE_TEXT } from "./consent-refusal.js";
 import type { CheckboxItem } from "./terminal-select.js";
 import { requireHumanTerminal } from "./agent-shell.js";
 import { anchorRepository, type CodeClient } from "./code-tool.js";
@@ -15,6 +16,7 @@ import { clearDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "./device
 import { resolveDesktopCredentialsSync } from "./desktop-credentials.js";
 import { assertEvalBaseUrl, isLoopbackUrl } from "./eval-guard.js";
 import { mindgraphConfigDir, saveHookEnv, updateHookConfig } from "./hook-env.js";
+import { ensureSpaceForAnchor, repositoryLabel, RepositorySpaceUnavailable, repositorySpaceUnavailableText } from "./repository-space.js";
 
 export type DesktopIo = Pick<ConsentIo, "ask" | "out" | "stdin" | "stdout" | "env"> &
   Partial<Pick<ConsentIo, "cwd" | "refreshRunner">> & { secret?: (prompt: string) => Promise<string>; checkConnection?: () => void;
@@ -246,20 +248,41 @@ export async function linkProject(io: DesktopIo, c: Connection, client: MindGrap
     if (space.uid === preferred && space.node_type.toLowerCase() === "space") all.push({ uid: preferred, label: space.label });
   }
   all.sort((a, b) => Number(b.uid === preferred) - Number(a.uid === preferred) || a.label.localeCompare(b.label));
-  const create = { uid: "", label: "Create a project Space" };
+  // The one Space this client creates for a repository is its origin's
+  // shared project Space, the same name every clone and recognition derive.
+  // A repository without an origin has none to create.
+  const shared = originProjectSpace(root);
+  // When the shared Space is already listed, that entry is the choice; there
+  // is nothing to create.
+  const sharedListed = shared !== undefined && all.some(s => s.uid === shared.spaceUid);
+  const create = shared && !sharedListed ? { uid: "", label: "Create a project Space" } : undefined;
+  if (!shared) io.out(NO_REMOTE_TEXT);
+  if (all.length === 0 && !create) return;
+  const repositorySpace = (uid: string) => uid === preferred || uid === shared?.spaceUid;
   // With no Spaces yet, creating one is the only choice; don't ask for it.
-  const selected = all.length === 0 ? create : await pick(io, [...all, create], s => s.uid
-    ? `${s.label} (${s.uid})${s.uid === preferred ? " · existing repository Space" : ""}` : s.label, "Use which Space?");
+  const selected = all.length === 0 ? create : await pick(io, create ? [...all, create] : all, s => s.uid
+    ? `${s.label} (${s.uid})${repositorySpace(s.uid) ? " · existing repository Space" : ""}` : s.label, "Use which Space?");
   if (!selected) return;
-  const name = path.basename(root);
-  const suffix = createHash("sha256").update(repoId || root).digest("hex").slice(0, 12);
-  const space = selected.uid || `space:project:${name.replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 70)}-${suffix}`;
-  if (!selected.uid) io.out(printable(`Create Space “${name}” when you enable this project.`));
+  const label = repositoryLabel(root);
+  const space = selected.uid || shared!.spaceUid;
+  if (!selected.uid) io.out(printable(`Create Space “${label}” (${space}) when you enable this project.`));
   if (!anchor) io.out("Link the repository identity to the selected Space when you enable this project.");
   const provision = async (pinned: PinnedRepository) => {
     checkConnection(io, c);
     if (pinned.root !== root || (repoId && pinned.repo_id !== repoId)) throw new Error("Checkout identity changed during setup.");
-    if (!selected.uid) await client.memoryConfig({ action: "ensure_space", space_uid: space, label: name } as never);
+    // Write-first rule for anchors: confirm the Space exists by reading, and
+    // ask to create it only when it does not. Some servers refuse
+    // ensure_space to a browser sign-in even for a Space another clone made.
+    if (!selected.uid || !anchor) {
+      try {
+        await ensureSpaceForAnchor(client, space, label);
+      } catch (e) {
+        if (e instanceof RepositorySpaceUnavailable) {
+          throw new Error(repositorySpaceUnavailableText(space, c.apiKey ? "api_key" : "device_grant", e.refusal));
+        }
+        throw e;
+      }
+    }
     if (!anchor) {
       const linked = await anchorRepository(client as unknown as CodeClient, { repoRoot: pinned.root, repoId: pinned.repo_id }, space, c.agentId);
       if (!linked.uid || !["created", "existing"].includes(linked.status || "")) throw new Error("Could not link the repository identity.");

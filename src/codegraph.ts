@@ -554,16 +554,15 @@ export class CodegraphAdapter {
   }
 
   /** The pinned repositories still present, as identities stored at
-   * consent time. */
-  private pinnedRepositories(fallbackSpaceUid?: string): RepositoryIdentity[] {
+   * consent time. Their Space is the pinned one only: a caller's fallback
+   * never fills a pin that has none. */
+  private pinnedRepositories(): RepositoryIdentity[] {
     return (this.pinned?.repositories ?? [])
       .filter((repository) => pinnedPresent(repository.root))
       .map((repository) => ({
         repoId: repository.repo_id,
         repoRoot: repository.root,
-        ...(repository.space_uid || fallbackSpaceUid
-          ? { spaceUid: repository.space_uid ?? fallbackSpaceUid }
-          : {}),
+        ...(repository.space_uid ? { spaceUid: repository.space_uid } : {}),
       }));
   }
 
@@ -571,8 +570,8 @@ export class CodegraphAdapter {
     return new NotOptedInRepositoryError(outsidePinnedSet(this.pinned!, message));
   }
 
-  private resolvePinnedRepository(repo?: string, fallbackSpaceUid?: string): RepositoryIdentity {
-    const repositories = this.pinnedRepositories(fallbackSpaceUid);
+  private resolvePinnedRepository(repo?: string): RepositoryIdentity {
+    const repositories = this.pinnedRepositories();
     if (repo) {
       // A root or its name matches as stored at consent time too (in a
       // worktree, `repoRoot` is the worktree checkout).
@@ -607,7 +606,7 @@ export class CodegraphAdapter {
   }
 
   async resolveRepository(repo?: string, fallbackSpaceUid?: string): Promise<RepositoryIdentity> {
-    if (this.pinned) return this.resolvePinnedRepository(repo, fallbackSpaceUid);
+    if (this.pinned) return this.resolvePinnedRepository(repo);
     const configured = await this.resolveRepositories(fallbackSpaceUid);
     const selected =
       (repo && configured.find((candidate) => candidate.repoId === repo)) ||
@@ -671,7 +670,7 @@ export class CodegraphAdapter {
   }
 
   async resolveRepositories(fallbackSpaceUid?: string): Promise<RepositoryIdentity[]> {
-    if (this.pinned) return this.pinnedRepositories(fallbackSpaceUid);
+    if (this.pinned) return this.pinnedRepositories();
     return Promise.all(
       this.configuredRepositories().map((repository) =>
         this.resolveRepositoryIdentity(
@@ -941,7 +940,7 @@ export class CodegraphAdapter {
         ? resolve(ref.path)
         : resolve(this.cwd, ref.path);
       const absolute = await realpath(requested).catch(() => requested);
-      const defining = this.pinnedRepositories(fallbackSpaceUid)
+      const defining = this.pinnedRepositories()
         .sort((a, b) => b.repoRoot.length - a.repoRoot.length)
         .find((candidate) => pathContains(candidate.repoRoot, absolute));
       if (defining) return defining;

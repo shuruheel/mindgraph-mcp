@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path, { resolve } from "node:path";
 import { execFileSync } from "node:child_process";
-import { describe, expect, it, vi } from "vitest";
-import type { MindGraph } from "mindgraph";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MindGraphError, type MindGraph } from "mindgraph";
 import {
   attachCodeRefsToToolResult,
   CODE_TOOL,
@@ -15,8 +15,15 @@ import {
   codeRefIdentityKey,
   invocationCwd,
 } from "../src/codegraph.js";
+import { clearRepositorySpaceCache } from "../src/repository-space.js";
 
 const fakeBinary = resolve("test/fixtures/fake-codegraph.mjs");
+
+// An anchor goes only into a Space that exists: these clients answer
+// GET /node/{space} with a live Space node.
+const liveSpaces = () =>
+  vi.fn(async (uid: string) => ({ uid, node_type: "Space", tombstone_at: null }));
+beforeEach(() => clearRepositorySpaceCache());
 
 function queryHit(overrides: Record<string, unknown> = {}) {
   return {
@@ -573,7 +580,7 @@ describe("mindgraph_code", () => {
     const client = {
       entity,
       traverse: vi.fn(),
-      getNode: vi.fn(),
+      getNode: liveSpaces(),
     } as unknown as MindGraph;
     const adapter = new CodegraphAdapter({
       env: adapterEnv({
@@ -609,7 +616,7 @@ describe("mindgraph_code", () => {
     const client = {
       entity,
       traverse: vi.fn(),
-      getNode: vi.fn(),
+      getNode: liveSpaces(),
     } as unknown as MindGraph;
     const adapter = new CodegraphAdapter({
       env: adapterEnv({
@@ -640,6 +647,49 @@ describe("mindgraph_code", () => {
       edge_type: "PART_OF",
       agent_id: "agent",
     });
+  });
+
+  it("anchors nothing into a Space that does not exist and cannot be created", async () => {
+    // Failure prevented: the anchor route places a node in any Space it is
+    // given, so anchoring first made a missing Space exist as a bare tag.
+    const entity = vi.fn();
+    const notFound = (code: string) => new MindGraphError("not found", 404, { code });
+    const memoryConfig = vi.fn(async () => {
+      throw new MindGraphError("needs an unscoped principal", 403, { code: "unscoped_principal_required" });
+    });
+    const client = {
+      entity,
+      traverse: vi.fn(),
+      getNode: vi.fn(async () => {
+        throw notFound("node_not_found");
+      }),
+      post: vi.fn(async () => {
+        throw notFound("scope_not_found");
+      }),
+      memoryConfig,
+    } as unknown as MindGraph;
+    const adapter = new CodegraphAdapter({
+      env: adapterEnv({ FAKE_CODEGRAPH_QUERY: JSON.stringify([queryHit()]) }),
+    });
+    const result = await handleCodeTool(
+      client,
+      {
+        action: "anchor",
+        code_refs: [{ path: "src/module.ts", symbol: "target" }],
+        repo_space_uid: "space:project:repo-missing",
+        agent_id: "agent",
+      },
+      adapter,
+      { credential: "device_grant" },
+    );
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      code: "repository_space_unavailable",
+      space_uid: "space:project:repo-missing",
+      retriable: false,
+    });
+    expect(memoryConfig).toHaveBeenCalledTimes(1);
+    expect(entity).not.toHaveBeenCalled();
   });
 
   it("anchors a multi-repo batch under each defining repository and space", async () => {
@@ -683,7 +733,7 @@ describe("mindgraph_code", () => {
     const client = {
       entity,
       traverse: vi.fn(),
-      getNode: vi.fn(),
+      getNode: liveSpaces(),
     } as unknown as MindGraph;
     try {
       const adapter = new CodegraphAdapter({
@@ -735,7 +785,7 @@ describe("mindgraph_code", () => {
     const client = {
       entity,
       traverse: vi.fn(),
-      getNode: vi.fn(),
+      getNode: liveSpaces(),
     } as unknown as MindGraph;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mindgraph-space-guard-"));
     fs.mkdirSync(path.join(root, "src"), { recursive: true });
@@ -831,7 +881,7 @@ describe("mindgraph_code", () => {
     const client = {
       entity,
       traverse: vi.fn(),
-      getNode: vi.fn(),
+      getNode: liveSpaces(),
     } as unknown as MindGraph;
     vi.stubEnv("MINDGRAPH_CODEGRAPH_BIN", fakeBinary);
     vi.stubEnv("FAKE_CODEGRAPH_QUERY", JSON.stringify([queryHit()]));
@@ -868,7 +918,7 @@ describe("mindgraph_code", () => {
     const client = {
       entity,
       traverse: vi.fn(),
-      getNode: vi.fn(),
+      getNode: liveSpaces(),
     } as unknown as MindGraph;
     const adapter = new CodegraphAdapter({
       env: adapterEnv({
@@ -920,7 +970,7 @@ describe("attach degradation keeps the primary write", () => {
     const client = {
       entity,
       traverse: vi.fn(),
-      getNode: vi.fn(),
+      getNode: liveSpaces(),
     } as unknown as MindGraph;
     const adapter = new CodegraphAdapter({
       env: adapterEnv({
