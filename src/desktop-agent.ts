@@ -233,25 +233,43 @@ export function discoverOmarchyAccountHomes(
   if (evalMode(env)) return [];
 
   const homes = new Set<string>();
+  // Omarchy's account registry prints tab-separated rows:
+  // `<id>\t<home>\t<active>` (4.5) or `<id>\t<home>\t<active>\t<primary>` (quattro).
+  const stateHomes = runner("omarchy-agent-account-state", ["homes", agent], { env, encoding: "utf8", timeout: 5000 });
+  let foundViaState = false;
+  if (stateHomes.status === 0 && typeof stateHomes.stdout === "string") {
+    for (const rawLine of stateHomes.stdout.split(/\r?\n/)) {
+      if (!rawLine.trim()) continue;
+      const cols = rawLine.split("\t");
+      const home = (cols.length >= 2 ? cols[1] : cols[0]).trim();
+      if (home) {
+        homes.add(home);
+        foundViaState = true;
+      }
+    }
+  }
+
   const active = runner("omarchy-agent-account-home", [agent], { env, encoding: "utf8", timeout: 5000 });
   if (active.status === 0 && typeof active.stdout === "string" && active.stdout.trim()) {
     homes.add(active.stdout.trim());
   }
 
-  const listed = runner("omarchy", ["agent", "account", "list", agent], { env, encoding: "utf8", timeout: 5000 });
-  if (listed.status === 0 && typeof listed.stdout === "string") {
-    for (const rawLine of listed.stdout.split(/\r?\n/)) {
-      const cleaned = rawLine.replace(/^\s*[*•-]\s*/, "").trim();
-      if (!cleaned) continue;
-      const account = cleaned.split(/\s+/)[0];
-      if (!account || !/^[A-Za-z0-9_.-]+$/.test(account)) continue;
-      const resolved = runner("omarchy-agent-account-home", [agent, account], {
-        env,
-        encoding: "utf8",
-        timeout: 5000,
-      });
-      if (resolved.status === 0 && typeof resolved.stdout === "string" && resolved.stdout.trim()) {
-        homes.add(resolved.stdout.trim());
+  if (!foundViaState) {
+    const listed = runner("omarchy", ["agent", "account", "list", agent], { env, encoding: "utf8", timeout: 5000 });
+    if (listed.status === 0 && typeof listed.stdout === "string") {
+      for (const rawLine of listed.stdout.split(/\r?\n/)) {
+        const cleaned = rawLine.replace(/^\s*[*•-]\s*/, "").trim();
+        if (!cleaned) continue;
+        const account = cleaned.split(/\s+/)[0];
+        if (!account || !/^[A-Za-z0-9_.-]+$/.test(account)) continue;
+        const resolved = runner("omarchy-agent-account-home", [agent, account], {
+          env,
+          encoding: "utf8",
+          timeout: 5000,
+        });
+        if (resolved.status === 0 && typeof resolved.stdout === "string" && resolved.stdout.trim()) {
+          homes.add(resolved.stdout.trim());
+        }
       }
     }
   }
@@ -302,8 +320,16 @@ async function configureSingleAgent(
 
   const homeVariable = agent === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
   const discoveredHomes = discoverOmarchyAccountHomes(agent, baseEnv);
+  // Claude's primary account (~/.claude) keeps CLAUDE_CONFIG_DIR unset so its
+  // user-scope MCP config resolves to ~/.claude.json rather than ~/.claude/.claude.json.
+  const primaryClaudeHome = path.resolve(path.join(baseEnv.HOME || os.homedir(), ".claude"));
   const targetEnvs: NodeJS.ProcessEnv[] = discoveredHomes.length
-    ? discoveredHomes.map(home => ({ ...baseEnv, [homeVariable]: home }))
+    ? discoveredHomes.map(home => {
+      if (agent === "claude" && !baseEnv.CLAUDE_CONFIG_DIR && path.resolve(home) === primaryClaudeHome) {
+        return baseEnv;
+      }
+      return { ...baseEnv, [homeVariable]: home };
+    })
     : [baseEnv];
   const cwd = repo?.root ?? os.homedir();
   const matches = (output: string): boolean => {

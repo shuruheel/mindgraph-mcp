@@ -20,7 +20,11 @@ install_agent() {
   local home="${2:-}"
   case "$agent" in
     claude)
-      [[ -n "$home" ]] && export CLAUDE_CONFIG_DIR="$home"
+      if [[ -n "$home" && "$home" != "$HOME/.claude" ]]; then
+        export CLAUDE_CONFIG_DIR="$home"
+      else
+        unset CLAUDE_CONFIG_DIR
+      fi
       command -v claude >/dev/null 2>&1 || return 0
       if ! claude mcp get "$MCP_NAME" >/dev/null 2>&1; then
         claude mcp add --scope user "$MCP_NAME" -- "$BIN" desktop-agent claude-code >/dev/null
@@ -67,7 +71,11 @@ uninstall_agent() {
   local home="${2:-}"
   case "$agent" in
     claude)
-      [[ -n "$home" ]] && export CLAUDE_CONFIG_DIR="$home"
+      if [[ -n "$home" && "$home" != "$HOME/.claude" ]]; then
+        export CLAUDE_CONFIG_DIR="$home"
+      else
+        unset CLAUDE_CONFIG_DIR
+      fi
       if command -v claude >/dev/null 2>&1; then
         claude mcp remove --scope user "$MCP_NAME" >/dev/null 2>&1 || true
       fi
@@ -109,10 +117,14 @@ uninstall_all() {
   for agent in claude codex; do
     if command -v omarchy-agent-account-state >/dev/null 2>&1; then
       local found_any=false
-      while IFS= read -r home; do
+      while IFS=$'\t' read -r _ home _ is_primary; do
         [[ -n "$home" ]] || continue
         found_any=true
-        (uninstall_agent "$agent" "$home") || true
+        if [[ "$agent" == "claude" && ( "$is_primary" == "1" || "$home" == "$HOME/.claude" ) ]]; then
+          (uninstall_agent "$agent") || true
+        else
+          (uninstall_agent "$agent" "$home") || true
+        fi
       done < <(omarchy-agent-account-state homes "$agent" 2>/dev/null || true)
       if [[ "$found_any" == "false" ]]; then
         (uninstall_agent "$agent") || true
