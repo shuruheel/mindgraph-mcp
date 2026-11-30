@@ -20,10 +20,21 @@ import { loadHookEnv, mindgraphConfigDir } from "./hook-env.js";
  */
 
 export const DEVICE_AUTH_FILENAME = "device-auth.json";
+export const DEVICE_AUTH_STATE_FILENAME = "device-auth.state.json";
 const TOKEN_LOCK_FILENAME = "token.lock";
 const REFRESH_SKEW_MS = 60_000;
-const LOCK_STALE_MS = 30_000;
-const LOCK_WAIT_MS = 10_000;
+/** How long one token-endpoint call may take before it is aborted. */
+export const REFRESH_TIMEOUT_MS = 15_000;
+/**
+ * A lock older than this, by the monotonic clock, is stale whatever its
+ * holder: the refresh timeout plus 5 s. It stays below the server's 30 s
+ * rotation grace, so a takeover that resends the same refresh token still
+ * gets the same pair back.
+ */
+export const LOCK_STALE_AGE_MS = REFRESH_TIMEOUT_MS + 5_000;
+/** How long a caller waits for another process's refresh. Longer than the
+ * refresh timeout, so a slow but successful refresh is not cut off. */
+export const LOCK_WAIT_MS = 25_000;
 
 export interface DeviceAuthRecord {
   v: 1;
@@ -50,7 +61,10 @@ export interface DesktopConnectionStatus {
   dashboardUrl?: string;
   orgId?: string;
   accountId?: string;
+  grantId?: string;
   expiresAt?: number;
+  /** Set when the token endpoint refused this sign-in: only a new one helps. */
+  needsSignIn?: { reason: string; at: number };
 }
 
 export interface RevokeResult {
@@ -121,7 +135,8 @@ export const SIGN_IN_AGAIN_TEXT =
  * refused it (`invalid_grant` or another refusal), or it has no refresh token.
  * Only a new sign-in,
  * which rewrites `device-auth.json`, helps. It is the `needs_sign_in`
- * `DesktopCredentialError` that `getValidDesktopToken` latches.
+ * `DesktopCredentialError` that `getValidDesktopToken` records in
+ * `device-auth.state.json`.
  */
 export class DesktopSignInRequiredError extends DesktopCredentialError {
   constructor(
@@ -142,16 +157,26 @@ interface FileStamp {
   ino: number;
 }
 
-interface SignInLatch extends FileStamp {
+/** The sign-in a refusal was recorded against, in `device-auth.state.json`. */
+interface SignInMarker {
+  at: string;
   reason: string;
-  at: number;
+  /** `device-auth.json` as it was when the token endpoint refused it. */
+  file: FileStamp;
 }
 
-// One needs-sign-in latch per device-auth.json, shared by every caller in this
-// process (feed, presence, command poll, the MCP server's refresh wrapper and
-// CLI commands). It holds until the file changes, so a refused sign-in costs
-// one token-endpoint call per process, not one per request.
-const signInLatches = new Map<string, SignInLatch>();
+// A refusal that does not prove the grant gone, or one recorded when
+// `device-auth.state.json` cannot be written, holds for this process only, as
+// the per-process latch of 0.37.1 did.
+const signInLatches = new Map<string, SignInMarker>();
+
+/**
+ * Refusals after which the stored grant is gone for good: the token endpoint
+ * named it (`invalid_grant`), or the client (`invalid_client`,
+ * `unauthorized_client`), or there is no refresh token. Only these are
+ * recorded for every process; any other refusal holds for this process only.
+ */
+const GRANT_GONE_REASONS = new Set(["invalid_grant", "invalid_client", "unauthorized_client", "no_refresh_token"]);
 
 function fileStamp(file: string): FileStamp | undefined {
   try {
@@ -162,23 +187,94 @@ function fileStamp(file: string): FileStamp | undefined {
   }
 }
 
+function sameStamp(a: FileStamp | undefined, b: FileStamp | undefined): boolean {
+  return Boolean(a && b && a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino);
+}
+
+/** Owner-only state beside `device-auth.json` that every process reads. */
+export function deviceAuthStatePath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(mindgraphConfigDir(env).dir, DEVICE_AUTH_STATE_FILENAME);
+}
+
+function readDeviceAuthState(file: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+function validMarker(value: unknown): value is SignInMarker {
+  if (!value || typeof value !== "object") return false;
+  const m = value as Record<string, unknown>;
+  const f = m.file as Record<string, unknown> | undefined;
+  return typeof m.reason === "string" && typeof m.at === "string" && !!f && typeof f === "object" &&
+    typeof f.mtimeMs === "number" && typeof f.size === "number" && typeof f.ino === "number";
+}
+
 /**
- * Whether this process has seen the token endpoint refuse the stored sign-in,
+ * Record that the token endpoint refused the sign-in in `device-auth.json`
+ * as it is now (`stamp`), so no process refreshes it again until a new
+ * sign-in or a disconnect changes that file. Written atomically, mode 0600.
+ * A refusal that does not prove the grant gone holds for this process only.
+ */
+function persistSignInRequired(env: NodeJS.ProcessEnv, reason: string, stamp: FileStamp, at: number): void {
+  const file = deviceAuthStatePath(env);
+  const marker: SignInMarker = { at: new Date(at).toISOString(), reason, file: stamp };
+  if (!GRANT_GONE_REASONS.has(reason)) {
+    signInLatches.set(deviceAuthPath(env), marker);
+    return;
+  }
+  try {
+    const state = readDeviceAuthState(file);
+    state.needsSignIn = marker;
+    const temp = `${file}.${crypto.randomUUID()}.tmp`;
+    const fd = fs.openSync(temp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, file);
+    signInLatches.delete(deviceAuthPath(env));
+  } catch {
+    signInLatches.set(deviceAuthPath(env), marker);
+  }
+}
+
+/**
+ * Whether the token endpoint refused the stored sign-in (in any process),
  * and `device-auth.json` has not changed since. A changed (or removed) file
- * clears the latch. Makes no network call.
+ * means a new sign-in or a disconnect, which clears it. Reads
+ * `device-auth.state.json`; makes no network call.
  */
 export function desktopSignInRequired(
   env: NodeJS.ProcessEnv = process.env,
 ): { reason: string; at: number } | undefined {
   const file = deviceAuthPath(env);
-  const latch = signInLatches.get(file);
-  if (!latch) return undefined;
+  const persisted = readDeviceAuthState(deviceAuthStatePath(env)).needsSignIn;
   const stamp = fileStamp(file);
-  if (!stamp || stamp.mtimeMs !== latch.mtimeMs || stamp.size !== latch.size || stamp.ino !== latch.ino) {
-    signInLatches.delete(file);
-    return undefined;
+  for (const marker of [persisted, signInLatches.get(file)]) {
+    if (validMarker(marker) && sameStamp(marker.file, stamp)) {
+      const at = Date.parse(marker.at);
+      return { reason: marker.reason, at: Number.isFinite(at) ? at : 0 };
+    }
   }
-  return { reason: latch.reason, at: latch.at };
+  signInLatches.delete(file);
+  return undefined;
+}
+
+/** A base URL compared as a server: scheme, lower-case host and port, path
+ * without trailing slashes. */
+export function normalizeBaseUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return url.replace(/\/+$/, "");
+  }
 }
 
 export function deviceAuthPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -276,6 +372,7 @@ export function desktopConnectionStatus(
 ): DesktopConnectionStatus {
   const device = loadDeviceAuth(env);
   if (device) {
+    const needsSignIn = desktopSignInRequired(env);
     return {
       connected: true,
       authMode: "device_grant",
@@ -283,7 +380,9 @@ export function desktopConnectionStatus(
       dashboardUrl: device.dashboardUrl,
       orgId: device.orgId,
       accountId: device.accountId,
+      ...(device.grantId ? { grantId: device.grantId } : {}),
       expiresAt: device.expiresAt,
+      ...(needsSignIn ? { needsSignIn } : {}),
     };
   }
   const hook = loadHookEnv(mindgraphConfigDir(env).dir);
@@ -312,62 +411,363 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** The monotonic clock, in nanoseconds. It does not advance while the
+ * machine sleeps, and `AbortSignal.timeout` runs on the same clock. */
+export type MonotonicClock = () => bigint;
+const monotonicNow: MonotonicClock = () => process.hrtime.bigint();
+const MS = 1_000_000n;
+
+/**
+ * What `runtime/token.lock` records about its holder:
+ * - `pid` and `start` (field 22 of `/proc/<pid>/stat`), so a reused pid is
+ *   told apart from the holder;
+ * - `pidns`, the inode of `/proc/self/ns/pid`: a pid is meaningful only in
+ *   the holder's own pid namespace;
+ * - `boot`, `/proc/sys/kernel/random/boot_id`: a lock from before a reboot
+ *   is stale;
+ * - `created_mono_ns`, the monotonic clock when the lock was taken: the
+ *   only age that counts. The file's mtime and `created_wall` are never used
+ *   to judge staleness; a suspend moves the wall clock, not this one.
+ */
+export interface TokenLockRecord {
+  v: 2;
+  owner: string;
+  pid: number;
+  start?: string;
+  pidns?: string;
+  boot?: string;
+  host: string;
+  created_mono_ns: string;
+  created_wall: string;
+}
+
+/** Where this process is: compared with a lock's holder. */
+export interface LockPlace {
+  pidns?: string;
+  boot?: string;
+  host: string;
+}
+
+/** Field 22 (`starttime`) of `/proc/<pid>/stat`, or undefined off Linux or
+ * when the process is gone. */
+export function processStartTime(pid: number): string | undefined {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    // The command name (field 2) is in parentheses and may contain spaces.
+    const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const start = rest[22 - 3];
+    return start && /^\d+$/.test(start) ? start : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+let place: LockPlace | undefined;
+/** This process's pid namespace, boot and host. */
+export function currentLockPlace(): LockPlace {
+  if (place) return place;
+  let pidns: string | undefined;
+  let boot: string | undefined;
+  try {
+    pidns = String(fs.statSync("/proc/self/ns/pid").ino);
+  } catch {
+    pidns = undefined;
+  }
+  try {
+    boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
+  } catch {
+    boot = undefined;
+  }
+  place = { ...(pidns ? { pidns } : {}), ...(boot ? { boot } : {}), host: os.hostname() };
+  return place;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function parseLockRecord(content: string): TokenLockRecord | undefined {
+  try {
+    const value = JSON.parse(content) as Record<string, unknown>;
+    if (
+      value && typeof value === "object" && value.v === 2 && typeof value.owner === "string" &&
+      Number.isSafeInteger(value.pid) && (value.pid as number) > 0 && typeof value.host === "string" &&
+      typeof value.created_mono_ns === "string" && /^\d+$/.test(value.created_mono_ns)
+    ) {
+      return value as unknown as TokenLockRecord;
+    }
+  } catch {
+    // Not a record this version wrote.
+  }
+  return undefined;
+}
+
+/**
+ * Why a lock is stale, or undefined while its holder may still be refreshing.
+ * A lock is stale only if
+ * - it is from this host and another boot; or
+ * - it is from this host and pid namespace (both namespaces known) and its
+ *   pid is gone (ESRCH) or now belongs to a process with another start time;
+ *   or
+ * - its monotonic age exceeds `staleAgeMs` (the refresh timeout plus 5 s).
+ * A lock from another pid namespace (an agent-sandboxed CLI), or with no
+ * namespace known, is judged only by its age. A lock an earlier version wrote
+ * (`<pid>:<uuid>`) is stale when its pid is gone, as that version judged it,
+ * or once this caller has seen it unchanged for `staleAgeMs`.
+ */
+export function staleTokenLockReason(
+  content: string,
+  ctx: { now: bigint; firstSeen: bigint; staleAgeMs?: number; here?: LockPlace },
+): "other_boot" | "holder_gone" | "pid_reused" | "too_old" | undefined {
+  const staleNs = BigInt(ctx.staleAgeMs ?? LOCK_STALE_AGE_MS) * MS;
+  const record = parseLockRecord(content);
+  if (!record) {
+    const legacyPid = /^(\d+):/.exec(content.trim())?.[1];
+    if (legacyPid && !pidAlive(Number(legacyPid))) return "holder_gone";
+    return ctx.now - ctx.firstSeen > staleNs ? "too_old" : undefined;
+  }
+  const here = ctx.here ?? currentLockPlace();
+  const sameHost = record.host === here.host;
+  if (sameHost && record.boot && here.boot && record.boot !== here.boot) return "other_boot";
+  if (sameHost && record.pidns && here.pidns && record.pidns === here.pidns) {
+    if (!pidAlive(record.pid)) return "holder_gone";
+    const start = processStartTime(record.pid);
+    if (record.start && start && start !== record.start) return "pid_reused";
+  }
+  return ctx.now - BigInt(record.created_mono_ns) > staleNs ? "too_old" : undefined;
+}
+
+function lockRecord(owner: string, now: bigint): TokenLockRecord {
+  const here = currentLockPlace();
+  const start = processStartTime(process.pid);
+  return {
+    v: 2,
+    owner,
+    pid: process.pid,
+    ...(start ? { start } : {}),
+    ...(here.pidns ? { pidns: here.pidns } : {}),
+    ...(here.boot ? { boot: here.boot } : {}),
+    host: here.host,
+    created_mono_ns: now.toString(),
+    created_wall: new Date().toISOString(),
+  };
+}
+
+/** Create the lock with its record in one step: a hard link from a written
+ * temporary file, so no other process ever sees it empty. False when the
+ * lock exists. */
+function createLock(lockFile: string, content: string): boolean {
+  const temp = `${lockFile}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.linkSync(temp, lockFile);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") return false;
+    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "ENOSYS") throw error;
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+  // A filesystem without hard links: exclusive create, then write.
+  try {
+    const lockFd = fs.openSync(lockFile, "wx", 0o600);
+    try {
+      fs.writeFileSync(lockFd, content, "utf8");
+    } finally {
+      fs.closeSync(lockFd);
+    }
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+/**
+ * Take over a stale lock atomically: rename it aside, and only if what was
+ * moved is the lock judged stale, leave it there. A waiter that lost the race
+ * to another taker moved that taker's fresh lock instead, and puts it back.
+ */
+function takeOverLock(lockFile: string, judged: string): void {
+  const aside = `${lockFile}.stale.${crypto.randomUUID()}`;
+  try {
+    fs.renameSync(lockFile, aside);
+  } catch {
+    return;
+  }
+  try {
+    let moved: string | undefined;
+    try {
+      moved = fs.readFileSync(aside, "utf8");
+    } catch {
+      moved = undefined;
+    }
+    if (moved !== judged) {
+      try {
+        fs.linkSync(aside, lockFile);
+      } catch {
+        // Someone else holds the lock now; the moved one is released.
+      }
+    }
+  } finally {
+    fs.rmSync(aside, { force: true });
+  }
+}
+
+export interface TokenLockOptions {
+  /** How long to wait for another holder (default `LOCK_WAIT_MS`). */
+  waitMs?: number;
+  /** Monotonic age after which any lock is stale (default `LOCK_STALE_AGE_MS`). */
+  staleAgeMs?: number;
+  /** For tests: the monotonic clock. */
+  monotonic?: MonotonicClock;
+}
+
 async function withTokenLock<T>(
   env: NodeJS.ProcessEnv,
   fn: () => Promise<T>,
-  opts: { staleMs?: number; waitMs?: number } = {},
+  opts: TokenLockOptions = {},
 ): Promise<T> {
   const lockFile = tokenLockPath(env);
-  const staleMs = opts.staleMs ?? LOCK_STALE_MS;
   const waitMs = opts.waitMs ?? LOCK_WAIT_MS;
+  const mono = opts.monotonic ?? monotonicNow;
   fs.mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + waitMs;
+  const deadline = mono() + BigInt(waitMs) * MS;
   const owner = `${process.pid}:${crypto.randomUUID()}`;
+  let seen: { content: string; at: bigint } | undefined;
 
   for (;;) {
+    let content: string | undefined;
     try {
-      const fd = fs.openSync(lockFile, "wx", 0o600);
-      try {
-        fs.writeFileSync(fd, `${owner}\n`, "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
-      break;
+      content = fs.readFileSync(lockFile, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      try {
-        const stat = fs.statSync(lockFile);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          fs.rmSync(lockFile, { force: true });
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        // Another process is still refreshing: its answer may arrive in a moment.
-        throw new DesktopCredentialError("unreachable", "Timed out waiting for MindGraph token refresh lock.");
-      }
-      await sleep(25);
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+    if (content === undefined) {
+      if (createLock(lockFile, `${JSON.stringify(lockRecord(owner, mono()))}\n`)) break;
+      continue;
+    }
+    const now = mono();
+    if (!seen || seen.content !== content) seen = { content, at: now };
+    if (staleTokenLockReason(content, { now, firstSeen: seen.at, staleAgeMs: opts.staleAgeMs })) {
+      takeOverLock(lockFile, content);
+      continue;
+    }
+    if (now >= deadline) {
+      // Another process is still refreshing: its answer may arrive in a moment.
+      throw new DesktopCredentialError("unreachable", "Timed out waiting for MindGraph token refresh lock.");
+    }
+    await sleep(25);
   }
 
   try {
     return await fn();
   } finally {
     try {
-      const content = fs.readFileSync(lockFile, "utf8").trim();
-      if (content === owner) fs.rmSync(lockFile, { force: true });
+      const held = parseLockRecord(fs.readFileSync(lockFile, "utf8"));
+      if (held?.owner === owner) fs.rmSync(lockFile, { force: true });
     } catch {
       // Lock file already removed.
     }
   }
 }
 
+// ── Exit during a refresh ─────────────────────────────────────────────
+
+const DEFERRED_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
+type DeferredSignal = (typeof DEFERRED_SIGNALS)[number];
+let refreshesInFlight = 0;
+let pendingSignal: DeferredSignal | undefined;
+let savedListeners: Map<DeferredSignal, NodeJS.SignalsListener[]> | undefined;
+let exitCap: NodeJS.Timeout | undefined;
+
+function deferSignal(signal: NodeJS.Signals): void {
+  pendingSignal ??= signal as DeferredSignal;
+  // A refresh that never settles still lets the process go, after the
+  // longest a refresh and its one retry may take.
+  exitCap ??= setTimeout(() => releaseSignals(true), LOCK_STALE_AGE_MS);
+}
+
+/**
+ * While a refresh is in flight, SIGTERM, SIGINT and SIGHUP wait for it: the
+ * token endpoint may already have rotated the refresh token, and exiting
+ * before the new pair is saved would leave a spent token on disk. The
+ * process's own handlers are set aside meanwhile and run afterwards.
+ */
+function holdSignals(): void {
+  refreshesInFlight += 1;
+  if (refreshesInFlight > 1) return;
+  savedListeners = new Map();
+  for (const signal of DEFERRED_SIGNALS) {
+    // rawListeners keeps a `once` listener's wrapper, so it stays `once`.
+    savedListeners.set(signal, process.rawListeners(signal) as NodeJS.SignalsListener[]);
+    process.removeAllListeners(signal);
+    process.on(signal, deferSignal);
+  }
+}
+
+function releaseSignals(force = false): void {
+  if (!force) {
+    refreshesInFlight = Math.max(0, refreshesInFlight - 1);
+    if (refreshesInFlight > 0) return;
+  }
+  refreshesInFlight = 0;
+  if (exitCap) clearTimeout(exitCap);
+  exitCap = undefined;
+  const listeners = savedListeners;
+  savedListeners = undefined;
+  if (!listeners) return;
+  for (const signal of DEFERRED_SIGNALS) {
+    process.removeListener(signal, deferSignal);
+    for (const listener of listeners.get(signal) ?? []) process.on(signal, listener);
+  }
+  const signal = pendingSignal;
+  pendingSignal = undefined;
+  if (!signal) return;
+  if (process.listenerCount(signal) > 0) process.emit(signal, signal);
+  else process.kill(process.pid, signal);
+}
+
+/** Network errors after which the request did not reach the server. */
+const NOT_SENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+/** Network errors after which the request may have reached the server. */
+const MAYBE_SENT_CODES = new Set(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CLOSED", "ETIMEDOUT"]);
+
+/**
+ * Whether a failed token request may have reached the server: it timed out
+ * or was aborted, or the connection broke after it was open. The server may
+ * then have rotated the refresh token already.
+ */
+function mayHaveBeenSent(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const { name, code } = current as { name?: unknown; code?: unknown };
+    if (name === "TimeoutError" || name === "AbortError") return true;
+    if (typeof code === "string") {
+      if (NOT_SENT_CODES.has(code)) return false;
+      if (MAYBE_SENT_CODES.has(code)) return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 async function defaultRefreshGrant(
   current: DeviceAuthRecord,
   env: NodeJS.ProcessEnv,
   fetchFn: typeof fetch = fetch,
+  opts: { timeoutMs?: number; monotonic?: MonotonicClock } = {},
 ): Promise<{
   accessToken: string;
   refreshToken?: string;
@@ -379,24 +779,59 @@ async function defaultRefreshGrant(
   }
   const endpoint = current.tokenEndpoint || `${current.baseUrl.replace(/\/+$/, "")}/oauth/token`;
   assertEvalBaseUrl(endpoint, env);
-  const body = new URLSearchParams({
-    grant_type: "refresh_token",
-    client_id: current.clientId,
-    refresh_token: current.refreshToken,
-  });
-  let response: Response;
-  try {
-    response = await fetchFn(endpoint, {
+  const refreshToken = current.refreshToken;
+  const timeoutMs = opts.timeoutMs ?? REFRESH_TIMEOUT_MS;
+  const mono = opts.monotonic ?? monotonicNow;
+  const send = (ms: number) =>
+    fetchFn(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body,
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: current.clientId,
+        refresh_token: refreshToken,
+      }),
       redirect: "error",
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(ms),
     });
-  } catch (error) {
+  const unreachable = (error: unknown) => {
     const cause = error instanceof Error ? error.message : String(error);
-    throw new DesktopCredentialError("unreachable", `Device token refresh could not reach MindGraph (${cause}).`, { cause: error });
+    return new DesktopCredentialError("unreachable", `Device token refresh could not reach MindGraph (${cause}).`, { cause: error });
+  };
+  // One try: the request and, on success, reading its answer. The timeout
+  // covers both, and the server has rotated the token once it answers, so
+  // losing the body is losing the answer.
+  const attempt = async (ms: number): Promise<{ response: Response; data?: Record<string, unknown> }> => {
+    const response = await send(ms);
+    if (!response.ok) return { response };
+    try {
+      return { response, data: (await response.json()) as Record<string, unknown> };
+    } catch (error) {
+      if (mayHaveBeenSent(error)) throw error;
+      throw new DesktopCredentialError("unreachable", "Token endpoint returned an invalid answer.", { cause: error });
+    }
+  };
+  const started = mono();
+  let answer: Awaited<ReturnType<typeof attempt>>;
+  try {
+    answer = await attempt(timeoutMs);
+  } catch (error) {
+    if (error instanceof DesktopCredentialError) throw error;
+    if (!mayHaveBeenSent(error)) throw unreachable(error);
+    // The server may have rotated the token and its answer was lost. Send the
+    // same refresh token once more, at once: inside the server's rotation
+    // grace it answers with the same pair. Both tries stay within the lock's
+    // stale age, so no waiter takes the lock over meanwhile.
+    const elapsedMs = Number((mono() - started) / MS);
+    const retryMs = Math.min(timeoutMs, Math.max(1_000, LOCK_STALE_AGE_MS - elapsedMs - 1_000));
+    try {
+      answer = await attempt(retryMs);
+    } catch (retryError) {
+      if (retryError instanceof DesktopCredentialError) throw retryError;
+      throw unreachable(retryError);
+    }
   }
+  const { response } = answer;
   if (!response.ok) {
     if (transientTokenStatus(response.status)) {
       throw new DesktopCredentialError(
@@ -404,18 +839,21 @@ async function defaultRefreshGrant(
         `Device token refresh failed (HTTP ${response.status}). MindGraph is unavailable; try again in a moment.`,
       );
     }
-    // invalid_grant (revoked, reused, expired or idle family; inactive grant)
-    // and every other refusal: the stored grant is gone, and only a new
-    // sign-in helps, so getValidDesktopToken latches it.
     const code = await oauthErrorCode(response);
-    throw new DesktopSignInRequiredError(code ?? `http_${response.status}`, `HTTP ${response.status}${code ? ` ${code}` : ""}`);
+    if (!code) {
+      // No OAuth answer (a proxy's error page, a misrouted endpoint): nothing
+      // says the grant is gone, so the same refresh may work later.
+      throw new DesktopCredentialError(
+        "unreachable",
+        `Device token refresh failed (HTTP ${response.status}) without an OAuth answer; try again in a moment.`,
+      );
+    }
+    // invalid_grant (revoked, reused, expired or idle family; inactive grant)
+    // and the other refusals: only a new sign-in helps. getValidDesktopToken
+    // records the ones that prove the grant gone for every process.
+    throw new DesktopSignInRequiredError(code, `HTTP ${response.status} ${code}`);
   }
-  let data: Record<string, unknown>;
-  try {
-    data = (await response.json()) as Record<string, unknown>;
-  } catch (error) {
-    throw new DesktopCredentialError("unreachable", "Token endpoint returned an invalid answer.", { cause: error });
-  }
+  const data = answer.data;
   if (!data || typeof data.access_token !== "string" || !data.access_token) {
     throw new DesktopCredentialError("unreachable", "Token endpoint did not return an access_token.");
   }
@@ -435,23 +873,35 @@ async function defaultRefreshGrant(
  *   lock with double-checked re-read so concurrent processes never race.
  * - Falls back seamlessly to legacy `hooks.json` `apiKey` during migration.
  * - Undefined when there is no credential at all (signed out).
+ * - `refresh: "never"` (hooks and short commands): the stored token while it
+ *   has not expired, otherwise undefined, with no network call and no lock.
+ *   The shell service refreshes ahead of expiry, so this is rarely undefined.
  * - A refresh that fails with the default refresher throws a
  *   `DesktopCredentialError` saying whether only a new sign-in helps
  *   (`needs_sign_in`) or the same record may work in a moment (`unreachable`).
  * - Once the token endpoint refuses the sign-in (`invalid_grant` or another
- *   refusal), throws `DesktopSignInRequiredError` (a `needs_sign_in`
+ *   refusal), and the file re-read under the lock shows no other process
+ *   rotated it, the refusal is recorded in `device-auth.state.json`. Every
+ *   process then throws `DesktopSignInRequiredError` (a `needs_sign_in`
  *   `DesktopCredentialError`) with no network call until `device-auth.json`
  *   changes (see `desktopSignInRequired`).
+ * - SIGTERM, SIGINT and SIGHUP during a refresh wait until it has settled and
+ *   the rotated pair is saved.
  */
 export async function getValidDesktopToken(
   env: NodeJS.ProcessEnv = process.env,
   opts: {
     now?: () => number;
     skewMs?: number;
-    refresh?: TokenRefreshFn;
+    /** `"never"` makes no refresh; a function replaces the token-endpoint call. */
+    refresh?: TokenRefreshFn | "auto" | "never";
     fetchFn?: typeof fetch;
+    /** Monotonic age after which a lock is stale (default `LOCK_STALE_AGE_MS`). */
     staleLockMs?: number;
     lockWaitMs?: number;
+    /** For tests: the token-endpoint timeout and the monotonic clock. */
+    refreshTimeoutMs?: number;
+    monotonic?: MonotonicClock;
   } = {},
 ): Promise<{ token: string; authMode: "device_grant" | "api_key"; baseUrl: string; orgId?: string } | undefined> {
   const now = opts.now ?? (() => Date.now());
@@ -469,65 +919,81 @@ export async function getValidDesktopToken(
     };
   }
 
-  if (current.expiresAt - now() > skewMs) {
-    return {
-      token: current.accessToken,
-      authMode: "device_grant",
-      baseUrl: current.baseUrl,
-      orgId: current.orgId,
-    };
-  }
+  const usable = (record: DeviceAuthRecord) => ({
+    token: record.accessToken,
+    authMode: "device_grant" as const,
+    baseUrl: record.baseUrl,
+    orgId: record.orgId,
+  });
+
+  if (current.expiresAt - now() > skewMs) return usable(current);
+  if (opts.refresh === "never") return current.expiresAt > now() ? usable(current) : undefined;
 
   const latched = desktopSignInRequired(env);
   if (latched) throw new DesktopSignInRequiredError(latched.reason);
 
-  const refreshed = await withTokenLock(
-    env,
-    async () => {
-      // Double-check after acquiring lock: another process may have just rotated it.
-      const file = deviceAuthPath(env);
-      const stamp = fileStamp(file);
-      const latest = loadDeviceAuth(env);
-      if (!latest) {
-        throw new DesktopCredentialError("needs_sign_in", "MindGraph was disconnected while refreshing credentials.");
-      }
-      if (latest.expiresAt - now() > skewMs) {
-        return latest;
-      }
-      // A caller that waited for the lock may find the sign-in refused meanwhile.
-      const refused = desktopSignInRequired(env);
-      if (refused) throw new DesktopSignInRequiredError(refused.reason);
-      let next: Awaited<ReturnType<TokenRefreshFn>>;
-      try {
-        next = opts.refresh
-          ? await opts.refresh(latest)
-          : await defaultRefreshGrant(latest, env, opts.fetchFn);
-      } catch (error) {
-        if (error instanceof DesktopSignInRequiredError && stamp) {
-          signInLatches.set(file, { ...stamp, reason: error.reason, at: now() });
+  const refresher = typeof opts.refresh === "function" ? opts.refresh : undefined;
+  let holding = false;
+  let refreshed: DeviceAuthRecord;
+  try {
+    refreshed = await withTokenLock(
+      env,
+      async () => {
+        const file = deviceAuthPath(env);
+        for (let attempt = 0; ; attempt += 1) {
+          // Double-check after acquiring lock: another process may have just rotated it.
+          const stamp = fileStamp(file);
+          const latest = loadDeviceAuth(env);
+          if (!latest) {
+            throw new DesktopCredentialError("needs_sign_in", "MindGraph was disconnected while refreshing credentials.");
+          }
+          if (latest.expiresAt - now() > skewMs) return latest;
+          // A caller that waited for the lock may find the sign-in refused meanwhile.
+          const refused = desktopSignInRequired(env);
+          if (refused) throw new DesktopSignInRequiredError(refused.reason);
+          if (!holding) {
+            holdSignals();
+            holding = true;
+          }
+          let next: Awaited<ReturnType<TokenRefreshFn>>;
+          try {
+            next = refresher
+              ? await refresher(latest)
+              : await defaultRefreshGrant(latest, env, opts.fetchFn, {
+                  timeoutMs: opts.refreshTimeoutMs,
+                  monotonic: opts.monotonic,
+                });
+          } catch (error) {
+            if (error instanceof DesktopSignInRequiredError) {
+              // Re-read under the lock: a process that took the lock over, or
+              // an older version, may have rotated the file meanwhile, and
+              // its pair is then the one to use.
+              if (attempt === 0 && !sameStamp(stamp, fileStamp(file)) && loadDeviceAuth(env)) continue;
+              if (stamp) persistSignInRequired(env, error.reason, stamp, now());
+            }
+            throw error;
+          }
+          const updated: DeviceAuthRecord = {
+            ...latest,
+            accessToken: next.accessToken,
+            refreshToken: next.refreshToken ?? latest.refreshToken,
+            expiresAt: next.expiresAt,
+            scopes: next.scopes ?? latest.scopes,
+            updatedAt: new Date(now()).toISOString(),
+          };
+          saveDeviceAuth(updated, env);
+          return updated;
         }
-        throw error;
-      }
-      const updated: DeviceAuthRecord = {
-        ...latest,
-        accessToken: next.accessToken,
-        refreshToken: next.refreshToken ?? latest.refreshToken,
-        expiresAt: next.expiresAt,
-        scopes: next.scopes ?? latest.scopes,
-        updatedAt: new Date(now()).toISOString(),
-      };
-      saveDeviceAuth(updated, env);
-      return updated;
-    },
-    { staleMs: opts.staleLockMs, waitMs: opts.lockWaitMs },
-  );
+      },
+      { staleAgeMs: opts.staleLockMs, waitMs: opts.lockWaitMs, monotonic: opts.monotonic },
+    );
+  } finally {
+    // After the rotated pair is saved and the lock released: an exit signal
+    // that arrived meanwhile takes effect now.
+    if (holding) releaseSignals();
+  }
 
-  return {
-    token: refreshed.accessToken,
-    authMode: "device_grant",
-    baseUrl: refreshed.baseUrl,
-    orgId: refreshed.orgId,
-  };
+  return usable(refreshed);
 }
 
 /**

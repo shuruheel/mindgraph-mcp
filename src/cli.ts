@@ -1128,7 +1128,8 @@ async function main(): Promise<void> {
       // MindGraph acts only in a directory the user turned it on for (or
       // recognized via an active desktop device grant). Outside one, the hook
       // checks no key, writes no file and builds no client.
-      const decision = await resolveRuntimeConsent(eventDirectory(input));
+      // Recognition, too, never refreshes the token in a hook.
+      const decision = await resolveRuntimeConsent(eventDirectory(input), { refresh: "never" });
       if (decision.state !== "on") {
         process.stdout.write(`${JSON.stringify(wire(offOutput(input, decision)))}\n`);
         break;
@@ -1138,7 +1139,10 @@ async function main(): Promise<void> {
       const stored = loadHookEnv();
       let creds;
       try {
-        creds = await resolveDesktopCredentials();
+        // A hook never refreshes the token: it runs often and may be killed
+        // at any moment, and the shell service renews the token ahead of
+        // expiry. An expired one fails open (`token-expired`).
+        creds = await resolveDesktopCredentials(process.env, { refresh: "never" });
         // A sign-in that could not be renewed fails open like any refresh failure.
         if (creds.problem) throw new Error(creds.problemDetail || `MindGraph sign-in is not usable (${creds.problem})`);
       } catch (error) {

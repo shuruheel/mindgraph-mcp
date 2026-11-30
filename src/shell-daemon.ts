@@ -10,6 +10,7 @@ import {
   desktopConnectionStatus,
   desktopSignInRequired,
   getValidDesktopToken,
+  loadDeviceAuth,
   type DesktopConnectionStatus,
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
@@ -413,6 +414,8 @@ export interface ShellDaemonOptions {
   now?: () => number;
   /** Where sync problems are reported, one line per distinct problem (default: stderr, the journal). */
   log?: (line: string) => void;
+  /** Renews the browser sign-in when it is due (tests); see `refreshTokenIfDue`. */
+  refreshTokenAhead?: () => Promise<boolean>;
 }
 
 export interface ShellDaemon {
@@ -423,6 +426,14 @@ export interface ShellDaemon {
   syncNow(): Promise<ShellSyncResult>;
   /** Fetch the work feed only when the daemon's cadence says it is due. */
   syncIfDue(): Promise<ShellSyncResult | undefined>;
+  /**
+   * Renew the browser sign-in once it expires within `TOKEN_REFRESH_AHEAD_MS`.
+   * Hooks never refresh, so they rely on this. The caller asks on a short
+   * tick: the check compares the wall clock with the token's expiry, so it
+   * also catches up within one tick after a resume from suspend. True when a
+   * refresh ran and succeeded.
+   */
+  refreshTokenIfDue(): Promise<boolean>;
   clearOnDisconnect(): void;
   getState(): ShellDaemonState;
 }
@@ -1215,6 +1226,21 @@ async function removeStaleSocket(sockPath: string): Promise<void> {
   throw new Error(`Cannot bind Unix socket at non-socket path ${sockPath}`);
 }
 
+/** The daemon renews the browser sign-in this long before it expires. */
+export const TOKEN_REFRESH_AHEAD_MS = 10 * 60_000;
+/** After a failed renewal, wait at most this long before the next try. */
+const TOKEN_RETRY_MAX_MS = 2 * 60_000;
+
+/** Renew the stored browser sign-in when it expires within `TOKEN_REFRESH_AHEAD_MS`. */
+async function defaultRefreshTokenAhead(env: NodeJS.ProcessEnv, now: () => number): Promise<boolean> {
+  const record = loadDeviceAuth(env);
+  if (!record || record.expiresAt - now() > TOKEN_REFRESH_AHEAD_MS) return false;
+  // A refused sign-in makes no network call until a new sign-in.
+  if (desktopSignInRequired(env)) return false;
+  await getValidDesktopToken(env, { now, skewMs: TOKEN_REFRESH_AHEAD_MS });
+  return true;
+}
+
 export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const env = opts.env ?? process.env;
   const sockPath = opts.socketPath ?? shellSocketPath(env);
@@ -1260,6 +1286,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const readConnectionStatus =
     opts.getConnectionStatus ?? (() => desktopConnectionStatus(env));
   const pollIntervalMs = opts.pollIntervalMs ?? 0;
+  const refreshTokenAhead = opts.refreshTokenAhead ?? (() => defaultRefreshTokenAhead(env, now));
+  const tokenRenewal = { inFlight: false, failures: 0, retryAt: 0 };
 
   let server: net.Server | undefined;
   const activeSockets = new Set<net.Socket>();
@@ -2481,6 +2509,25 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     fs.rmSync(sockPath, { force: true });
   }
 
+  async function refreshTokenIfDue(): Promise<boolean> {
+    if (disconnected || tokenRenewal.inFlight || now() < tokenRenewal.retryAt) return false;
+    tokenRenewal.inFlight = true;
+    try {
+      const refreshed = await refreshTokenAhead();
+      tokenRenewal.failures = 0;
+      tokenRenewal.retryAt = 0;
+      logged.delete("token");
+      return refreshed;
+    } catch (error) {
+      tokenRenewal.failures += 1;
+      tokenRenewal.retryAt = now() + Math.min(shellBackoffMs(tokenRenewal.failures), TOKEN_RETRY_MAX_MS);
+      note("token", `Could not renew the sign-in ahead of expiry: ${errorText(error)}`);
+      return false;
+    } finally {
+      tokenRenewal.inFlight = false;
+    }
+  }
+
   function getState(): ShellDaemonState {
     const status = currentConnection();
     return {
@@ -2502,6 +2549,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     stop,
     syncNow,
     syncIfDue,
+    refreshTokenIfDue,
     clearOnDisconnect,
     getState,
   };

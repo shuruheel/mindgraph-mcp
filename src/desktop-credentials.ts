@@ -1,6 +1,7 @@
 import { isLoopbackUrl } from "./eval-guard.js";
 import {
   DesktopCredentialError,
+  desktopSignInRequired,
   getValidDesktopToken,
   loadDeviceAuth,
   type DesktopCredentialProblem,
@@ -16,6 +17,10 @@ export interface DesktopCredentials {
   orgId?: string;
   agentId: string;
   source: "device_grant" | "api_key" | "loopback" | "none";
+  /** For a device grant: the grant and account it was issued for. These, not
+   * the rotating token, say whether the connection changed. */
+  grantId?: string;
+  accountId?: string;
   /**
    * Set when the stored sign-in could not be refreshed: `needs_sign_in`
    * (refused; only a new sign-in helps) or `unreachable` (try again later).
@@ -46,6 +51,8 @@ export function resolveDesktopCredentialsSync(
       orgId: device.orgId ?? stored.orgId,
       agentId,
       source: "device_grant",
+      ...(device.grantId ? { grantId: device.grantId } : {}),
+      ...(device.accountId ? { accountId: device.accountId } : {}),
     };
   }
   const baseUrl = stored.baseUrl || DEFAULT_CLOUD_API;
@@ -82,10 +89,13 @@ export function resolveDesktopCredentialsSync(
  * A refresh that fails does not throw: the stored record comes back with
  * `problem` set, so a caller can offer a new sign-in, or fail open, instead
  * of stopping. Any other error (a refused `MINDGRAPH_HOME`) still throws.
+ *
+ * `refresh: "never"` (hooks): no refresh and no network call. An expired
+ * token comes back with `problem` set and a `token-expired` detail.
  */
 export async function resolveDesktopCredentials(
   env: NodeJS.ProcessEnv = process.env,
-  opts: { refresh?: TokenRefreshFn; now?: () => number; fetchFn?: typeof fetch } = {},
+  opts: { refresh?: TokenRefreshFn | "auto" | "never"; now?: () => number; fetchFn?: typeof fetch } = {},
 ): Promise<DesktopCredentials> {
   const dir = mindgraphConfigDir(env).dir;
   const stored = loadHookEnv(dir);
@@ -101,11 +111,22 @@ export async function resolveDesktopCredentials(
     }
     if (valid) {
       return {
+        ...resolveDesktopCredentialsSync(env),
         baseUrl: valid.baseUrl,
         apiKey: valid.token,
         orgId: valid.orgId ?? stored.orgId,
         agentId,
         source: valid.authMode,
+      };
+    }
+    if (opts.refresh === "never") {
+      const refused = desktopSignInRequired(env);
+      return {
+        ...resolveDesktopCredentialsSync(env),
+        problem: refused ? "needs_sign_in" : "unreachable",
+        problemDetail: refused
+          ? `MindGraph refused the stored sign-in (${refused.reason}).`
+          : "token-expired: the stored MindGraph token has expired; the MindGraph service renews it.",
       };
     }
     return {

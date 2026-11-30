@@ -1,4 +1,4 @@
-import { DesktopCredentialError, getValidDesktopToken } from "./device-auth.js";
+import { DesktopCredentialError, getValidDesktopToken, normalizeBaseUrl } from "./device-auth.js";
 import { signInRefusal, type SignInRefusalPayload, type SignInState } from "./sign-in-refusal.js";
 
 /**
@@ -49,10 +49,6 @@ function stateOf(error: unknown): SignInState | undefined {
   return undefined;
 }
 
-function trimSlashes(url: string): string {
-  return url.replace(/\/+$/, "");
-}
-
 export interface DesktopSessionAuth {
   /** A usable bearer for this session's server, refreshed when needed.
    * Throws a `DesktopCredentialError` (signed out, refused, unreachable) or
@@ -77,7 +73,8 @@ export function createDesktopSessionAuth(options: {
   log?: (line: string) => void;
 }): DesktopSessionAuth {
   const env = options.env ?? process.env;
-  const base = trimSlashes(options.baseUrl);
+  const base = options.baseUrl.replace(/\/+$/, "");
+  const server = normalizeBaseUrl(options.baseUrl);
   const budgetMs = options.budgetMs ?? CREDENTIAL_CHECK_BUDGET_MS;
   const inner = options.fetchFn ?? globalThis.fetch.bind(globalThis);
   const log = options.log ?? ((line: string) => console.error(line));
@@ -95,9 +92,14 @@ export function createDesktopSessionAuth(options: {
 
   const credential = async (): Promise<{ token: string; orgId?: string }> => {
     const valid = await getValidDesktopToken(env, { fetchFn: inner });
-    if (!valid) throw new DesktopCredentialError("needs_sign_in", "MindGraph is signed out on this desktop.");
+    // Only the browser sign-in is substituted. A hooks.json API key is never
+    // put on this session's requests: it may be for another server or
+    // account, and this session was started for the sign-in.
+    if (!valid || valid.authMode !== "device_grant") {
+      throw new DesktopCredentialError("needs_sign_in", "MindGraph is signed out on this desktop.");
+    }
     // Never send one server's token to another.
-    if (trimSlashes(valid.baseUrl) !== base) {
+    if (normalizeBaseUrl(valid.baseUrl) !== server) {
       throw new ConnectionChangedError(`The stored connection is for ${valid.baseUrl}, not ${base}.`);
     }
     return { token: valid.token, ...(valid.orgId ? { orgId: valid.orgId } : {}) };

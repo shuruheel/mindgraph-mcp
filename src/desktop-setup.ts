@@ -13,8 +13,15 @@ import { repositoryIdentityKey } from "./codegraph.js";
 import { consentFor, loadConsentStore, writeConsent, type PinnedRepository } from "./consent.js";
 import { displayPath, runOn, type ConsentIo } from "./consent-cli.js";
 import { nodeGit, planConsent, printable, remoteRepositoryId } from "./consent-plan.js";
-import { clearDeviceAuth, saveDeviceAuth, type DesktopCredentialProblem, type DeviceAuthRecord } from "./device-auth.js";
-import { resolveDesktopCredentialsSync } from "./desktop-credentials.js";
+import {
+  clearDeviceAuth,
+  getValidDesktopToken,
+  normalizeBaseUrl,
+  saveDeviceAuth,
+  type DesktopCredentialProblem,
+  type DeviceAuthRecord,
+} from "./device-auth.js";
+import { resolveDesktopCredentialsSync, type DesktopCredentials } from "./desktop-credentials.js";
 import { assertEvalBaseUrl, isLoopbackUrl } from "./eval-guard.js";
 import { mindgraphConfigDir, saveHookEnv, updateHookConfig } from "./hook-env.js";
 import { ensureSpaceForAnchor, repositoryLabel, RepositorySpaceUnavailable, repositorySpaceUnavailableText } from "./repository-space.js";
@@ -46,23 +53,109 @@ export function humanSetup(io: DesktopIo): void {
   if (!check.ok) throw new Error("Open MindGraph from the Omarchy menu to approve desktop setup.");
 }
 
-export function connection(io: DesktopIo) {
-  const creds = resolveDesktopCredentialsSync(io.env);
-  return { baseUrl: creds.baseUrl, apiKey: creds.apiKey, orgId: creds.orgId, agentId: creds.agentId };
+/**
+ * Where a desktop dialog sends its requests. `apiKey` is the bearer when the
+ * connection was read; for a device grant it rotates, so `token`, when set,
+ * gives the current one for each request.
+ */
+export interface Connection {
+  baseUrl: string;
+  apiKey?: string;
+  orgId?: string;
+  agentId: string;
+  source?: DesktopCredentials["source"];
+  grantId?: string;
+  accountId?: string;
+  /** The current bearer, read (and refreshed) for each request. */
+  token?: () => Promise<string>;
 }
-export type Connection = ReturnType<typeof connection>;
 
+export function connection(io: DesktopIo): Connection {
+  const creds = resolveDesktopCredentialsSync(io.env);
+  return {
+    baseUrl: creds.baseUrl,
+    apiKey: creds.apiKey,
+    orgId: creds.orgId,
+    agentId: creds.agentId,
+    source: creds.source,
+    ...(creds.grantId ? { grantId: creds.grantId } : {}),
+    ...(creds.accountId ? { accountId: creds.accountId } : {}),
+  };
+}
+
+/** The connection as resolved credentials describe it. */
+export function connectionFrom(creds: DesktopCredentials): Connection {
+  return {
+    baseUrl: creds.baseUrl,
+    apiKey: creds.apiKey,
+    orgId: creds.orgId,
+    agentId: creds.agentId,
+    source: creds.source,
+    ...(creds.grantId ? { grantId: creds.grantId } : {}),
+    ...(creds.accountId ? { accountId: creds.accountId } : {}),
+  };
+}
+
+const CONNECTION_CHANGED = "Connection settings changed. Reopen MindGraph to confirm the destination.";
+
+/**
+ * Whether the stored connection is still the one this dialog started with:
+ * the server, organization, agent, credential source and, for a browser
+ * sign-in, its grant and account. The rotating access token is not compared,
+ * so a refresh during a dialog is not a change. An API key does not rotate,
+ * so for a key a different key is a different connection.
+ */
 export function checkConnection(io: DesktopIo, expected: Connection): void {
   const active = connection(io);
-  if (active.baseUrl !== expected.baseUrl || (active.apiKey || "") !== (expected.apiKey || "") ||
-      (active.orgId || "") !== (expected.orgId || "") || active.agentId !== expected.agentId) {
-    throw new Error("Connection settings changed. Reopen MindGraph to confirm the destination.");
+  const same = (a: string | undefined, b: string | undefined) => (a || "") === (b || "");
+  const source = (c: Connection) => c.source ?? (c.apiKey ? "api_key" : "none");
+  let changed = normalizeBaseUrl(active.baseUrl) !== normalizeBaseUrl(expected.baseUrl) ||
+    !same(active.orgId, expected.orgId) || active.agentId !== expected.agentId ||
+    (expected.source !== undefined && source(active) !== source(expected));
+  if (!changed && source(active) === "device_grant") {
+    // Compared when both sides know them: an older sign-in may lack them.
+    if (active.grantId && expected.grantId && active.grantId !== expected.grantId) changed = true;
+    if (active.accountId && expected.accountId && active.accountId !== expected.accountId) changed = true;
+  } else if (!changed && source(active) === "api_key") {
+    changed = !same(active.apiKey, expected.apiKey);
   }
+  if (changed) throw new Error(CONNECTION_CHANGED);
+}
+
+/**
+ * A per-request bearer for a dialog on the stored browser sign-in, so a
+ * dialog left open past the token's hour keeps working. It refuses once the
+ * stored sign-in is for another server or no longer a browser sign-in.
+ */
+export function liveDesktopToken(c: Connection, env: NodeJS.ProcessEnv = process.env): () => Promise<string> {
+  return async () => {
+    const valid = await getValidDesktopToken(env);
+    if (!valid || valid.authMode !== "device_grant" || normalizeBaseUrl(valid.baseUrl) !== normalizeBaseUrl(c.baseUrl)) {
+      throw new Error(CONNECTION_CHANGED);
+    }
+    return valid.token;
+  };
+}
+
+/** `c` with a per-request bearer when it is a browser sign-in. */
+export function withLiveToken(c: Connection, env: NodeJS.ProcessEnv = process.env): Connection {
+  return c.source === "device_grant" ? { ...c, token: liveDesktopToken(c, env) } : c;
 }
 
 export function graphClient(c: Connection, env = process.env): MindGraph {
   assertEvalBaseUrl(c.baseUrl, env);
-  return new MindGraph({ ...c, maxRetries: 0, timeoutMs: 15000 });
+  const { token, source: _source, grantId: _grantId, accountId: _accountId, ...config } = c;
+  const client = new MindGraph({ ...config, maxRetries: 0, timeoutMs: 15000 });
+  if (!token) return client;
+  // Every SDK call goes through its `request` helper, which copies `headers`
+  // onto the request: set the current bearer there first.
+  const sdk = client as unknown as { headers: Record<string, string>; request: (...args: unknown[]) => Promise<unknown> };
+  const request = sdk.request.bind(client);
+  sdk.request = async (...args: unknown[]) => {
+    sdk.headers.Authorization = `Bearer ${await token()}`;
+    return request(...args);
+  };
+  return client;
 }
 
 function safeUrl(raw: string): string {
@@ -71,6 +164,20 @@ function safeUrl(raw: string): string {
     throw new Error("Use an HTTPS server URL, or HTTP on loopback, with credentials entered separately.");
   }
   return url.href.replace(/\/+$/, "");
+}
+
+/**
+ * Whether `next` names another server, organization or account than
+ * `saved`. A browser sign-in's account is its account id; an API key stands
+ * for its own account. A new token for the same account is not a move.
+ */
+export function connectionMoved(saved: Connection, next: Connection): boolean {
+  if (normalizeBaseUrl(saved.baseUrl) !== normalizeBaseUrl(next.baseUrl)) return true;
+  if ((saved.orgId || "") !== (next.orgId || "")) return true;
+  if (saved.source === "device_grant" && next.source === "device_grant") {
+    return Boolean(saved.accountId && next.accountId && saved.accountId !== next.accountId);
+  }
+  return (saved.apiKey || "") !== (next.apiKey || "");
 }
 
 /** What `setupConnection` says first when the saved sign-in could not be renewed. */
@@ -107,11 +214,15 @@ export async function setupConnection(
       apiBaseUrl,
       env: io.env,
     });
+    const { grantId: _grantId, accountId: _accountId, token: _token, ...rest } = saved;
     next = {
-      ...saved,
+      ...rest,
       baseUrl: assertEvalBaseUrl(deviceRecord.baseUrl, io.env),
       orgId: deviceRecord.orgId,
       apiKey: deviceRecord.accessToken,
+      source: "device_grant",
+      ...(deviceRecord.grantId ? { grantId: deviceRecord.grantId } : {}),
+      ...(deviceRecord.accountId ? { accountId: deviceRecord.accountId } : {}),
     };
   } else if (choice === "Connect to a custom server") {
     const url = (await io.ask("Server URL (Enter to close): ")).trim();
@@ -121,17 +232,20 @@ export async function setupConnection(
     const apiKey = await io.secret(isLoopbackUrl(baseUrl) ? "API key (optional on loopback): " : "API key: ");
     if (!apiKey && !isLoopbackUrl(baseUrl)) return;
     const orgId = (await io.ask("Organization ID (Enter for the key's organization): ")).trim();
-    next = { ...saved, baseUrl, apiKey, orgId: orgId || undefined };
+    const { grantId: _grantId, accountId: _accountId, token: _token, ...rest } = saved;
+    next = { ...rest, baseUrl, apiKey, orgId: orgId || undefined, source: apiKey ? "api_key" : "loopback" };
   }
   // This is a grant-filtered authenticated read, including for keys with limited access.
   await spacePage(graphClient(next, io.env), 0, 1);
   if (choice !== "Use saved MindGraph connection") {
-    // Signing in again always brings a new token; only another server or
-    // organization changes where the enabled checkouts' memory goes.
-    const keyChanged = !opts.signInAgain && saved.apiKey !== next.apiKey;
-    if (reusable && (saved.baseUrl !== next.baseUrl || saved.orgId !== next.orgId || keyChanged)
-        && loadConsentStore(io.env).store?.roots.length) {
-      if ((await io.ask("Use the new connection for ALL previously enabled checkouts on this machine? [y/N] ")).trim().toLowerCase() !== "y") return;
+    // Signing in again always brings a new token, which is not a change;
+    // only another server, organization or account changes where the
+    // enabled checkouts' memory goes.
+    if (reusable && connectionMoved(saved, next) && loadConsentStore(io.env).store?.roots.length) {
+      // N keeps the enabled checkouts as they are, and the sign-in goes on.
+      if ((await io.ask("Use the new connection for ALL previously enabled checkouts on this machine? [y/N] ")).trim().toLowerCase() !== "y") {
+        io.out("The previously enabled checkouts keep their Space links; their memory now goes to this connection.");
+      }
     }
     checkConnection(io, saved);
     const dir = mindgraphConfigDir(io.env).dir;
@@ -188,9 +302,10 @@ export async function projectIdentity(client: MindGraph, root: string, repoId: s
   return identity.uid;
 }
 
-export async function owningSpace(c: Pick<Connection, "baseUrl" | "apiKey" | "orgId">, uid: string, fetchImpl: typeof fetch = fetch): Promise<string | undefined> {
+export async function owningSpace(c: Pick<Connection, "baseUrl" | "apiKey" | "orgId" | "token">, uid: string, fetchImpl: typeof fetch = fetch): Promise<string | undefined> {
   const headers = new Headers();
-  if (c.apiKey) headers.set("Authorization", "Bearer " + c.apiKey);
+  const bearer = c.token ? await c.token() : c.apiKey;
+  if (bearer) headers.set("Authorization", "Bearer " + bearer);
   if (c.orgId) headers.set("X-MindGraph-Org", c.orgId);
   const response = await fetchImpl(`${c.baseUrl.replace(/\/+$/, "")}/node/${encodeURIComponent(uid)}/provenance`, {
     headers, redirect: "error", signal: AbortSignal.timeout(15000),

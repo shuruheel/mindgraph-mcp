@@ -299,7 +299,7 @@ describe.runIf(built(CLI))("desktop-agent with no usable sign-in", () => {
     expect(s.fake.requests.every((r) => r.status === 200 && r.credential === "device"), stderr()).toBe(true);
   }, 60_000);
 
-  it("a hook in a linked repository fails open on a refused sign-in, records why, and sends nothing with the dead token", async () => {
+  it("a hook in a linked repository fails open on an expired token without refreshing it, records why, and sends nothing", async () => {
     const s = await setup();
     const file = path.join(s.store, "hooks.json");
     const hooks = JSON.parse(fs.readFileSync(file, "utf8")) as { consent: { roots: unknown[] } };
@@ -325,10 +325,12 @@ describe.runIf(built(CLI))("desktop-agent with no usable sign-in", () => {
     });
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout.trim()).toBe("{}");
-    expect(result.stderr).toMatch(/mindgraph-hook: .*HTTP 400 invalid_grant/);
+    // A hook never refreshes: the shell service renews the token ahead of
+    // expiry, and a hook may be killed mid-refresh.
+    expect(result.stderr).toMatch(/mindgraph-hook: token-expired/);
     const health = JSON.parse(fs.readFileSync(path.join(s.store, "runtime", "hook-health.json"), "utf8")) as Record<string, unknown>;
     expect(health).toMatchObject({ harness: "claude-code", consecutiveFailures: 1 });
-    expect(String(health.lastError)).toContain("invalid_grant");
-    expect(s.fake.requests.map((r) => [r.path, r.code])).toEqual([["/oauth/token", "invalid_grant"]]);
+    expect(String(health.lastError)).toContain("token-expired");
+    expect(s.fake.requests).toEqual([]);
   }, 60_000);
 });
