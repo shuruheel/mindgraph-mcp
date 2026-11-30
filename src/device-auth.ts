@@ -69,23 +69,67 @@ export type TokenRefreshFn = (
   scopes?: string[];
 }>;
 
+/**
+ * Why a stored desktop sign-in cannot be used right now.
+ * - `needs_sign_in`: MindGraph refused the grant (`invalid_grant`, a revoked
+ *   or reused refresh token, an unknown client), the record has no refresh
+ *   token, or it was removed. Only a new sign-in helps.
+ * - `unreachable`: a network error, a timeout, a 5xx or 429 from the token
+ *   endpoint, or another process still holding the refresh lock. The same
+ *   record may work in a moment, so nobody is asked to sign in.
+ */
+export type DesktopCredentialProblem = "needs_sign_in" | "unreachable";
+
+export class DesktopCredentialError extends Error {
+  readonly code: DesktopCredentialProblem;
+  readonly retriable: boolean;
+  constructor(code: DesktopCredentialProblem, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "DesktopCredentialError";
+    this.code = code;
+    this.retriable = code === "unreachable";
+  }
+}
+
+/** The class of a credential failure, or undefined for any other error. */
+export function desktopCredentialProblem(error: unknown): DesktopCredentialProblem | undefined {
+  return error instanceof DesktopCredentialError ? error.code : undefined;
+}
+
+/** Statuses after which the same refresh may succeed unchanged. */
+function transientTokenStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
+/** The OAuth `error` of a token-endpoint answer, when it is a plain code. */
+async function oauthErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const body = (await response.json()) as unknown;
+    const error = body && typeof body === "object" ? (body as Record<string, unknown>).error : undefined;
+    return typeof error === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(error) ? error : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** What the person does when the stored browser sign-in no longer works. */
 export const SIGN_IN_AGAIN_TEXT =
   "Sign in again: open MindGraph in the app launcher, or run /usr/bin/mindgraph-mcp desktop welcome.";
 
 /**
  * The stored browser sign-in can no longer be refreshed: the token endpoint
- * refused it (`invalid_grant`), or it has no refresh token. Only a new sign-in,
- * which rewrites `device-auth.json`, helps.
+ * refused it (`invalid_grant` or another refusal), or it has no refresh token.
+ * Only a new sign-in,
+ * which rewrites `device-auth.json`, helps. It is the `needs_sign_in`
+ * `DesktopCredentialError` that `getValidDesktopToken` latches.
  */
-export class DesktopSignInRequiredError extends Error {
-  readonly code = "needs_sign_in";
-
+export class DesktopSignInRequiredError extends DesktopCredentialError {
   constructor(
     readonly reason: string,
     detail?: string,
   ) {
     super(
+      "needs_sign_in",
       `MindGraph's sign-in on this computer is no longer valid (${detail ?? reason}). ${SIGN_IN_AGAIN_TEXT}`,
     );
     this.name = "DesktopSignInRequiredError";
@@ -301,7 +345,8 @@ async function withTokenLock<T>(
         continue;
       }
       if (Date.now() >= deadline) {
-        throw new Error("Timed out waiting for MindGraph token refresh lock.");
+        // Another process is still refreshing: its answer may arrive in a moment.
+        throw new DesktopCredentialError("unreachable", "Timed out waiting for MindGraph token refresh lock.");
       }
       await sleep(25);
     }
@@ -339,27 +384,40 @@ async function defaultRefreshGrant(
     client_id: current.clientId,
     refresh_token: current.refreshToken,
   });
-  const response = await fetchFn(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-    redirect: "error",
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!response.ok) {
-    const failure = (await response.json().catch(() => undefined)) as unknown;
-    const code =
-      failure && typeof failure === "object" && typeof (failure as { error?: unknown }).error === "string"
-        ? (failure as { error: string }).error
-        : undefined;
-    if (code === "invalid_grant") {
-      throw new DesktopSignInRequiredError("invalid_grant", `HTTP ${response.status} invalid_grant`);
-    }
-    throw new Error(`Device token refresh failed (HTTP ${response.status}). Reconnect MindGraph.`);
+  let response: Response;
+  try {
+    response = await fetchFn(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (error) {
+    const cause = error instanceof Error ? error.message : String(error);
+    throw new DesktopCredentialError("unreachable", `Device token refresh could not reach MindGraph (${cause}).`, { cause: error });
   }
-  const data = (await response.json()) as Record<string, unknown>;
-  if (typeof data.access_token !== "string" || !data.access_token) {
-    throw new Error("Token endpoint did not return an access_token.");
+  if (!response.ok) {
+    if (transientTokenStatus(response.status)) {
+      throw new DesktopCredentialError(
+        "unreachable",
+        `Device token refresh failed (HTTP ${response.status}). MindGraph is unavailable; try again in a moment.`,
+      );
+    }
+    // invalid_grant (revoked, reused, expired or idle family; inactive grant)
+    // and every other refusal: the stored grant is gone, and only a new
+    // sign-in helps, so getValidDesktopToken latches it.
+    const code = await oauthErrorCode(response);
+    throw new DesktopSignInRequiredError(code ?? `http_${response.status}`, `HTTP ${response.status}${code ? ` ${code}` : ""}`);
+  }
+  let data: Record<string, unknown>;
+  try {
+    data = (await response.json()) as Record<string, unknown>;
+  } catch (error) {
+    throw new DesktopCredentialError("unreachable", "Token endpoint returned an invalid answer.", { cause: error });
+  }
+  if (!data || typeof data.access_token !== "string" || !data.access_token) {
+    throw new DesktopCredentialError("unreachable", "Token endpoint did not return an access_token.");
   }
   const expiresIn = typeof data.expires_in === "number" && Number.isFinite(data.expires_in) ? data.expires_in : 3600;
   return {
@@ -376,9 +434,14 @@ async function defaultRefreshGrant(
  * - Uses `device-auth.json` when present, refreshing under an exclusive file
  *   lock with double-checked re-read so concurrent processes never race.
  * - Falls back seamlessly to legacy `hooks.json` `apiKey` during migration.
- * - Once the token endpoint refuses the sign-in (`invalid_grant`), throws
- *   `DesktopSignInRequiredError` with no network call until
- *   `device-auth.json` changes (see `desktopSignInRequired`).
+ * - Undefined when there is no credential at all (signed out).
+ * - A refresh that fails with the default refresher throws a
+ *   `DesktopCredentialError` saying whether only a new sign-in helps
+ *   (`needs_sign_in`) or the same record may work in a moment (`unreachable`).
+ * - Once the token endpoint refuses the sign-in (`invalid_grant` or another
+ *   refusal), throws `DesktopSignInRequiredError` (a `needs_sign_in`
+ *   `DesktopCredentialError`) with no network call until `device-auth.json`
+ *   changes (see `desktopSignInRequired`).
  */
 export async function getValidDesktopToken(
   env: NodeJS.ProcessEnv = process.env,
@@ -388,6 +451,7 @@ export async function getValidDesktopToken(
     refresh?: TokenRefreshFn;
     fetchFn?: typeof fetch;
     staleLockMs?: number;
+    lockWaitMs?: number;
   } = {},
 ): Promise<{ token: string; authMode: "device_grant" | "api_key"; baseUrl: string; orgId?: string } | undefined> {
   const now = opts.now ?? (() => Date.now());
@@ -425,7 +489,7 @@ export async function getValidDesktopToken(
       const stamp = fileStamp(file);
       const latest = loadDeviceAuth(env);
       if (!latest) {
-        throw new Error("MindGraph was disconnected while refreshing credentials.");
+        throw new DesktopCredentialError("needs_sign_in", "MindGraph was disconnected while refreshing credentials.");
       }
       if (latest.expiresAt - now() > skewMs) {
         return latest;
@@ -455,7 +519,7 @@ export async function getValidDesktopToken(
       saveDeviceAuth(updated, env);
       return updated;
     },
-    { staleMs: opts.staleLockMs },
+    { staleMs: opts.staleLockMs, waitMs: opts.lockWaitMs },
   );
 
   return {

@@ -512,12 +512,13 @@ async function privateFolders(io: DesktopIo): Promise<void> {
 // automatic recognition. No project or Space is chosen here.
 async function welcome(io: DesktopIo): Promise<void> {
   humanSetup(io);
+  // A sign-in that could not be renewed leads into a new one, not an error.
   const resolved = await resolveDesktopCredentials(io.env);
   let saved = { baseUrl: resolved.baseUrl, apiKey: resolved.apiKey, orgId: resolved.orgId, agentId: resolved.agentId };
-  if (saved.apiKey || isLoopbackUrl(saved.baseUrl)) {
+  if (!resolved.problem && (saved.apiKey || isLoopbackUrl(saved.baseUrl))) {
     io.out(printable(`Connected to ${new URL(saved.baseUrl).host}.`));
   } else {
-    const next = await setupConnection(io, saved);
+    const next = await setupConnection(io, saved, resolved.problem ? { signInAgain: resolved.problem } : {});
     if (!next) return;
     saved = next;
   }
@@ -697,8 +698,10 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     agentId: resolvedCreds.agentId,
   };
   const firstRun = (!projects.length && !hadDeviceAuth) || (!saved.apiKey && !isLoopbackUrl(saved.baseUrl));
-  if (firstRun || action === "setup") {
-    const next = await setupConnection(io, saved);
+  // A sign-in that could not be renewed: every menu action first offers a
+  // new one instead of stopping with the refresh error.
+  if (resolvedCreds.problem || firstRun || action === "setup") {
+    const next = await setupConnection(io, saved, resolvedCreds.problem ? { signInAgain: resolvedCreds.problem } : {});
     if (!next) return;
     saved = next;
   }

@@ -1,7 +1,6 @@
 import { resolveRuntimeConsent } from "./checkout-recognition.js";
 import { installBoundAgentFetch } from "./agent-identity.js";
-import { resolveDesktopCredentials } from "./desktop-credentials.js";
-import { loadDeviceAuth } from "./device-auth.js";
+import { resolveDesktopCredentials, resolveDesktopCredentialsSync } from "./desktop-credentials.js";
 import { sessionConsent } from "./session-consent.js";
 import { browserSignIn } from "./browser-connect.js";
 import * as fs from "fs";
@@ -21,7 +20,7 @@ import {
   saveHookEnv,
   stableAgentId,
 } from "./hook-env.js";
-import { loadConsentStore, eventDirectory } from "./consent.js";
+import { eventDirectory } from "./consent.js";
 import {
   consentStatusLines,
   hookConfigFailure,
@@ -1111,6 +1110,8 @@ async function main(): Promise<void> {
       let creds;
       try {
         creds = await resolveDesktopCredentials();
+        // A sign-in that could not be renewed fails open like any refresh failure.
+        if (creds.problem) throw new Error(creds.problemDetail || `MindGraph sign-in is not usable (${creds.problem})`);
       } catch (error) {
         const message = (error as Error)?.message || "credential refresh failed";
         recordHookHealth(hookHarness, message);
@@ -1326,40 +1327,58 @@ async function main(): Promise<void> {
     case "desktop-agent": {
       if (positionals.length !== 1 || !DESKTOP_HARNESSES.includes(positionals[0])) throw new Error("Choose a supported desktop coding harness.");
       exitOnEvalRefusal(evalHomeRefusal());
-      if (!loadDeviceAuth() && loadConsentStore().status !== "ok") throw new Error("Connect your desktop to MindGraph from the Omarchy menu first.");
-      const creds = await resolveDesktopCredentials();
-      const url = creds.baseUrl;
+      // The stored sign-in, not refreshed: neither a refused refresh nor an
+      // unreachable Cloud may stop the server, or the app shows a failed
+      // server and the model no explanation. The server refreshes per
+      // request, and signed out it answers every tool with how to sign in.
+      const creds = resolveDesktopCredentialsSync();
+      const signedOut = creds.source === "none";
+      // Signed out, it waits for the sign-in `desktop welcome` makes, at the
+      // Cloud that sign-in uses, and picks it up without a restart.
+      const url = signedOut && !loadHookEnv().baseUrl ? process.env.MINDGRAPH_API_URL || creds.baseUrl : creds.baseUrl;
       exitOnEvalRefusal(evalBaseUrlRefusal(url));
       process.env.MINDGRAPH_BASE_URL = url;
       process.env.MINDGRAPH_API_KEY = creds.apiKey || "";
-      process.env.MINDGRAPH_DESKTOP_AUTH = creds.source === "device_grant" ? "1" : "";
+      process.env.MINDGRAPH_DESKTOP_AUTH = creds.source === "device_grant" || signedOut ? "1" : "";
       process.env.MINDGRAPH_PROFILE = "coding";
       process.env.MINDGRAPH_HARNESS = positionals[0];
       process.env.MINDGRAPH_AGENT_ID = creds.agentId;
       if (creds.orgId) process.env.MINDGRAPH_ORG_ID = creds.orgId;
       else delete process.env.MINDGRAPH_ORG_ID;
-      // Link this checkout before the server reads consent. Any failure
-      // leaves the session as it would have been: off here.
-      try {
-        const { autoLinkCheckout, createGraphRemoteResolver } = await import("./auto-link.js");
-        const { graphClient } = await import("./desktop-setup.js");
-        const linkTo = { baseUrl: url, apiKey: creds.apiKey, orgId: creds.orgId, agentId: creds.agentId };
-        const result = await autoLinkCheckout(process.cwd(), {
-          version: __PACKAGE_VERSION__,
-          resolverFor: (root) => createGraphRemoteResolver({
-            client: graphClient(linkTo), connection: linkTo, root,
-            canCreateSpace: creds.source !== "device_grant",
-          }),
-        });
-        if (result.linked) {
-          console.error(`[mindgraph-mcp] linked ${result.repoId} to ${result.spaceUid}${result.provisioned ? " (new Space)" : ""}`);
-        } else if (result.reason === "lookup_failed" || result.reason === "store_write_failed") {
-          console.error(`[mindgraph-mcp] automatic link skipped (${result.reason}): ${result.detail ?? ""}`);
+      // Link this checkout to its Space. Any failure leaves the session as it
+      // would have been: off here, or recognized at runtime.
+      const linkCheckout = async (timeoutMs?: number) => {
+        try {
+          const { autoLinkCheckout, createGraphRemoteResolver } = await import("./auto-link.js");
+          const { graphClient } = await import("./desktop-setup.js");
+          const linkTo = { baseUrl: url, apiKey: creds.apiKey, orgId: creds.orgId, agentId: creds.agentId };
+          const result = await autoLinkCheckout(process.cwd(), {
+            version: __PACKAGE_VERSION__,
+            ...(timeoutMs ? { timeoutMs } : {}),
+            resolverFor: (root) => createGraphRemoteResolver({
+              client: graphClient(linkTo), connection: linkTo, root,
+              canCreateSpace: creds.source !== "device_grant",
+            }),
+          });
+          if (result.linked) {
+            console.error(`[mindgraph-mcp] linked ${result.repoId} to ${result.spaceUid}${result.provisioned ? " (new Space)" : ""}`);
+          } else if (result.reason === "lookup_failed" || result.reason === "store_write_failed") {
+            console.error(`[mindgraph-mcp] automatic link skipped (${result.reason}): ${result.detail ?? ""}`);
+          }
+        } catch (error) {
+          console.error(`[mindgraph-mcp] automatic link skipped: ${(error as Error)?.message ?? error}`);
         }
-      } catch (error) {
-        console.error(`[mindgraph-mcp] automatic link skipped: ${(error as Error)?.message ?? error}`);
-      }
-      await import("./index.js");
+      };
+      // An API key or a local server: before the server reads consent, as
+      // the link is how the session turns on; capped so the app's
+      // `initialize` waits under 5 s in all. Signed out: never, since the
+      // lookup would go out without a credential.
+      if (creds.source === "api_key" || creds.source === "loopback") await linkCheckout(4_000);
+      const server = await import("./index.js");
+      // A browser sign-in is recognized at runtime, so the link (up to 8 s)
+      // runs in the background once the server answers, and its requests
+      // carry the per-request sign-in or are not sent.
+      if (creds.source === "device_grant") void server.serving.then(() => linkCheckout());
       break;
     }
     case "serve": {

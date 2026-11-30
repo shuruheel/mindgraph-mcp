@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import {
+  DesktopCredentialError,
   DesktopSignInRequiredError,
   SIGN_IN_AGAIN_TEXT,
   desktopConnectionStatus,
@@ -659,6 +660,9 @@ function isNetworkError(error: unknown): boolean {
 /** Why a call to Cloud failed, for the backoff and the bar. */
 export function classifyShellError(error: unknown): ShellSyncErrorKind {
   if (error instanceof DesktopSignInRequiredError) return "needs_sign_in";
+  // A token refresh that could not reach MindGraph (or was answered 5xx/429):
+  // the same sign-in may work in a moment, so the bar shows offline.
+  if (error instanceof DesktopCredentialError) return error.code === "unreachable" ? "network" : "needs_sign_in";
   if (error instanceof ShellHttpError) {
     if (isQuotaExceeded(error.status, error.body)) return "limit_reached";
     if (isManagementDenied(error.status, error.body)) return "denied";

@@ -149,11 +149,23 @@ async function runSuite(mcp: Client) {
 
 const route = (r: RecordedRequest) => `${r.method} ${r.path}${r.action ? ` ${r.action}` : ""}`;
 
+/** Wait for work the server does in the background after it answers. */
+async function until(done: () => boolean, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for background work");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 describe.runIf(built(CLI))("the bound agent identity, end to end", () => {
   it("browser sign-in: desktop-agent names no agent on any call, and auto-link creates no Space", async () => {
     const s = await setup("device");
     const { mcp, stderr } = await startDesktopAgent(s);
     await runSuite(mcp);
+    // Under a browser sign-in auto-link's lookup runs in the background once
+    // the server answers, after the startup recognition lookup.
+    await until(() => s.fake.count((r) => r.action === "resolve_identity") > 0);
 
     const requests = s.fake.requests;
     expect(requests.every((r) => r.status === 200), stderr()).toBe(true);
@@ -163,9 +175,8 @@ describe.runIf(built(CLI))("the bound agent identity, end to end", () => {
     expect(s.fake.count((r) => r.agentIdSources.length > 0)).toBe(0);
     expect(s.sent.map((entry) => entry.agentId)).toEqual([undefined, undefined, undefined]);
     const routes = requests.map(route);
-    // Auto-link's lookup runs inside cli main(), before the server starts.
-    expect(routes[0]).toBe("POST /reality/entity resolve_identity");
-    expect(routes).toContain("POST /v1/checkouts/resolve");
+    expect(routes[0]).toBe("POST /v1/checkouts/resolve");
+    expect(routes.filter((r) => r === "POST /reality/entity resolve_identity")).toHaveLength(1);
     expect(routes.filter((r) => r === "POST /agent/governance check")).toHaveLength(3);
     expect(routes.filter((r) => r === "POST /agent/plan resume_work")).toHaveLength(2);
     // A browser sign-in may not create a Space, so auto-link asks for none.
@@ -177,6 +188,7 @@ describe.runIf(built(CLI))("the bound agent identity, end to end", () => {
     const s = await setup("device", { stamped: true });
     const { mcp, stderr } = await startDesktopAgent(s);
     await runSuite(mcp);
+    await until(() => s.fake.count((r) => r.action === "resolve_identity") > 0);
 
     const requests = s.fake.requests;
     expect(requests.every((r) => r.status === 200), stderr()).toBe(true);

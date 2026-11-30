@@ -12,7 +12,7 @@ import { repositoryIdentityKey } from "./codegraph.js";
 import { consentFor, loadConsentStore, writeConsent, type PinnedRepository } from "./consent.js";
 import { displayPath, runOn, type ConsentIo } from "./consent-cli.js";
 import { nodeGit, planConsent, printable, remoteRepositoryId } from "./consent-plan.js";
-import { clearDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "./device-auth.js";
+import { clearDeviceAuth, saveDeviceAuth, type DesktopCredentialProblem, type DeviceAuthRecord } from "./device-auth.js";
 import { resolveDesktopCredentialsSync } from "./desktop-credentials.js";
 import { assertEvalBaseUrl, isLoopbackUrl } from "./eval-guard.js";
 import { mindgraphConfigDir, saveHookEnv, updateHookConfig } from "./hook-env.js";
@@ -69,10 +69,27 @@ function safeUrl(raw: string): string {
   return url.href.replace(/\/+$/, "");
 }
 
-export async function setupConnection(io: DesktopIo, saved: Connection): Promise<Connection | undefined> {
+/** What `setupConnection` says first when the saved sign-in could not be renewed. */
+export const SIGN_IN_AGAIN_INTRO: Record<DesktopCredentialProblem, string> = {
+  needs_sign_in: "Your MindGraph sign-in has expired or was revoked. Choose 1 to sign in again.",
+  unreachable:
+    "MindGraph Cloud did not answer, so your saved sign-in could not be renewed. Choose 1 to sign in again, or close this and try later.",
+};
+
+/**
+ * Choose and verify the connection. `signInAgain` says the saved sign-in
+ * could not be renewed: it is then not offered for reuse, and signing in to
+ * MindGraph Cloud comes first, so recovery is one sign-in.
+ */
+export async function setupConnection(
+  io: DesktopIo,
+  saved: Connection,
+  opts: { signInAgain?: DesktopCredentialProblem } = {},
+): Promise<Connection | undefined> {
   humanSetup(io);
   const reusable = Boolean(saved.apiKey || isLoopbackUrl(saved.baseUrl));
-  const choices = [...(reusable ? ["Use saved MindGraph connection"] : []), "Connect to MindGraph Cloud", "Connect to a custom server"];
+  if (opts.signInAgain) io.out(SIGN_IN_AGAIN_INTRO[opts.signInAgain]);
+  const choices = [...(reusable && !opts.signInAgain ? ["Use saved MindGraph connection"] : []), "Connect to MindGraph Cloud", "Connect to a custom server"];
   const choice = await pick(io, choices, s => s, "Connection");
   if (!choice) return;
   let next = { ...saved };
@@ -105,7 +122,10 @@ export async function setupConnection(io: DesktopIo, saved: Connection): Promise
   // This is a grant-filtered authenticated read, including for keys with limited access.
   await spacePage(graphClient(next, io.env), 0, 1);
   if (choice !== "Use saved MindGraph connection") {
-    if (reusable && (saved.baseUrl !== next.baseUrl || saved.orgId !== next.orgId || saved.apiKey !== next.apiKey)
+    // Signing in again always brings a new token; only another server or
+    // organization changes where the enabled checkouts' memory goes.
+    const keyChanged = !opts.signInAgain && saved.apiKey !== next.apiKey;
+    if (reusable && (saved.baseUrl !== next.baseUrl || saved.orgId !== next.orgId || keyChanged)
         && loadConsentStore(io.env).store?.roots.length) {
       if ((await io.ask("Use the new connection for ALL previously enabled checkouts on this machine? [y/N] ")).trim().toLowerCase() !== "y") return;
     }
