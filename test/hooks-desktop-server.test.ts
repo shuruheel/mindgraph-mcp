@@ -36,7 +36,8 @@ import {
   uninstallClaudeHooks,
   versionSkewNote,
 } from "../src/hook-installer.js";
-import { runHookCore } from "../src/hook-core.js";
+import { readHookStats, runHookCore } from "../src/hook-core.js";
+import { mindgraphRuntimeDir } from "../src/hook-env.js";
 import type { HookClient } from "../src/claude-hooks.js";
 import { loadRecognitionEntries, recordRecognition, type RecognitionEntry } from "../src/recognition-store.js";
 import { isMindgraphTool, MINDGRAPH_TOOL_MATCHER, MINDGRAPH_TOOL_PREFIX_RE } from "../src/server-names.js";
@@ -516,6 +517,76 @@ describe.runIf(built(CLI))("a hook process under a browser sign-in", () => {
     expect(result.code, result.stderr).toBe(0);
     expect(fake.requests).toEqual([]);
   }, 60_000);
+
+  /** Every lifecycle event, shaped as each harness sends it. */
+  function lifecycle(harness: string, sid: string, transcript: string): Record<string, unknown>[] {
+    const tool = "mcp__mindgraph-desktop__mindgraph_retrieve";
+    const toolInput = { action: "text", query: "widgets", limit: 5 };
+    if (harness === "codex") {
+      const base = { session_id: sid, model: "gpt-test", transcript_path: null, permission_mode: "default" };
+      return [
+        { ...base, hook_event_name: "SessionStart", source: "startup" },
+        { ...base, hook_event_name: "UserPromptSubmit", turn_id: "turn_1", prompt: "how do widgets work?" },
+        { ...base, hook_event_name: "PreToolUse", turn_id: "turn_1", tool_name: tool, tool_use_id: "call_1", tool_input: toolInput },
+        { ...base, hook_event_name: "PostToolUse", turn_id: "turn_1", tool_name: tool, tool_use_id: "call_1", tool_input: toolInput, tool_response: { content: [{ type: "text", text: "[]" }] } },
+        { ...base, hook_event_name: "Stop", turn_id: "turn_1", stop_hook_active: false, last_assistant_message: "done" },
+        { ...base, hook_event_name: "SessionEnd", reason: "exit" },
+      ];
+    }
+    const base = { session_id: sid, transcript_path: transcript, permission_mode: "default" };
+    return [
+      { ...base, hook_event_name: "SessionStart", source: "startup" },
+      { ...base, hook_event_name: "UserPromptSubmit", prompt: "how do widgets work?" },
+      { ...base, hook_event_name: "PreToolUse", tool_name: tool, tool_use_id: "toolu_1", tool_input: toolInput },
+      { ...base, hook_event_name: "PostToolUse", tool_name: tool, tool_use_id: "toolu_1", tool_input: toolInput, tool_response: [{ type: "text", text: "[]" }] },
+      { ...base, hook_event_name: "Stop", stop_hook_active: false },
+      { ...base, hook_event_name: "SessionEnd", reason: "prompt_input_exit" },
+    ];
+  }
+
+  for (const harness of ["claude-code", "codex"]) {
+    it(`${harness}: no event of a recognised session asks Cloud or the token endpoint`, async () => {
+      const { fake, repo, session, hookEnv } = await signedIn();
+      recordRecognition({ ...entryFor(repo), baseUrl: session.baseUrl, orgId: session.orgId!, account: session.accountId! }, hookEnv);
+      const transcript = path.join(tmp, "transcript.jsonl");
+      fs.writeFileSync(transcript, "");
+      const sid = `all-events-${harness}`;
+      for (const event of lifecycle(harness, sid, transcript)) {
+        const result = await runHook(hookEnv, repo, event, harness);
+        expect(result.code, result.stderr).toBe(0);
+        expect(() => JSON.parse(result.stdout)).not.toThrow();
+      }
+      const tokenPath = new URL(fake.tokenEndpoint).pathname;
+      expect(fake.requests.length).toBeGreaterThan(0);
+      expect(fake.requests.filter((r) => r.path === "/v1/checkouts/resolve" || r.path === tokenPath || recognitionOrToken(r.path))).toEqual([]);
+      expect(fake.requests.every((r) => r.credential === "device")).toBe(true);
+      expect(readHookStats(sid, { runtimeDir: mindgraphRuntimeDir(hookEnv) })?.events.PreToolUse?.count).toBe(1);
+    }, 120_000);
+
+    it(`${harness}: after off, and with an expired token, no event sends anything`, async () => {
+      const { fake, repo, session, hookEnv } = await signedIn();
+      const entry = { ...entryFor(repo), baseUrl: session.baseUrl, orgId: session.orgId!, account: session.accountId! };
+      recordRecognition(entry, hookEnv);
+      saveDeviceAuth({ ...session, expiresAt: Date.now() - 1_000 }, hookEnv);
+      for (const event of lifecycle(harness, `expired-${harness}`, path.join(tmp, "t.jsonl"))) {
+        const result = await runHook(hookEnv, repo, event, harness);
+        expect(result.code, result.stderr).toBe(0);
+        expect(result.stdout.trim()).toBe("{}");
+      }
+      expect(fake.requests).toEqual([]);
+      expect(String(readHookHealth(hookEnv)![harness].lastError)).toContain("token-expired");
+
+      saveDeviceAuth(session, hookEnv);
+      expect(await runOff(repo, { ...consentIo(repo), env: hookEnv })).toBe(0);
+      expect(loadRecognitionEntries(hookEnv).filter((e) => e.root === repo)).toEqual([]);
+      fake.clearRequests();
+      for (const event of lifecycle(harness, `off-${harness}`, path.join(tmp, "t.jsonl"))) {
+        const result = await runHook(hookEnv, repo, event, harness);
+        expect(result.code, result.stderr).toBe(0);
+      }
+      expect(fake.requests).toEqual([]);
+    }, 120_000);
+  }
 });
 
 describe("the shell service and presence", () => {
