@@ -152,6 +152,8 @@ describe("browserDeviceSignIn", () => {
       expect(parsedAuthUrl.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
       expect(parsedAuthUrl.searchParams.get("state")).toBeTruthy();
       expect(parsedAuthUrl.searchParams.get("scope")).toBe(DEFAULT_DEVICE_SCOPES.join(" "));
+      expect(parsedAuthUrl.searchParams.get("device_id")).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+      expect(parsedAuthUrl.searchParams.get("device_label")).toBeTruthy();
 
       // Verify poll URL carried the exact state from the authorize URL.
       const pollReq = seenRequests[0];

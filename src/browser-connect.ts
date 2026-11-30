@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import type { DeviceAuthRecord } from "./device-auth.js";
+import { defaultDeviceLabel, getOrCreateDeviceId, type DeviceAuthRecord } from "./device-auth.js";
 import { assertEvalBaseUrl, EvalLoopbackError, isLoopbackUrl } from "./eval-guard.js";
 
 const POLL_INTERVAL = 2000; // 2 seconds
@@ -18,6 +18,8 @@ export interface BrowserDeviceSignInOptions {
   env?: NodeJS.ProcessEnv;
   clientId?: string;
   scopes?: readonly string[];
+  deviceId?: string;
+  deviceLabel?: string;
   fetchFn?: typeof fetch;
   openUrl?: (url: string) => void;
   pollIntervalMs?: number;
@@ -245,6 +247,8 @@ export async function browserDeviceSignIn(
   const verifier = generatePkceVerifier();
   const challenge = pkceChallengeS256(verifier);
   const state = crypto.randomBytes(24).toString("base64url");
+  const deviceId = nonEmptyString(opts.deviceId) ?? getOrCreateDeviceId(env);
+  const deviceLabel = nonEmptyString(opts.deviceLabel) ?? defaultDeviceLabel();
 
   const authorizeParams = new URLSearchParams({
     client_id: clientId,
@@ -252,6 +256,8 @@ export async function browserDeviceSignIn(
     code_challenge_method: "S256",
     state,
     scope: scopes.join(" "),
+    device_id: deviceId,
+    device_label: deviceLabel,
   });
   const authorizeUrl = `${dashboard}/dashboard/connect/device?${authorizeParams.toString()}`;
 
