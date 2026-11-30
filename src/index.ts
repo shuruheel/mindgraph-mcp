@@ -1,6 +1,8 @@
 import { resolveRuntimeConsent } from "./checkout-recognition.js";
 import { getValidDesktopToken } from "./device-auth.js";
+import { queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
+import fs from "node:fs";
 import { resolvePendingCall } from "./call-ledger.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { MindGraph } from "mindgraph";
@@ -272,10 +274,33 @@ const buildServer = () => buildMindGraphServer({
 // ── Start ─────────────────────────────────────────────────────────────
 
 async function main() {
-  if (GATED && START_DECISION?.state !== "on") {
-    const resolved = await sessionDecisionAsync();
+  if (GATED) {
+    const resolved = START_DECISION?.state === "on" ? START_DECISION : await sessionDecisionAsync();
     if (resolved.state === "on") {
-      INSTRUCTIONS = INSTRUCTIONS.replace(`\n\n${CONSENT_OFF_INSTRUCTION}`, "");
+      if (START_DECISION?.state !== "on") {
+        INSTRUCTIONS = INSTRUCTIONS.replace(`\n\n${CONSENT_OFF_INSTRUCTION}`, "");
+      }
+      if (!evalMode()) {
+        // Best-effort fire-and-forget notification so the Omarchy bar shows the active repo.
+        // Only connect when shell.sock actually exists, preserving zero-socket invariants elsewhere.
+        const sock = shellSocketPath();
+        if (fs.existsSync(sock)) {
+          void queryShellDaemon(
+            sock,
+            {
+              id: "active-project",
+              method: "report_active_project",
+              params: {
+                name: path.basename(resolved.root),
+                repo_id: resolved.repo?.repo_id,
+                space_uid: resolved.space_uid,
+                harness: HARNESS,
+              },
+            },
+            250,
+          ).catch(() => {});
+        }
+      }
     }
   }
   serveStdio(buildServer, {

@@ -9,9 +9,12 @@ import {
 import {
   CODING_APPS,
   configureSelectedAgents,
+  desktopAgentCommand,
   discoverOmarchyAccountHomes,
+  isLegacyDesktopAgentRegistration,
   opencodeConfigPath,
 } from "../src/desktop-agent.js";
+import { createShellDaemon, queryShellDaemon } from "../src/shell-daemon.js";
 import { resolveDesktopCredentials } from "../src/desktop-credentials.js";
 import { saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
 import { runDesktop } from "../src/desktop.js";
@@ -356,5 +359,97 @@ describe("Tier 1 Omarchy wiring", () => {
     });
     const afterUninstall = JSON.parse(fs.readFileSync(path.join(opencodeDir, "opencode.json"), "utf8"));
     expect(afterUninstall.mcp["mindgraph-desktop"]).toBeUndefined();
+  });
+
+  it("prefers packaged /usr/bin/mindgraph-mcp outside eval mode and migrates legacy cli.js registrations", async () => {
+    const fakePkgBin = path.join(tmp, "mindgraph-mcp");
+    fs.writeFileSync(fakePkgBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const nonEvalEnv = { ...env };
+    delete nonEvalEnv.MINDGRAPH_EVAL;
+    expect(desktopAgentCommand("codex", nonEvalEnv, { packagedBin: fakePkgBin })).toEqual({
+      command: fakePkgBin,
+      args: ["desktop-agent", "codex"],
+    });
+    // Eval mode always stays on execPath + cliPath.
+    expect(
+      desktopAgentCommand("codex", env, { packagedBin: fakePkgBin, execPath: "/node", cliPath: "/app/dist/cli.js" }),
+    ).toEqual({
+      command: "/node",
+      args: ["/app/dist/cli.js", "desktop-agent", "codex"],
+    });
+
+    expect(
+      isLegacyDesktopAgentRegistration("/home/u/.local/share/mise/node", ["/usr/lib/mindgraph-mcp/dist/cli.js", "desktop-agent", "opencode"], "opencode"),
+    ).toBe(true);
+    expect(isLegacyDesktopAgentRegistration("/usr/bin/custom", ["other"], "opencode")).toBe(false);
+
+    // Migrating a legacy OpenCode registration overwrites cleanly without conflict error.
+    saveDeviceAuth(makeDeviceRecord(), env);
+    const ocFile = opencodeConfigPath(env);
+    fs.mkdirSync(path.dirname(ocFile), { recursive: true });
+    fs.writeFileSync(
+      ocFile,
+      JSON.stringify({
+        mcp: {
+          "mindgraph-desktop": {
+            type: "local",
+            command: ["/old/mise/node", "/old/dist/cli.js", "desktop-agent", "opencode"],
+            enabled: true,
+          },
+        },
+      }),
+    );
+    const io: DesktopIo = {
+      cwd: tmp,
+      env,
+      stdin: { isTTY: true },
+      stdout: { isTTY: true },
+      out: () => {},
+      ask: async () => "",
+    };
+    const migrated = await configureSelectedAgents(io, connection(io), undefined, ["opencode"]);
+    expect(migrated.configured).toEqual(["opencode"]);
+    expect(migrated.failed).toEqual([]);
+  });
+
+  it("reports active project to shell-daemon, surfaces it in bar-status, and clears it on disconnect", async () => {
+    saveDeviceAuth(makeDeviceRecord(), env);
+    const daemon = createShellDaemon({ env, pollIntervalMs: 0 });
+    await daemon.start();
+    try {
+      const reportRes = await queryShellDaemon(daemon.socketPath, {
+        id: "r1",
+        method: "report_active_project",
+        params: {
+          name: "mindgraph-mcp",
+          repo_id: "github.com/shuruheel/mindgraph-mcp",
+          space_uid: "space:project:mindgraph-mcp",
+          harness: "claude-code",
+        },
+      });
+      expect(reportRes.ok).toBe(true);
+
+      const shown: string[] = [];
+      const io: DesktopIo = {
+        cwd: tmp,
+        env,
+        stdin: { isTTY: false },
+        stdout: { isTTY: false },
+        out: (line) => shown.push(line),
+        ask: async () => "",
+      };
+      await runDesktop(["bar-status", "--json"], io);
+      const bar = JSON.parse(shown.at(-1)!) as { activeProject?: string; tooltip: string };
+      expect(bar.activeProject).toBe("mindgraph-mcp");
+      expect(bar.tooltip).toContain("mindgraph-mcp");
+
+      await queryShellDaemon(daemon.socketPath, { id: "d1", method: "disconnect" });
+      const summaryAfter = await queryShellDaemon(daemon.socketPath, { id: "s2", method: "get_summary" });
+      expect(summaryAfter.ok).toBe(true);
+      expect((summaryAfter.result as { activeProject?: unknown }).activeProject).toBeUndefined();
+    } finally {
+      await daemon.stop();
+    }
   });
 });

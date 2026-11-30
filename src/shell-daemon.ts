@@ -129,6 +129,14 @@ export interface ShellSummaryWidgets {
   lanes: LaneSummary[];
 }
 
+export interface ActiveProjectSummary {
+  name: string;
+  repo_id?: string;
+  space_uid?: string;
+  harness?: string;
+  reportedAt: string;
+}
+
 export interface ShellSummaryResponse {
   connected: boolean;
   state: "connected" | "signed_out";
@@ -143,6 +151,8 @@ export interface ShellSummaryResponse {
   counts: Record<WidgetKind, number>;
   /** `unsupported` when the connected server has no work feed (a self-hosted server). */
   feed: ShellFeedSupport;
+  /** Most recently reported active repository from a running coding-agent shim. */
+  activeProject?: ActiveProjectSummary | null;
 }
 
 export type ShellFeedSupport = "unknown" | "available" | "unsupported";
@@ -301,6 +311,7 @@ export interface ShellPromoteTicketParams {
 export type ShellRpcMethod =
   | "ping"
   | "get_summary"
+  | "report_active_project"
   | "get_preferences"
   | "set_preferences"
   | "dismiss_blocker"
@@ -1141,6 +1152,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let disconnected = false;
   let snapshot: ShellSummarySnapshot | undefined;
   let sessionPresence: SessionPresenceRecord[] = [];
+  let activeProject: ActiveProjectSummary | null = null;
   let presenceUpdatedAt: string | null = null;
   let lastPushedPresenceHash: string | null = null;
   let lastPushedPresenceAtMs = 0;
@@ -1186,6 +1198,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       // Credentials were removed externally; clear cached in-memory snapshot immediately.
       snapshot = undefined;
       sessionPresence = [];
+      activeProject = null;
       presenceUpdatedAt = null;
       lastPushedPresenceHash = null;
       lastPushedPresenceAtMs = 0;
@@ -1303,6 +1316,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       widgets,
       counts,
       feed: feedSupport(status),
+      ...(activeProject ? { activeProject: { ...activeProject } } : {}),
     };
   }
 
@@ -1469,6 +1483,39 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
         case "get_summary": {
           return { id, ok: true, result: buildSummary() };
+        }
+
+        case "report_active_project": {
+          const status = currentConnection();
+          if (!status.connected) {
+            return {
+              id,
+              ok: false,
+              error: { code: "signed_out", message: "MindGraph is signed out." },
+            };
+          }
+          const rawName = typeof params?.name === "string" ? params.name.trim() : "";
+          if (!rawName || rawName.length > 200) {
+            return {
+              id,
+              ok: false,
+              error: { code: "invalid_params", message: "name must be a non-empty string." },
+            };
+          }
+          activeProject = {
+            name: rawName,
+            ...(typeof params?.repo_id === "string" && params.repo_id.trim()
+              ? { repo_id: params.repo_id.trim().slice(0, 256) }
+              : {}),
+            ...(typeof params?.space_uid === "string" && params.space_uid.trim()
+              ? { space_uid: params.space_uid.trim().slice(0, 256) }
+              : {}),
+            ...(typeof params?.harness === "string" && params.harness.trim()
+              ? { harness: params.harness.trim().slice(0, 64) }
+              : {}),
+            reportedAt: new Date().toISOString(),
+          };
+          return { id, ok: true, result: { activeProject } };
         }
 
         case "get_preferences": {
