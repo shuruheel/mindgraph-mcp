@@ -1397,4 +1397,130 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("fetches widget snapshots from GET /v1/work-dashboard/widgets and normalizes partial arrays", async () => {
+    const receivedUrls: string[] = [];
+    let returnPartial = false;
+
+    const server = http.createServer((req, res) => {
+      const reqUrl = req.url || "";
+      receivedUrls.push(`${req.method} ${reqUrl}`);
+      if (req.method === "GET" && reqUrl.startsWith("/v1/work-dashboard/widgets")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (returnPartial) {
+          res.end(
+            JSON.stringify({
+              syncedAt: "2026-11-30T11:05:00.000Z",
+              memberId: "usr-partial",
+              tasks: [{ task_uid: "t-partial", title: "Partial Task", status: "ready" }],
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            cursor: "cur-widgets-1",
+            syncedAt: "2026-11-30T11:00:00.000Z",
+            memberId: "usr-widgets",
+            objectives: [
+              {
+                objective_id: "obj-live-1",
+                title: "Ship Unified Cockpit",
+                detail_url: "/dashboard/projects/proj-1?tab=board&objective=obj-live-1",
+              },
+            ],
+            blockers: [],
+            decisions: [],
+            updates: [],
+            tasks: [
+              {
+                task_uid: "task-live-1",
+                title: "Hydrate widgets endpoint",
+                objective_id: "obj-live-1",
+                status: "review",
+                repo_id: "github.com/shuruheel/mindgraph-cloud",
+                destination_url: "/dashboard/projects/proj-1?tab=board&card=task-live-1",
+              },
+            ],
+            lanes: [],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      saveDeviceAuth(
+        makeDeviceAuth({
+          baseUrl: `http://127.0.0.1:${port}`,
+          accessToken: "atk_widgets_test",
+          orgId: "org_widgets",
+        }),
+        env,
+      );
+
+      const daemon = track(
+        createShellDaemon({
+          env,
+          notify: () => {},
+        }),
+      );
+      await daemon.start();
+
+      const syncRes = await queryShellDaemon<{
+        synced: boolean;
+        syncedAt: string | null;
+        cursor: string | null;
+      }>(daemon.socketPath, { id: "widgets-sync-1", method: "sync" });
+      expect(syncRes.ok).toBe(true);
+      if (!syncRes.ok) throw new Error("expected ok");
+      expect(syncRes.result.synced).toBe(true);
+      expect(syncRes.result.syncedAt).toBe("2026-11-30T11:00:00.000Z");
+      expect(syncRes.result.cursor).toBe("cur-widgets-1");
+
+      const targetsRes = await queryShellDaemon<{
+        connected: boolean;
+        syncedAt: string | null;
+        objectives: Array<{ objective_id: string; title: string }>;
+        tasks: Array<{ task_uid: string; objective_id?: string | null }>;
+      }>(daemon.socketPath, { id: "widgets-targets-1", method: "list_work_targets" });
+      expect(targetsRes.ok).toBe(true);
+      if (!targetsRes.ok) throw new Error("expected ok");
+      expect(targetsRes.result.objectives).toHaveLength(1);
+      expect(targetsRes.result.objectives[0].objective_id).toBe("obj-live-1");
+      expect(targetsRes.result.tasks).toHaveLength(1);
+      expect(targetsRes.result.tasks[0].task_uid).toBe("task-live-1");
+
+      expect(receivedUrls.some((u) => u.startsWith("GET /v1/work-dashboard/widgets"))).toBe(true);
+      expect(receivedUrls.some((u) => u.includes("/v1/work-dashboard/feed"))).toBe(false);
+
+      // Partial snapshot omitting optional widget arrays must not crash cloneSnapshot().
+      returnPartial = true;
+      const partialRes = await queryShellDaemon<{ synced: boolean; syncedAt: string | null }>(
+        daemon.socketPath,
+        { id: "widgets-sync-partial", method: "sync" },
+      );
+      expect(partialRes.ok).toBe(true);
+      if (!partialRes.ok) throw new Error("expected ok");
+      expect(partialRes.result.synced).toBe(true);
+      expect(partialRes.result.syncedAt).toBe("2026-11-30T11:05:00.000Z");
+
+      const partialTargets = await queryShellDaemon<{
+        objectives: unknown[];
+        tasks: Array<{ task_uid: string }>;
+      }>(daemon.socketPath, { id: "widgets-targets-partial", method: "list_work_targets" });
+      expect(partialTargets.ok).toBe(true);
+      if (!partialTargets.ok) throw new Error("expected ok");
+      expect(partialTargets.result.objectives).toEqual([]);
+      expect(partialTargets.result.tasks).toHaveLength(1);
+      expect(partialTargets.result.tasks[0].task_uid).toBe("t-partial");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
