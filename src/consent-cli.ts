@@ -1,4 +1,4 @@
-import { originProjectSpace } from "./checkout-recognition.js";
+import { forgetRecognitionsAt, originProjectSpace } from "./checkout-recognition.js";
 import { loadDeviceAuth } from "./device-auth.js";
 import { sessionConsent } from "./session-consent.js";
 import crypto from "node:crypto";
@@ -31,10 +31,12 @@ import {
   type WorkspacePlan,
 } from "./consent-plan.js";
 import {
+  installedRunnerSource,
   refreshHookRunner,
   refreshOwnedClaudeHooks,
   runnerPredatesGate,
 } from "./hook-installer.js";
+import { BUILD_ID } from "./build-info.js";
 import {
   HookConfigError,
   loadHookEnv,
@@ -134,7 +136,16 @@ export function nodeConsentIo(version: string, bundle?: string): ConsentIo & { c
       return new Promise((resolve) => waiting.push(resolve));
     },
     version,
-    ...(bundle ? { refreshRunner: () => refreshRunnerForConsent(version, bundle) } : {}),
+    // The runner records this build's id. It is copied only from an
+    // installed bundle, unless the runner predates consent.
+    ...(bundle
+      ? {
+          refreshRunner: () =>
+            installedRunnerSource(bundle) || runnerPredatesGate()
+              ? refreshRunnerForConsent(BUILD_ID, bundle)
+              : undefined,
+        }
+      : {}),
     close: () => rl?.close(),
   };
 }
@@ -668,6 +679,9 @@ export async function runOff(target: string | undefined, io: ConsentIo): Promise
     io.err((error as Error).message);
     return 1;
   }
+  // The hooks' recognition entries for this checkout go too, so the next
+  // hook event here reads "off" without asking MindGraph Cloud.
+  forgetRecognitionsAt(directory, io.env);
   if (!action) {
     if (decision.state === "on" && decision.reason === "reconnected") {
       io.out("Automatic reconnect is off for this checkout.");

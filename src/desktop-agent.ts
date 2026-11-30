@@ -2,12 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { isLoopbackUrl } from "./eval-guard.js";
 import type { PinnedRepository } from "./consent.js";
 import { printable } from "./consent-plan.js";
-import { loadDeviceAuth } from "./device-auth.js";
-import { resolveDesktopCredentialsSync } from "./desktop-credentials.js";
 import { refreshRunnerForConsent } from "./consent-cli.js";
+import { loadDeviceAuth } from "./device-auth.js";
+import { HOOKS_UNCHANGED_PREFIX, installedRunnerSource, runnerPredatesGate } from "./hook-installer.js";
 import { type DesktopIo, type Connection, checkConnection, graphClient, projectIdentity, record, humanSetup } from "./desktop-setup.js";
 import {
   APP_HARNESS,
@@ -41,6 +40,9 @@ export const CODING_APPS: Array<{ agent: SupportedCodingAgent; label: string; ha
   { agent: "opencode", label: "OpenCode", harness: "opencode", level: "tools" },
 ];
 export const DESKTOP_HARNESSES = CODING_APPS.map(app => app.harness);
+
+/** Printed only when setup changed Codex's hook entries. */
+export const CODEX_REVIEW_TEXT = "Review the new session hooks with /hooks in Codex.";
 
 function onPath(command: string, env: NodeJS.ProcessEnv): boolean {
   return (env.PATH ?? "").split(path.delimiter).some(dir => dir && fs.existsSync(path.join(dir, command)));
@@ -87,51 +89,51 @@ export {
   opencodeConfigPath,
 } from "./desktop-registration.js";
 
-/** How the hooks should be left in 0.37.1: only an API key or a local
- * server gets session hooks; a browser sign-in (and a signed-out desktop)
- * gets them with the next update, so its hook entries stay as they are. */
-function hooksEligible(io: DesktopIo, saved: Connection): boolean {
-  if (loadDeviceAuth(io.env)) return false;
-  return Boolean(saved.apiKey) || isLoopbackUrl(saved.baseUrl);
-}
-
-/** The same rule for the stored connection, read when it is needed. */
-export function desktopHooksEligible(env: NodeJS.ProcessEnv): boolean {
-  if (loadDeviceAuth(env)) return false;
-  const creds = resolveDesktopCredentialsSync(env);
-  return Boolean(creds.apiKey) || isLoopbackUrl(creds.baseUrl);
-}
-
-/** What `desktop` commands run before `on` or `off` write consent: the hook
- * runner and the owned Claude Code entries are refreshed only for a setup
- * that gets hooks. The connection is read at each call, because setup can
- * change it before it links a checkout. */
+/** What `desktop` commands run before `on` or `off` write consent: the
+ * pinned hook runner of an npm install and the owned Claude Code entries are
+ * refreshed from this bundle, under any sign-in, but only when the bundle is
+ * an installed one (the package's or npm's), never a working tree. A
+ * packaged install's hooks run `/usr/bin/mindgraph-mcp` and need no copy. */
 export function desktopRunnerRefresh(
   env: NodeJS.ProcessEnv,
   version: string,
   bundle: string,
   homeDir?: string,
+  isInstalledSource: (bundle: string) => boolean = installedRunnerSource,
 ): () => string | undefined {
-  return () => (desktopHooksEligible(env) ? refreshRunnerForConsent(version, bundle, homeDir) : undefined);
+  return () =>
+    isInstalledSource(bundle) || runnerPredatesGate(homeDir)
+      ? refreshRunnerForConsent(version, bundle, homeDir)
+      : undefined;
 }
 
-export const HOOKS_LATER_TEXT = "Session hooks arrive with the next MindGraph update.";
+/** What `install-hooks` reported: undefined on success with whether the
+ * entries changed, or the problem. */
+interface HookInstallOutcome {
+  problem?: string;
+  changed: boolean;
+}
 
 /** Install hooks with the registered binary, so the runner and the server
- * come from the same build. Undefined on success. */
-function installHooksWith(
+ * come from the same build. A packaged binary writes the stable packaged
+ * command. */
+export function installHooksWith(
   desired: AgentCommand,
   hookHarness: "claude-code" | "codex",
   env: NodeJS.ProcessEnv,
   saved: Connection,
   cwd: string,
-): string | undefined {
+): HookInstallOutcome {
   const hookEnv: NodeJS.ProcessEnv = {
     ...env,
     MINDGRAPH_BASE_URL: saved.baseUrl,
     MINDGRAPH_AGENT_ID: saved.agentId,
     MINDGRAPH_API_KEY: saved.apiKey || "",
   };
+  // Under a browser sign-in the hooks read the device sign-in itself. Its
+  // rotating access token is never handed to install-hooks, which would store
+  // it in hooks.json as a static key and replace a key stored there.
+  if (saved.source === "device_grant" || loadDeviceAuth(env)) delete hookEnv.MINDGRAPH_API_KEY;
   // The org pin is passed only when there is one, so an install never
   // clears a pin hooks.json already holds.
   if (saved.orgId) hookEnv.MINDGRAPH_ORG_ID = saved.orgId;
@@ -139,9 +141,12 @@ function installHooksWith(
   const hooks = spawnSync(desired.command, [...commandPrefix(desired), "install-hooks", "--harness", hookHarness, "--scope", "user"], {
     env: hookEnv, cwd, encoding: "utf8", timeout: 120000,
   });
-  if (hooks.status === 0) return undefined;
+  if (hooks.status === 0) {
+    // An older binary prints no "No change" line: count that as a change.
+    return { changed: !`${hooks.stdout ?? ""}`.split(/\r?\n/).some(line => line.startsWith(HOOKS_UNCHANGED_PREFIX)) };
+  }
   const detail = `${hooks.stderr ?? ""}`.trim().split(/\r?\n/).filter(Boolean).at(-1);
-  return detail ?? `install-hooks exited with ${hooks.status ?? "a signal"}`;
+  return { problem: detail ?? `install-hooks exited with ${hooks.status ?? "a signal"}`, changed: false };
 }
 
 // The harness registration contains only the executable and harness name.
@@ -174,8 +179,11 @@ async function configureSingleAgent(
   const backup = new RegistrationBackup(io.env);
   const targets = registrationTargets(agent, baseEnv, cwd);
   const problems: string[] = [];
-  const eligible = hasHooks && hooksEligible(io, saved);
+  // Every sign-in gets session hooks: under a browser sign-in they read the
+  // stored token without refreshing it and make no recognition call.
+  const eligible = hasHooks;
   let hooksInstalled = false;
+  let hooksChanged = false;
   let registered = false;
   for (const target of targets) {
     const result = applyRegistration(target, desired, { backup, addMissing: true, agentCommand: io.agentCommand });
@@ -184,14 +192,18 @@ async function configureSingleAgent(
     if (result.action === "migrated") io.out(printable(result.message));
     if (!eligible) continue;
     checkConnection(io, saved);
-    const hookProblem = installHooksWith(desired, harness as "claude-code" | "codex", target.env, saved, cwd);
+    const outcome = installHooksWith(desired, harness as "claude-code" | "codex", target.env, saved, cwd);
+    const hookProblem = outcome.problem;
     if (hookProblem) {
       // A retry cannot replace a newer runner: setup never downgrades it.
       problems.push(/newer than this MindGraph/.test(hookProblem)
         ? `A newer MindGraph installed the ${agent} hooks; run setup from it (${hookProblem}).`
         : `Reopen setup to retry installing the ${agent} hooks (${hookProblem}).`);
     }
-    else hooksInstalled = true;
+    else {
+      hooksInstalled = true;
+      if (outcome.changed) hooksChanged = true;
+    }
   }
   if (backup.used) io.out(printable(`Saved the previous entries in ${backup.file}.`));
   if (registered && repo) {
@@ -209,8 +221,8 @@ async function configureSingleAgent(
       io.out(repo
         ? `Verified ${agent}'s MindGraph desktop registration${accountNote} for this checkout${hooksNote}.`
         : `Registered the MindGraph coding tools in ${agent}${accountNote}${hooksNote}.`);
-      if (!eligible) io.out(HOOKS_LATER_TEXT);
-      if (agent === "codex" && hooksInstalled) io.out("Review the new session hooks with /hooks in Codex.");
+      // Codex asks for a new review only after its hook entries changed.
+      if (agent === "codex" && hooksChanged) io.out(CODEX_REVIEW_TEXT);
     }
   }
   if (problems.length) throw new Error(problems.join(" "));

@@ -14,6 +14,12 @@ import { DesktopCredentialError, getValidDesktopToken, loadDeviceAuth } from "./
 import { evalBaseUrlRefusal } from "./eval-guard.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir } from "./hook-env.js";
 import { sessionConsent } from "./session-consent.js";
+import {
+  findRecognition,
+  recordRecognition,
+  removeRecognitions,
+  type RecognitionKey,
+} from "./recognition-store.js";
 
 /**
  * Automatic checkout recognition, explicit opt-out precedence, and non-git
@@ -394,7 +400,36 @@ function saveDesktopExclusions(
     excludedRemotes: Array.from(new Set(exclusions.excludedRemotes)),
   };
   atomicWriteJson(path.join(where.dir, DESKTOP_EXCLUSIONS_FILENAME), normalized);
+  // A hook's next event in a newly excluded tree or origin reads "off".
+  pruneExcludedRecognitions(env, normalized);
   return normalized;
+}
+
+/**
+ * Delete the recognition entries (recognition-store.ts) that the desktop
+ * exclusions or `reconnectExcluded` now cover. Returns how many.
+ */
+export function pruneExcludedRecognitions(
+  env: NodeJS.ProcessEnv = process.env,
+  exclusions: DesktopExclusions = loadDesktopExclusions(env),
+): number {
+  const reconnectExcluded = loadConsentStore(env).store?.reconnectExcluded;
+  return removeRecognitions(
+    (entry) =>
+      isDirectoryExcluded(entry.root, reconnectExcluded, exclusions.excludedDirectories) ||
+      isRemoteExcluded(entry.origin, exclusions.excludedRemotes),
+    env,
+  );
+}
+
+/** Delete the recognition entries of the repositories at or under `target`,
+ * or containing it (`mindgraph-mcp off <path>`). Returns how many. */
+export function forgetRecognitionsAt(target: string, env: NodeJS.ProcessEnv = process.env): number {
+  const canonical = canonicalizePath(target);
+  return removeRecognitions(
+    (entry) => pathContains(canonical, entry.root) || pathContains(entry.root, canonical),
+    env,
+  );
 }
 
 export function addExcludedDirectory(
@@ -875,6 +910,9 @@ export async function resolveRuntimeConsent(
     resolveRemote?: RemoteResolver;
     /** `"never"` (hooks): use the stored token as it is and never refresh it. */
     refresh?: "auto" | "never";
+    /** Hooks: never ask MindGraph Cloud. A repository is recognised only
+     * when the recognition file (recognition-store.ts) has its entry. */
+    local?: boolean;
   } = {},
 ): Promise<ConsentDecision> {
   const env = opts.env ?? process.env;
@@ -893,10 +931,51 @@ export async function resolveRuntimeConsent(
   if (!device) return syncDecision;
   if (evalBaseUrlRefusal(device.baseUrl, env)) return syncDecision;
 
+  const keyBase = {
+    baseUrl: device.baseUrl,
+    orgId: device.orgId ?? "",
+    account: device.accountId ?? device.grantId ?? "",
+  };
+  const onFor = (root: string, normalizedOrigin: string, spaceUid: string): OnDecision => {
+    const repo: PinnedRepository = { root, repo_id: normalizedOrigin, space_uid: spaceUid };
+    return {
+      state: "on",
+      reason: "reconnected",
+      directory: syncDecision.directory ?? root,
+      root,
+      kind: "repo",
+      repo,
+      space_uid: spaceUid,
+      repositories: [repo],
+      storeAcknowledged: true,
+    };
+  };
+
+  if (opts.local) {
+    // Every opt-out (MINDGRAPH_HOOKS, reconnectExcluded, the desktop
+    // exclusions) is checked by recognizeCheckout before the file is read.
+    try {
+      const local = await recognizeCheckout(cwd, { env, loadedConsent: loaded });
+      if (local.kind === "git_unlinked" && local.normalizedOrigin) {
+        const entry = findRecognition({ ...keyBase, root: local.root, origin: local.normalizedOrigin }, env);
+        if (entry) return onFor(local.root, local.normalizedOrigin, entry.spaceUid);
+      }
+      if (local.kind === "git_unlinked" && !local.normalizedOrigin) {
+        return { ...syncDecision, reason: "no_remote" };
+      }
+    } catch {
+      // Unreadable local state: not recognised.
+    }
+    // No entry: not recognised, silently.
+    return syncDecision;
+  }
+
   const configDir = mindgraphConfigDir(env).dir;
   const canonical = canonicalizePath(cwd);
-  const exclusionsStamp = fileStamp(desktopExclusionsPath(env));
-  const consentStamp = fileStamp(path.join(configDir, "consent.json"));
+  const exclusionsPath = desktopExclusionsPath(env);
+  const consentPath = path.join(configDir, "consent.json");
+  const exclusionsStamp = fileStamp(exclusionsPath);
+  const consentStamp = fileStamp(consentPath);
   const cacheKey = `${configDir}\0${device.baseUrl}\0${device.orgId ?? ""}\0${exclusionsStamp}\0${consentStamp}\0${canonical}`;
   const cached = runtimeConsentCache.get(cacheKey);
   if (cached) return cached;
@@ -938,23 +1017,18 @@ export async function resolveRuntimeConsent(
         recognized.normalizedOrigin,
         recognized.kind === "ambiguous_personal" ? undefined : recognized.spaceUid,
       );
-      const repo: PinnedRepository = {
-        root: recognized.root,
-        repo_id: recognized.normalizedOrigin,
-        space_uid: spaceUid,
-      };
-      const decision: OnDecision = {
-        state: "on",
-        reason: "reconnected",
-        directory: syncDecision.directory ?? recognized.root,
-        root: recognized.root,
-        kind: "repo",
-        repo,
-        space_uid: spaceUid,
-        repositories: [repo],
-        storeAcknowledged: true,
-      };
+      const decision = onFor(recognized.root, recognized.normalizedOrigin, spaceUid);
       runtimeConsentCache.set(cacheKey, decision);
+      // For the hooks, which never ask Cloud. Not when an opt-out was
+      // written while the lookup ran: that edit already deleted the entry.
+      if (fileStamp(exclusionsPath) === exclusionsStamp && fileStamp(consentPath) === consentStamp) {
+        const key: RecognitionKey = { ...keyBase, root: recognized.root, origin: recognized.normalizedOrigin };
+        try {
+          recordRecognition({ ...key, spaceUid, recognizedAt: new Date().toISOString() }, env);
+        } catch {
+          // The hooks then count it as not recognised until the next write.
+        }
+      }
       return decision;
     }
     if (recognized.kind === "excluded") {
@@ -967,6 +1041,22 @@ export async function resolveRuntimeConsent(
     // Transient failures are never cached and never turn MindGraph on.
     if (lookupFailure && !definitiveLookupFailure(lookupFailure.error)) {
       return { ...syncDecision, reason: "could_not_check" };
+    }
+    if (lookupFailure) {
+      // Cloud answered that this checkout is not recognised: the hooks stop
+      // treating it as on.
+      try {
+        removeRecognitions(
+          (entry) =>
+            entry.baseUrl === keyBase.baseUrl &&
+            entry.orgId === keyBase.orgId &&
+            entry.account === keyBase.account &&
+            pathContains(entry.root, canonical),
+          env,
+        );
+      } catch {
+        // Left for the next definitive answer.
+      }
     }
   }
   return syncDecision;

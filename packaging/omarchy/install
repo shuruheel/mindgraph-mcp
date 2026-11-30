@@ -3,19 +3,26 @@
 # v<version>`), so the package holds exactly what was tagged. It refuses a
 # tree with uncommitted changes, or a HEAD that is not on a `v*` tag, unless
 # --allow-dirty is given; that builds the working tree as it is instead.
-#   packaging/omarchy/install [--build-only] [--allow-dirty]
+#   packaging/omarchy/install [--build-only] [--allow-dirty] [--nodeps]
 # --build-only writes the package to $PKGDEST (default packaging/omarchy/out)
-# without installing it.
+# without installing it. --nodeps (with --build-only) skips makepkg's check
+# of the runtime dependencies, for a build machine without Omarchy (CI).
 set -euo pipefail
 build_only=false
 allow_dirty=false
+nodeps=()
 for arg in "$@"; do
   case "$arg" in
     --build-only) build_only=true ;;
     --allow-dirty) allow_dirty=true ;;
-    *) echo "Usage: packaging/omarchy/install [--build-only] [--allow-dirty]" >&2; exit 2 ;;
+    --nodeps) nodeps=(--nodeps) ;;
+    *) echo "Usage: packaging/omarchy/install [--build-only] [--allow-dirty] [--nodeps]" >&2; exit 2 ;;
   esac
 done
+if [[ ${#nodeps[@]} -gt 0 && $build_only == false ]]; then
+  echo "--nodeps works only with --build-only." >&2
+  exit 2
+fi
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 # Build with the system node, so node_modules match the node that runs
 # /usr/bin/mindgraph-mcp, not whichever node comes first on PATH.
@@ -73,13 +80,13 @@ makepkg --geninteg >> PKGBUILD
 if [[ $build_only == true ]]; then
   export PKGDEST="${PKGDEST:-$root/packaging/omarchy/out}"
   mkdir -p "$PKGDEST"
-  makepkg --cleanbuild
+  makepkg --cleanbuild "${nodeps[@]}"
 else
   makepkg --syncdeps --install
   /usr/bin/mindgraph-mcp desktop install-menu
   /usr/bin/mindgraph-mcp desktop install-bar || echo "MindGraph bar widget not added; run: mindgraph-mcp desktop install-bar" >&2
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  # The shell daemon publishes session presence that every organization member
-  # can read until Cloud keeps it private, so it is not turned on here.
-  echo "The shell daemon is not turned on. Once MindGraph Cloud keeps presence private, or if you are the only member of your organization, run: systemctl --user enable --now mindgraph-shell.service"
+  # MindGraph's setup (desktop welcome) turns the shell daemon on; it holds
+  # back session presence until Cloud keeps it private.
+  echo "MindGraph's setup turns on the shell daemon (session hooks rely on it to renew the sign-in), or run: systemctl --user enable --now mindgraph-shell.service"
 fi

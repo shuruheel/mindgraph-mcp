@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.37.2 (unreleased)
+
+Turns session hooks on for the desktop server under browser sign-in, in Claude Code and Codex. Packaged installs get one stable hook command, so Codex asks for one review now and none after later upgrades.
+
+### Fixed
+
+- **Hooks act on the desktop server's tools.** The PreToolUse and Claude Code PostToolUse matchers, and the hook runner itself, match `mcp__mindgraph__*` and `mcp__mindgraph-desktop__*` (never a hosted connector such as `mcp__claude_ai_MindGraph__*`).
+- **Hooks never ask MindGraph Cloud whether a repository is recognised, and never renew the sign-in.** Under a browser sign-in a hook reads the stored token as it is and reads `~/.mindgraph/runtime/recognition.json` (owner-only), which the MCP server writes after each recognition and the shell service re-checks for active repositories. `mindgraph-mcp off`, `desktop exclude`/`include`, `desktop recognition off`, `off --all`, disconnecting and a sign-in to another server, organization or account delete its entries; every opt-out is checked before the file is read. A repository with no entry counts as not recognised.
+- **The hook scope cache is keyed by server, organization and grant (or account, or API-key hash),** not by the rotating token.
+- **Hook health is kept per harness, written atomically, and cleared only after an authenticated request succeeded,** so an event that made no request no longer hides an earlier `token-expired`.
+- **Codex's "review the new session hooks" line appears only when its hook entries changed,** and a repeated install leaves `hooks.json` byte-identical.
+- **The pinned runner of npm installs follows build ids:** another build of the same version replaces it, and the self-heal copies only from an installed bundle (the package's or npm's), never a working tree.
+
+### Changed
+
+- **Browser sign-in gets session hooks again.** Desktop setup and `desktop reconcile` install the Claude Code and Codex hooks for every account MindGraph is registered in, with the registered binary.
+- **Stable packaged hook command.** Run from the package, `install-hooks --scope user` writes `sh -c '[ -x /usr/bin/mindgraph-mcp ] || exit 0; exec /usr/bin/mindgraph-mcp hook --harness <h> --owner mindgraph'`. It never changes across upgrades and does nothing once the package is gone; refresh, ownership checks and `uninstall-hooks` recognise it.
+- **`desktop welcome` turns on `mindgraph-shell.service`** when it is not running, without asking: hooks rely on its sign-in renewal. A masked unit is left alone and reported.
+- **Session presence is held back** until MindGraph Cloud keeps it private to its member: the shell service sends no presence (member or device route, no keepalive), while sign-in renewal, the feed and the bar work as before. `desktop doctor` and `desktop status` say "Session presence: held until MindGraph Cloud keeps it private".
+- **`desktop doctor`** adds each harness's hook entries (with Codex's review records), the runner build, the number of recognised repositories and the presence state; it and the bar say "session hooks will skip" when the shell service is stopped under a browser sign-in.
+
+### Packaging and release
+
+- A `package-on-tag` job in `publish.yml` builds the Omarchy package from the tag in an Arch container, installs it with `pacman -U`, checks `initialize` and `tools/list` through `/usr/bin/mindgraph-mcp` against the cloud-rules fake, and attaches the package and its `.sha256` to the GitHub release with a build-provenance attestation. `packaging/omarchy/install --build-only --nodeps` supports that build.
+- The package's install and upgrade messages say that setup turns the shell service on and that it holds back presence.
+
 ## 0.37.1 (unreleased)
 
 Repairs the desktop MCP server under browser sign-in in Claude Code, Codex, Antigravity and OpenCode. Hooks are unchanged for browser sign-in, so Codex needs no new hook review.

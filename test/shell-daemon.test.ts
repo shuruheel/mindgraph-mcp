@@ -190,6 +190,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         fetchFeed: async () => makeFullSnapshot(),
         notify: () => {},
@@ -235,6 +237,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         fetchFeed: async () =>
           makeFullSnapshot({
@@ -362,6 +366,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     let supported = false;
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         notify: () => {},
         fetchFeed: async () => {
@@ -403,6 +409,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     saveDeviceAuth(makeDeviceAuth(), env);
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         fetchFeed: async () => {
           throw new Error("Shell feed sync failed (HTTP 500).");
@@ -419,6 +427,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     let body: unknown = { cursor: "3", reset: false, needs_you_count: 1, events: [] };
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         notify: () => {},
         log: (line) => lines.push(line),
@@ -481,6 +491,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         quietMode: () => quiet,
         notify: (alert) => {
@@ -562,6 +574,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         pollIntervalMs: 60_000,
         notify: () => {},
@@ -634,6 +648,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     saveDeviceAuth(makeDeviceAuth(), env);
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         notify: () => {},
         fetchFeed: async () => makeFullSnapshot(),
@@ -686,6 +702,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     saveDeviceAuth(makeDeviceAuth(), env);
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         notify: () => {},
         fetchFeed: async () => makeFullSnapshot(),
@@ -774,6 +792,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         notify: () => {},
         fetchFeed: async () => makeFullSnapshot(),
@@ -858,6 +878,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         notify: () => {},
         fetchFeed: async () => makeFullSnapshot(),
@@ -925,6 +947,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
     const daemon = track(
       createShellDaemon({
+        // Cloud keeps presence private here (the default holds it).
+        presencePrivate: () => true,
         env,
         notify: () => {},
         fetchFeed: async () => makeFullSnapshot(),
@@ -1046,6 +1070,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
       const daemon = track(
         createShellDaemon({
+          // Cloud keeps presence private here (the default holds it).
+          presencePrivate: () => true,
           env,
           notify: () => {},
           fetchFeed: async () => makeFullSnapshot(),
@@ -1273,6 +1299,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
       const daemon = track(
         createShellDaemon({
+          // Cloud keeps presence private here (the default holds it).
+          presencePrivate: () => true,
           env: testEnv,
           notify: () => {},
           fetchFeed: async () => makeFullSnapshot(),
@@ -1456,6 +1484,8 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
 
       const daemon = track(
         createShellDaemon({
+          // Cloud keeps presence private here (the default holds it).
+          presencePrivate: () => true,
           env,
           notify: () => {},
         }),

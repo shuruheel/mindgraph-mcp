@@ -61,7 +61,7 @@ describe("mindgraph-mcp-omarchy.install", () => {
     );
   });
 
-  it("does not turn on the shell daemon, and says who can read its presence", () => {
+  it("does not turn on the shell daemon, and says presence is held back", () => {
     const script = path.join(pkgDir, "mindgraph-mcp-omarchy.install");
     const calls = (fn: string) =>
       execFileSync(
@@ -72,7 +72,7 @@ describe("mindgraph-mcp-omarchy.install", () => {
     const install = calls("post_install");
     expect(install).toContain("systemctl daemon-reload");
     expect(install).not.toMatch(/^systemctl enable/m);
-    expect(install).toContain("every member of your MindGraph organization can read them");
+    expect(install).toContain("could read, until MindGraph Cloud keeps presence private to its member");
     expect(install).toContain("systemctl --user enable --now mindgraph-shell.service");
     const upgrade = calls("post_upgrade");
     expect(upgrade).not.toMatch(/^systemctl enable/m);

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -197,4 +198,19 @@ export async function resolveRepositoryScope(
     failures,
     ...(absent.length > 0 ? { absent } : {}),
   };
+}
+
+/** The scope cache's tenant: sha256 of the server, the organization and the
+ * principal (the grant, else the account, else a hash of the API key). */
+export function scopeCacheTenant(
+  baseUrl: string,
+  orgId: string | undefined,
+  principal: { grantId?: string; accountId?: string; apiKey?: string },
+): string {
+  const who = principal.grantId
+    ? `grant:${principal.grantId}`
+    : principal.accountId
+      ? `account:${principal.accountId}`
+      : `key:${crypto.createHash("sha256").update(principal.apiKey ?? "").digest("hex")}`;
+  return crypto.createHash("sha256").update([baseUrl, orgId || "", who].join("\n")).digest("hex").slice(0, 16);
 }

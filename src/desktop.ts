@@ -6,8 +6,8 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { MindGraph } from "mindgraph";
 import { openBrowser } from "./browser-connect.js";
-import { configureAgent, configureSelectedAgents, HOOKS_LATER_TEXT, selectCodingApps } from "./desktop-agent.js";
-import { doctorApps, isProblem, reconcileRegistrations, registrationBuild, restoreRegistrations, type DoctorAppEntry, type RegistrationOutcome } from "./desktop-registration.js";
+import { CODEX_REVIEW_TEXT, configureAgent, configureSelectedAgents, installHooksWith, selectCodingApps } from "./desktop-agent.js";
+import { doctorApps, isProblem, reconcileRegistrations, registrationBuild, restoreRegistrations, type DoctorAppEntry, type HookTarget, type RegistrationOutcome } from "./desktop-registration.js";
 import { BUILD_ID } from "./build-info.js";
 import { CLOUD_API, checkConnection, connection, connectionFrom, graphClient, withLiveToken, type Connection, humanSetup, linkProject, pick, projectIdentity, reconnectPreference, record, setupConnection, type DesktopIo } from "./desktop-setup.js";
 import {
@@ -19,11 +19,13 @@ import {
   removeExcludedRemote,
   resolveRuntimeConsent,
 } from "./checkout-recognition.js";
-import { resolveDesktopCredentials } from "./desktop-credentials.js";
+import { resolveDesktopCredentials, resolveDesktopCredentialsSync } from "./desktop-credentials.js";
+import { clearRecognitions, loadRecognitionEntries } from "./recognition-store.js";
 import { desktopConnectionStatus, loadDeviceAuth, revokeDeviceAuth } from "./device-auth.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hook-env.js";
-import { clearShellRuntimeState, describeShellCadence, formatBarStatus, isBarState, loadShellCadence, saveShellCadence, SHELL_CADENCE_NAMES, type BarDecisionInput, type BarLaneInput, type BarServer, type BarState, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type ShellCadence, type WidgetKind } from "./shell-widgets.js";
-import { createShellDaemon, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
+import { clearShellRuntimeState, describeShellCadence, formatBarStatus, isBarState, SERVICE_STOPPED_TEXT, loadShellCadence, saveShellCadence, SHELL_CADENCE_NAMES, type BarDecisionInput, type BarLaneInput, type BarServer, type BarState, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type ShellCadence, type WidgetKind } from "./shell-widgets.js";
+import { createShellDaemon, PRESENCE_HELD_TEXT, presenceIsPrivate, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
+import { inspectUserHooks, installedHookRunnerVersion, PACKAGED_HOOK_BIN } from "./hook-installer.js";
 import { sessionConsent } from "./session-consent.js";
 import { isVoidAgentLink, loadConsentStore, pathContains, removeVoidAgentLinks, resolveConsent, writeConsent, type ConsentRoot, type PinnedRepository } from "./consent.js";
 import { AUTO_LINK_COMMAND } from "./auto-link.js";
@@ -110,7 +112,7 @@ export const SHELL_SYNC_TICK_MS = 15_000;
  * begins syncing on the next tick.
  */
 export function startShellSync(
-  daemon: { syncIfDue(): Promise<unknown>; refreshTokenIfDue?(): Promise<unknown> },
+  daemon: { syncIfDue(): Promise<unknown>; refreshTokenIfDue?(): Promise<unknown>; refreshRecognitionsIfDue?(): Promise<unknown> },
   tickMs: number = SHELL_SYNC_TICK_MS,
 ): () => void {
   const sync = () => {
@@ -118,6 +120,9 @@ export function startShellSync(
     // checked on every tick so it also catches up soon after a resume.
     void daemon.refreshTokenIfDue?.().catch(() => undefined);
     void daemon.syncIfDue().catch(() => undefined);
+    // The hooks read recognition from a file; active repositories are
+    // re-checked here now and then.
+    void daemon.refreshRecognitionsIfDue?.().catch(() => undefined);
   };
   sync();
   const timer = setInterval(sync, tickMs);
@@ -295,6 +300,7 @@ async function disconnectDesktop(io: DesktopIo): Promise<void> {
     delete raw.baseUrl;
   }, { dir: configDir, env: io.env });
   clearShellRuntimeState(io.env);
+  clearRecognitions(io.env);
   fs.rmSync(path.join(mindgraphRuntimeDir(io.env), "hook-health.json"), { force: true });
   // Notify any running Omarchy shell daemon over its local Unix socket to wipe live widgets.
   try {
@@ -394,6 +400,8 @@ async function runRecognition(rest: string[], io: DesktopIo): Promise<boolean> {
   }
   if (mode === "off") {
     if (enabled) writeConsent(store => { delete store.autoRecognize; }, { env: io.env });
+    // The hooks recognise nothing more once recognition is off.
+    clearRecognitions(io.env);
     io.out(`Automatic recognition is off. ${linked ? `${linked} linked ${linked === 1 ? "repository stays" : "repositories stay"} on; turn one off with mindgraph-mcp off <path>.` : "No repository was linked automatically."}`);
     return false;
   }
@@ -533,6 +541,9 @@ async function welcome(io: DesktopIo): Promise<void> {
   // The app choice may stay open past the token's hour.
   saved = withLiveToken(saved, io.env);
   await firstRunDesktopEntries(io, true);
+  // Session hooks never renew the sign-in themselves: the shell service
+  // does, so it runs from here on. No question is asked.
+  ensureShellService(io);
   const selection = await selectCodingApps(io);
   if (!selection) return;
   if (!selection.length) {
@@ -547,6 +558,36 @@ async function welcome(io: DesktopIo): Promise<void> {
   io.out(recognizing
     ? `Setup finished for ${ready}. Open it in any Git repository and MindGraph links that repository on its own.`
     : `Setup finished for ${ready}. Automatic recognition is off, so link each repository with mindgraph-mcp on.`);
+}
+
+export const SHELL_SERVICE_MASKED_TEXT =
+  "MindGraph's bar service is turned off on this machine; run systemctl --user unmask mindgraph-shell.service to turn it back on.";
+
+/**
+ * Turn on `mindgraph-shell.service` for this user when it is installed and
+ * not running: it renews the sign-in ahead of expiry, which the hooks rely
+ * on, and keeps the bar current. A masked unit is the person's choice and is
+ * only reported. Without systemd, or without the unit (an npm install),
+ * nothing is said. An evaluation run never starts a service.
+ */
+export function ensureShellService(io: DesktopIo): void {
+  if (evalAppConfigRefusal("Omarchy", io.env)) return;
+  const service = serviceReport(io.env);
+  if (!service.checked || service.loadState === "not-found") return;
+  if (service.loadState === "masked" || service.unitFileState === "masked" || service.unitFileState === "masked-runtime") {
+    io.out(SHELL_SERVICE_MASKED_TEXT);
+    return;
+  }
+  if (service.activeState === "active" || service.activeState === "activating" || service.activeState === "reloading") return;
+  const result = spawnSync("systemctl", ["--user", "enable", "--now", "mindgraph-shell.service"], {
+    env: io.env, encoding: "utf8", timeout: 15000,
+  });
+  if (result.status === 0) {
+    io.out("Turned on MindGraph's bar service. It keeps your sign-in current for session hooks.");
+  } else {
+    const detail = `${result.stderr ?? ""}`.trim().split(/\r?\n/).filter(Boolean).at(-1);
+    io.out(printable(`MindGraph's bar service could not be turned on${detail ? ` (${detail})` : ""}; session hooks will skip until it runs. Turn it on with systemctl --user enable --now mindgraph-shell.service`));
+  }
 }
 
 /** `~/.config` for the Omarchy menu and plugins, from the given environment. */
@@ -567,6 +608,48 @@ function writeRuntimeRecord(file: string, data: unknown): void {
   const temp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   fs.renameSync(temp, file);
+}
+
+/** Refresh the session hooks of each reconciled app account that already
+ * has MindGraph's hook entries; returns the number of problems. An account
+ * without them (never installed, or removed with uninstall-hooks) is left
+ * as it is: only setup, which asks, adds hooks. The connection settings are
+ * the stored ones. */
+function reconcileHooks(io: DesktopIo, allTargets: HookTarget[], dryRun: boolean, say: (line: string) => void): number {
+  const label = { claude: "Claude Code", codex: "Codex" } as const;
+  const targets: HookTarget[] = [];
+  for (const target of allTargets) {
+    const harness = target.app === "claude" ? "claude-code" : "codex";
+    // An unreadable file goes on to install-hooks, which reports the problem.
+    const found = inspectUserHooks(harness, target.env, false);
+    if (found.owned > 0 || found.error) targets.push(target);
+    else say(`The ${label[target.app]} session hooks are not installed (${target.where}) and were left that way; desktop setup offers them.`);
+  }
+  if (!targets.length) return 0;
+  if (dryRun) {
+    for (const target of targets) say(`Would install the ${label[target.app]} session hooks (${target.where}).`);
+    return 0;
+  }
+  const creds = resolveDesktopCredentialsSync(io.env);
+  // The source goes along so a browser sign-in's token is never stored as a key.
+  const saved = connectionFrom(creds);
+  let problems = 0;
+  let codexChanged = false;
+  for (const target of targets) {
+    const harness = target.app === "claude" ? "claude-code" : "codex";
+    const outcome = installHooksWith(target.desired, harness, target.env, saved, io.cwd || process.cwd());
+    if (outcome.problem) {
+      problems += 1;
+      say(`Needs attention: the ${label[target.app]} session hooks were not installed (${outcome.problem}).`);
+    } else {
+      say(outcome.changed
+        ? `Installed the ${label[target.app]} session hooks (${target.where}).`
+        : `The ${label[target.app]} session hooks are current (${target.where}).`);
+      if (target.app === "codex" && outcome.changed) codexChanged = true;
+    }
+  }
+  if (codexChanged) say(CODEX_REVIEW_TEXT);
+  return problems;
 }
 
 const RECONCILE_USAGE = "Usage: mindgraph-mcp desktop reconcile [--dry-run] [--restore-registrations <backup file>]";
@@ -606,7 +689,7 @@ async function runReconcile(rest: string[], io: DesktopIo): Promise<void> {
     report(outcomes);
     if (backup.used) say(`Saved the entries it replaced in ${backup.file}.`);
   } else {
-    const { outcomes, backup } = reconcileRegistrations(io.env, { dryRun, agentCommand: io.agentCommand, cwd: io.cwd || process.cwd() });
+    const { outcomes, backup, hookTargets } = reconcileRegistrations(io.env, { dryRun, agentCommand: io.agentCommand, cwd: io.cwd || process.cwd() });
     report(outcomes);
     if (backup.used) say(`Saved the previous entries in ${backup.file}. Undo with: mindgraph-mcp desktop reconcile --restore-registrations ${backup.file}`);
 
@@ -629,9 +712,10 @@ async function runReconcile(rest: string[], io: DesktopIo): Promise<void> {
     }
 
     const status = desktopConnectionStatus(io.env, CLOUD_API);
-    say(status.connected && status.authMode !== "device_grant"
-      ? "Session hook entries were left as they are; desktop setup refreshes them."
-      : HOOKS_LATER_TEXT);
+    // Session hooks, under any sign-in, are refreshed with each account's
+    // binary in every Claude Code and Codex account MindGraph is registered
+    // in and that already has them.
+    problems += reconcileHooks(io, hookTargets, dryRun, say);
 
     const omarchyRefusal = evalAppConfigRefusal("Omarchy", io.env);
     if (omarchyRefusal) {
@@ -733,12 +817,19 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
   const service = serviceReport(io.env);
   const signIn = await signInReport(io.env);
   const decision = sessionConsent(cwd, io.env);
+  const expectPackaged = apps.canonical === PACKAGED_HOOK_BIN;
+  const hooks = (["claude-code", "codex"] as const).map(harness => inspectUserHooks(harness, io.env, expectPackaged));
+  // Under a browser sign-in the hooks rely on the service to renew the
+  // sign-in: without it they skip.
+  // needs_sign_in is reported without asking the service, so it says nothing
+  // about whether the service runs.
+  const hooksSkip = signIn.authMode === "device_grant" && signIn.state !== "signed_out" && signIn.state !== "needs_sign_in" && !signIn.checkedByService;
   const report = {
     v: 1,
     build: BUILD_ID,
     register: { command: apps.canonical, error: apps.canonicalError },
     apps: apps.apps,
-    service,
+    service: { ...service, hooksSkip },
     signIn,
     cwd: {
       path: cwd,
@@ -746,6 +837,10 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
       root: decision.root ?? null,
       spaceUid: decision.state === "on" ? decision.space_uid : null,
     },
+    hooks,
+    runner: { build: installedHookRunnerVersion() ?? null },
+    recognition: { entries: loadRecognitionEntries(io.env).length },
+    presence: presenceIsPrivate() ? "published" : "held",
   };
   if (rest[0] === "--json") {
     io.out(JSON.stringify(report));
@@ -766,9 +861,20 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
   io.out(service.checked
     ? printable(`Shell service: ${service.execStart ?? "no ExecStart"} · ${service.unitFileState ?? "unknown"} · ${service.activeState ?? "unknown"}${service.build ? ` · build ${service.build}` : ""}`)
     : "Shell service: could not be checked (systemctl --user unavailable)");
+  if (hooksSkip) io.out(SERVICE_STOPPED_TEXT);
   const signInText = { connected: "connected", needs_sign_in: "needs sign-in", unreachable: "unreachable", signed_out: "signed out" }[signIn.state];
   io.out(`Sign-in: ${signInText}${signIn.authMode ? ` (${signIn.authMode})` : ""}${signIn.state === "connected" && !signIn.checkedByService ? " (stored; not checked live)" : ""}`);
   io.out(printable(`This folder: ${decision.state === "on" ? `on${decision.space_uid ? ` · ${decision.space_uid}` : ""}` : decision.state}`));
+  for (const entry of hooks) {
+    const label = entry.harness === "codex" ? "Codex" : "Claude Code";
+    if (entry.error) { io.out(printable(`Session hooks (${label}): unreadable (${entry.error})`)); continue; }
+    if (!entry.owned) { io.out(`Session hooks (${label}): not installed`); continue; }
+    const review = entry.codexReview ? ` · reviewed in Codex ${entry.codexReview.reviewed} of ${entry.owned}, enabled ${entry.codexReview.enabled}` : "";
+    io.out(`Session hooks (${label}): ${entry.owned} · ${entry.form} · ${entry.canonical ? "this install" : "not this install"}${review}`);
+  }
+  io.out(`Hook runner: ${report.runner.build ? `build ${report.runner.build}` : "none"}`);
+  io.out(`Recognised repositories for hooks: ${report.recognition.entries}`);
+  io.out(report.presence === "held" ? PRESENCE_HELD_TEXT : "Session presence: published (private to you)");
 }
 
 /** `desktop setup --dev-command <absolute cli.js>`: only at a terminal. */
@@ -850,6 +956,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     let syncedAt: string | null = null;
     let decisionsCount: number | undefined;
     let lanesCount: number | undefined;
+    let serviceStopped = false;
     if (status.connected) {
       try {
         const request = rest.includes("--panel")
@@ -881,6 +988,8 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
         }
       } catch {
         // Daemon not running yet: still report connected idle bar status with zero network I/O.
+        // Under a browser sign-in the hooks rely on it, so the bar says so.
+        serviceStopped = status.authMode === "device_grant";
       }
     }
     const onCloud = status.connected && (status.authMode === "device_grant" || isCloudApiUrl(status.baseUrl));
@@ -897,6 +1006,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
       ...(onCloud ? { dashboardUrl: status.dashboardUrl || "https://mindgraph.cloud" } : {}),
       ...(activeProject ? { activeProject } : {}),
       ...(status.connected ? barServer(status.authMode, status.baseUrl) : {}),
+      ...(serviceStopped ? { serviceStopped } : {}),
     });
     io.out(rest.includes("--json") ? JSON.stringify(bar) : bar.text);
     return;
@@ -931,10 +1041,12 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     const refusal = evalHomeRefusal(io.env);
     if (refusal) throw new Error(refusal);
     const status = desktopConnectionStatus(io.env, CLOUD_API);
+    const presence = presenceIsPrivate() ? "published" : "held";
     if (rest[0] === "--json") {
-      io.out(JSON.stringify({ ...status, build: BUILD_ID }));
+      io.out(JSON.stringify({ ...status, build: BUILD_ID, ...(status.connected ? { presence } : {}) }));
     } else {
       io.out(status.connected ? `connected (${status.authMode})` : "signed_out");
+      if (status.connected) io.out(presence === "held" ? PRESENCE_HELD_TEXT : "Session presence: published (private to you)");
     }
     return;
   }

@@ -812,10 +812,22 @@ export interface ReconcileOptions {
 
 /** Move every existing MindGraph entry to this install's command. Never adds
  * an app, never touches an entry MindGraph did not write. */
-export function reconcileRegistrations(env: NodeJS.ProcessEnv, options: ReconcileOptions = {}): { outcomes: RegistrationOutcome[]; backup: RegistrationBackup } {
+/** An app account whose MindGraph entry reconcile left (or would leave) on
+ * this install, and that has session hooks. */
+export interface HookTarget {
+  app: "claude" | "codex";
+  where: string;
+  env: NodeJS.ProcessEnv;
+  desired: AgentCommand;
+}
+
+const REGISTERED_ACTIONS: RegistrationAction[] = ["migrated", "unchanged", "would_migrate"];
+
+export function reconcileRegistrations(env: NodeJS.ProcessEnv, options: ReconcileOptions = {}): { outcomes: RegistrationOutcome[]; backup: RegistrationBackup; hookTargets: HookTarget[] } {
   const backup = new RegistrationBackup(env, options.now);
   const cwd = options.cwd ?? os.homedir();
   const outcomes: RegistrationOutcome[] = [];
+  const hookTargets: HookTarget[] = [];
   for (const agent of ALL_APPS) {
     const refusal = evalRegistrationRefusal(agent, env);
     if (refusal) {
@@ -830,10 +842,14 @@ export function reconcileRegistrations(env: NodeJS.ProcessEnv, options: Reconcil
       continue;
     }
     for (const target of registrationTargets(agent, env, cwd)) {
-      outcomes.push(applyRegistration(target, desired, { backup, addMissing: false, dryRun: options.dryRun, agentCommand: options.agentCommand }));
+      const outcome = applyRegistration(target, desired, { backup, addMissing: false, dryRun: options.dryRun, agentCommand: options.agentCommand });
+      outcomes.push(outcome);
+      if ((agent === "claude" || agent === "codex") && REGISTERED_ACTIONS.includes(outcome.action)) {
+        hookTargets.push({ app: agent, where: target.where, env: target.env, desired });
+      }
     }
   }
-  return { outcomes, backup };
+  return { outcomes, backup, hookTargets };
 }
 
 /** Re-apply every entry of a backup file. The entries it replaces are backed

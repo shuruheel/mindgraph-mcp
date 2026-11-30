@@ -3,7 +3,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/cli-args.js";
-import { configureSelectedAgents, desktopRunnerRefresh } from "../src/desktop-agent.js";
+import { CODEX_REVIEW_TEXT, configureSelectedAgents, desktopRunnerRefresh } from "../src/desktop-agent.js";
 import {
   RegistrationBackup,
   UpdatePackageFirstError,
@@ -73,6 +73,10 @@ if (verb === "get") {
 // A fake packaged binary: logs its arguments (install-hooks) and succeeds.
 const FAKE_PACKAGED = `#!/bin/sh
 printf '%s org=%s\\n' "$*" "\${MINDGRAPH_ORG_ID-unset}" >> "$FAKE_PACKAGED_LOG"
+# Whether install-hooks was handed a key (never the value).
+[ -n "$FAKE_KEY_LOG" ] && printf '%s\\n' "\${MINDGRAPH_API_KEY+set}" >> "$FAKE_KEY_LOG"
+# install-hooks' line when the entries were already current.
+[ -n "$FAKE_HOOKS_UNCHANGED" ] && echo "No change: the MindGraph Codex hook entries in hooks.json are already current"
 exit 0
 `;
 
@@ -440,6 +444,30 @@ describe("safety of a change", () => {
     expect(fs.statSync(path.join(runtime, record)).mode & 0o777).toBe(0o600);
   });
 
+  it("refreshes session hooks only in accounts that have them, and never passes a browser sign-in's token", async () => {
+    const { saveDeviceAuth } = await import("../src/device-auth.js");
+    const { installCodexHooks } = await import("../src/hook-installer.js");
+    saveDeviceAuth({
+      v: 1, baseUrl: "http://127.0.0.1:9", dashboardUrl: "http://127.0.0.1:9", orgId: "org_x", accountId: "a", grantId: "g",
+      clientId: "mindgraph-omarchy", accessToken: "mg_test_not_real", refreshToken: "mg_test_not_real_refresh",
+      expiresAt: Date.now() + 3_600_000, scopes: ["graph:read"], updatedAt: new Date().toISOString(),
+    }, env);
+    seed("claude", packagedBin, ["desktop-agent", "claude-code"]);
+    seed("codex", packagedBin, ["desktop-agent", "codex"]);
+    const keyLog = path.join(tmp, "key.log");
+    const desk = io({ stdin: { isTTY: false }, stdout: { isTTY: false }, env: { ...env, FAKE_KEY_LOG: keyLog } });
+    // Neither account has MindGraph's hooks (never installed, or removed
+    // with uninstall-hooks): reconcile leaves both as they are.
+    await runDesktop(["reconcile"], desk);
+    expect(fs.existsSync(packagedLog)).toBe(false);
+    expect(desk.shown.filter(l => l.includes("were left that way; desktop setup offers them"))).toHaveLength(2);
+    // Codex has them: only Codex is refreshed, and no key reaches install-hooks.
+    installCodexHooks("user", undefined, env.CODEX_HOME!, { packaged: true });
+    await runDesktop(["reconcile"], desk);
+    expect(fs.readFileSync(packagedLog, "utf8").trim().split("\n")).toEqual(["install-hooks --harness codex --scope user org=org_x"]);
+    expect(fs.readFileSync(keyLog, "utf8").trim().split("\n")).toEqual([""]);
+  });
+
   it("rewrites the menu block only when its content changes", async () => {
     const menuDir = path.join(env.HOME!, ".config", "omarchy", "extensions");
     fs.mkdirSync(menuDir, { recursive: true });
@@ -509,7 +537,7 @@ describe("desktop setup", () => {
     expect(backups()).toHaveLength(1);
   });
 
-  it("leaves hooks alone under a browser sign-in and says when they arrive", async () => {
+  it("installs hooks under a browser sign-in, and asks for a Codex review only after a change", async () => {
     const { saveDeviceAuth } = await import("../src/device-auth.js");
     saveDeviceAuth({
       v: 1, baseUrl: "http://127.0.0.1:9", dashboardUrl: "http://127.0.0.1:9", orgId: "org_x", accountId: "a", grantId: "g",
@@ -519,8 +547,15 @@ describe("desktop setup", () => {
     const desk = io();
     const result = await configureSelectedAgents(desk, connection(desk), undefined, ["codex"]);
     expect(result.configured).toEqual(["codex"]);
-    expect(fs.existsSync(packagedLog)).toBe(false);
-    expect(desk.shown).toContain("Session hooks arrive with the next MindGraph update.");
+    expect(fs.readFileSync(packagedLog, "utf8")).toContain("install-hooks --harness codex --scope user");
+    expect(desk.shown).toContain(CODEX_REVIEW_TEXT);
+    expect(desk.shown.join("\n")).not.toContain("next MindGraph update");
+    // The same entries again: no review line.
+    const again = io();
+    const unchanged = { ...again, env: { ...again.env, FAKE_HOOKS_UNCHANGED: "1" } };
+    await configureSelectedAgents(unchanged, connection(unchanged), undefined, ["codex"]);
+    expect(again.shown).not.toContain(CODEX_REVIEW_TEXT);
+    expect(again.shown.join("\n")).toContain("installed its session hooks");
   });
 
   it("reports a foreign entry per app and still configures the others", async () => {
@@ -660,7 +695,10 @@ describe("desktop doctor", () => {
     await runDesktop(["doctor", "--json"], desk);
     expect(desk.shown[0]).toBe(desk.shown[1]);
     const report = JSON.parse(desk.shown[0]);
-    expect(Object.keys(report)).toEqual(["v", "build", "register", "apps", "service", "signIn", "cwd"]);
+    expect(Object.keys(report)).toEqual(["v", "build", "register", "apps", "service", "signIn", "cwd", "hooks", "runner", "recognition", "presence"]);
+    expect(report.hooks.map((h: { harness: string; owned: number }) => [h.harness, h.owned])).toEqual([["claude-code", 0], ["codex", 0]]);
+    expect(report.recognition).toEqual({ entries: 0 });
+    expect(report.presence).toBe("held");
     expect(report.register).toEqual({ command: packagedBin, error: null });
     const byApp = Object.fromEntries(report.apps.map((a: { app: string }) => [a.app, a]));
     expect(Object.keys(byApp.claude)).toEqual(["app", "where", "present", "canonical", "command", "args", "targetExists", "build", "issues"]);
@@ -685,6 +723,8 @@ describe("desktop doctor", () => {
     expect(desk.shown[0]).toMatch(/^MindGraph /);
     expect(desk.shown.join("\n")).toContain("Claude Code");
     expect(desk.shown.join("\n")).toContain("Sign-in: signed out");
+    expect(desk.shown).toContain("Session presence: held until MindGraph Cloud keeps it private");
+    expect(desk.shown).toContain("Session hooks (Codex): not installed");
   });
 });
 
@@ -800,7 +840,7 @@ describe("review fixes", () => {
       return { home, runner, settings, bundle };
     }
 
-    it("under a browser sign-in, linking a checkout leaves the runner, its version and Claude's settings byte-identical", async () => {
+    it("never copies a runner from a working tree, under any sign-in", async () => {
       const { saveDeviceAuth } = await import("../src/device-auth.js");
       saveDeviceAuth({
         v: 1, baseUrl: "http://127.0.0.1:9", dashboardUrl: "http://127.0.0.1:9", orgId: "org_x", accountId: "a", grantId: "g",
@@ -813,10 +853,15 @@ describe("review fixes", () => {
       expect([runner, `${runner}.version`, settings].map(f => fs.readFileSync(f))).toEqual(before);
     });
 
-    it("with an API key it still refreshes the runner", () => {
-      saveHookEnv({ apiKey: "mg_test_not_real", baseUrl: "https://api.example.invalid", agentId: "u-test" }, path.join(env.MINDGRAPH_HOME!));
+    it("refreshes the runner from an installed bundle, under a browser sign-in too", async () => {
+      const { saveDeviceAuth } = await import("../src/device-auth.js");
+      saveDeviceAuth({
+        v: 1, baseUrl: "http://127.0.0.1:9", dashboardUrl: "http://127.0.0.1:9", orgId: "org_x", accountId: "a", grantId: "g",
+        clientId: "mindgraph-omarchy", accessToken: "mg_test_not_real", refreshToken: "mg_test_not_real_refresh",
+        expiresAt: Date.now() + 3_600_000, scopes: ["graph:read"], updatedAt: new Date().toISOString(),
+      }, env);
       const { home, runner, bundle } = installOldRunner();
-      expect(desktopRunnerRefresh(env, VERSION, bundle, home)()).toContain(`Updated the hook runner to v${VERSION}`);
+      expect(desktopRunnerRefresh(env, VERSION, bundle, home, () => true)()).toContain(`Updated the hook runner to v${VERSION}`);
       expect(fs.readFileSync(`${runner}.version`, "utf8").trim()).toBe(VERSION);
     });
   });

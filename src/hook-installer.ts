@@ -4,6 +4,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { evalMode, evalUserScopeRefusal } from "./eval-guard.js";
 import { loadHookEnv, mindgraphConfigDir, mindgraphDataDir, type CuratorMode } from "./hook-env.js";
+import { MINDGRAPH_TOOL_MATCHER } from "./server-names.js";
+import { parseVersion, versionOlder } from "./build-info.js";
 
 export type HookScope = "user" | "project";
 export type HookHarness = "claude-code" | "codex";
@@ -81,8 +83,8 @@ function versionOfRunner(runner: string): string | undefined {
 /** `runner` exists and its version is unrecorded or below the gate floor. */
 function runnerFilePredatesGate(runner: string): boolean {
   if (!fs.existsSync(runner)) return false;
-  const pinned = parseSemver(versionOfRunner(runner));
-  return !pinned || semverNewer(parseSemver(GATE_MIN_VERSION)!, pinned);
+  const pinned = versionOfRunner(runner);
+  return !pinned || !parseVersion(pinned) || versionOlder(pinned, GATE_MIN_VERSION);
 }
 
 /** Copy `sourceFile` over `target` atomically and record `version` beside it. */
@@ -135,9 +137,41 @@ interface RunnerChoice {
   homeDir?: string;
   /** A POSIX runner target copied from an existing owned entry. */
   posix?: string;
+  /** Write the stable packaged command (`packagedHookCommand`). */
+  packaged?: boolean;
+}
+
+/** How `install-hooks` starts its line when the hook entries were already
+ * current, so setup can tell a real change (and only then ask for a Codex
+ * review). */
+export const HOOKS_UNCHANGED_PREFIX = "No change: the MindGraph";
+
+/** The packaged binary the stable hook command runs. */
+export const PACKAGED_HOOK_BIN = "/usr/bin/mindgraph-mcp";
+
+/**
+ * The hook command of a packaged install: the same string for every
+ * version, so an upgrade never changes a settings file and Codex never asks
+ * for a new review. It does nothing when the package is gone. The `hook`
+ * subcommand reads the event from stdin.
+ */
+export function packagedHookCommand(harness: HookHarness): string {
+  return `sh -c '[ -x ${PACKAGED_HOOK_BIN} ] || exit 0; exec ${PACKAGED_HOOK_BIN} hook --harness ${harness} --owner mindgraph'`;
+}
+
+/** `PACKAGED_HOOK_BIN` when it is the CLI running now (`cliFile`), so its
+ * hooks get the stable packaged command; undefined for an npm or development
+ * install, which keeps the pinned runner. */
+export function packagedHookBinary(cliFile: string, bin: string = PACKAGED_HOOK_BIN): string | undefined {
+  try {
+    return fs.realpathSync.native(bin) === fs.realpathSync.native(cliFile) ? bin : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function command(harness: HookHarness, choice: RunnerChoice): string {
+  if (choice.packaged) return packagedHookCommand(harness);
   if (choice.posix) return `node ${choice.posix} hook --harness ${harness} --owner mindgraph`;
   const runner = absoluteRunnerFor(choice.scope, choice.homeDir);
   const target = runner ? shellQuote(runner) : `"$HOME/${RUNNER_RELATIVE}"`;
@@ -150,14 +184,20 @@ function windowsCommand(harness: HookHarness, choice: RunnerChoice): string {
   return `node ${target} hook --harness ${harness} --owner mindgraph`;
 }
 
-/** The runner target of an owned Claude Code entry already in `settings`,
- * when it is one of the two forms this installer writes: the portable
- * `"$HOME/.mindgraph/bin/mindgraph-hook.cjs"` or a single-quoted absolute
- * path ending in `/bin/mindgraph-hook.cjs`. A refresh keeps it, so a server
- * started under some other `MINDGRAPH_HOME` never retargets existing hooks
- * at its own runner. */
-function existingRunnerTarget(settings: JsonObject): string | undefined {
-  const pattern = /^node ("\$HOME\/\.mindgraph\/bin\/mindgraph-hook\.cjs"|'\/[^']*\/bin\/mindgraph-hook\.cjs') hook --harness claude-code --owner mindgraph$/;
+/** The runner target of an owned entry already in `settings`, when it is one
+ * of the forms this installer writes: the stable packaged command, the
+ * portable `"$HOME/.mindgraph/bin/mindgraph-hook.cjs"` or a single-quoted
+ * absolute path ending in `/bin/mindgraph-hook.cjs`. A refresh keeps it, so
+ * a server started under some other `MINDGRAPH_HOME` never retargets
+ * existing hooks at its own runner, and a packaged entry stays packaged. */
+export function existingRunnerTarget(
+  settings: JsonObject,
+  harness: HookHarness = "claude-code",
+): Pick<RunnerChoice, "posix" | "packaged"> | undefined {
+  const pattern = new RegExp(
+    `^node ("\\$HOME/\\.mindgraph/bin/mindgraph-hook\\.cjs"|'/[^']*/bin/mindgraph-hook\\.cjs') hook --harness ${harness} --owner mindgraph$`,
+  );
+  const packaged = packagedHookCommand(harness);
   const hooks = settings.hooks;
   if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return undefined;
   for (const entries of Object.values(hooks as JsonObject)) {
@@ -168,8 +208,9 @@ function existingRunnerTarget(settings: JsonObject): string | undefined {
       for (const hook of inner) {
         const text = (hook as { command?: unknown })?.command;
         if (typeof text !== "string") continue;
+        if (text === packaged) return { packaged: true };
         const match = pattern.exec(text);
-        if (match) return match[1];
+        if (match) return { posix: match[1] };
       }
     }
   }
@@ -206,10 +247,8 @@ export function installHookRunner(
 ): string {
   const target = runnerPath(homeDir);
   const installed = versionOfRunner(target);
-  const pinned = parseSemver(installed);
-  const incoming = parseSemver(version);
-  if (!options.allowDowngrade && installed && pinned && incoming && semverNewer(pinned, incoming)) {
-    throw new HookRunnerDowngradeError(installed, version!);
+  if (!options.allowDowngrade && installed && version && versionOlder(version, installed)) {
+    throw new HookRunnerDowngradeError(installed, version);
   }
   keepPreviousRunner(target);
   writeRunner(sourceFile, target, version);
@@ -234,21 +273,29 @@ export function installedHookRunnerVersion(homeDir?: string): string | undefined
   return versionOfRunner(runnerPath(homeDir));
 }
 
-function parseSemver(value: string | undefined): [number, number, number] | undefined {
-  if (!value) return undefined;
-  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(value.trim());
-  if (!match) return undefined;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
+/** A recorded runner version or build id (`<version>[+g<describe>]`),
+ * parsed; undefined for anything else. */
+function runnerRelease(value: string | undefined): [number, number, number] | undefined {
+  return value && /^\d+\.\d+\.\d+(\+\S+)?$/.test(value.trim()) ? parseVersion(value) : undefined;
 }
 
-function semverNewer(
-  a: [number, number, number],
-  b: [number, number, number],
-): boolean {
-  for (let index = 0; index < 3; index += 1) {
-    if (a[index] !== b[index]) return a[index] > b[index];
+/**
+ * Where a self-heal may copy a runner from: an installed package
+ * (`/usr/lib/...`) or npm's cache or a global npm install. Never a working
+ * tree or any other bundle, whose build may be a local, uncommitted one.
+ */
+export function installedRunnerSource(bundle: string): boolean {
+  let real: string;
+  try {
+    real = fs.realpathSync.native(bundle);
+  } catch {
+    return false;
   }
-  return false;
+  const parts = real.split(path.sep);
+  if (real.startsWith(`${path.sep}usr${path.sep}lib${path.sep}`)) return true;
+  if (parts.includes("_npx")) return true;
+  const at = parts.lastIndexOf("node_modules");
+  return at >= 0 && parts[at + 1] === "mindgraph-mcp";
 }
 
 /** The first version whose hook runner checks consent. */
@@ -390,21 +437,24 @@ function refreshRunnerFile(
     if (!fs.existsSync(sourceBundle)) {
       return { refreshed: false, reason: "no_source" };
     }
-    const server = parseSemver(serverVersion);
-    if (!server) return { refreshed: false, reason: "unparseable" };
+    // Build ids (`<version>+g<describe>`) are compared, not only versions:
+    // two builds of one version differ, and the runner follows the server's.
+    if (!runnerRelease(serverVersion)) return { refreshed: false, reason: "unparseable" };
     const runnerVersion = versionOfRunner(runner);
     if (runnerVersion !== undefined) {
-      const pinned = parseSemver(runnerVersion);
-      if (!pinned) {
+      if (!runnerRelease(runnerVersion)) {
         return { refreshed: false, reason: "unparseable", runnerVersion };
       }
-      if (!semverNewer(server, pinned)) {
-        return {
-          refreshed: false,
-          reason: runnerVersion === serverVersion ? "current" : "downgrade",
-          runnerVersion,
-        };
+      if (runnerVersion === serverVersion) {
+        return { refreshed: false, reason: "current", runnerVersion };
       }
+      if (versionOlder(serverVersion, runnerVersion)) {
+        return { refreshed: false, reason: "downgrade", runnerVersion };
+      }
+      // The same version without a build on one side is the same release.
+      const sameRelease = versionOlder(runnerVersion, serverVersion) === false &&
+        (!runnerVersion.includes("+") || !serverVersion.includes("+"));
+      if (sameRelease) return { refreshed: false, reason: "current", runnerVersion };
     }
     writeRunner(sourceBundle, runner, serverVersion);
     return { refreshed: true, reason: "updated", runnerVersion };
@@ -458,7 +508,8 @@ export function versionSkewNote(
   homeDir?: string,
 ): string | undefined {
   const runnerVersion = installedHookRunnerVersion(homeDir);
-  if (!runnerVersion || runnerVersion === serverVersion) return undefined;
+  // The sidecar records a build id; the note compares releases.
+  if (!runnerVersion || runnerVersion.split("+")[0] === serverVersion.split("+")[0]) return undefined;
   return formatVersionSkewNote(runnerVersion, serverVersion);
 }
 
@@ -494,6 +545,10 @@ export interface InstallResult {
   /** Optional events whose MindGraph-owned entry this install removed
    * (`UserPromptSubmit`, `PreCompact`); entries owned by others stay. */
   removedEvents: string[];
+  /** The hooks in the file are different now. An install that changes
+   * nothing leaves the file byte-identical (Codex asks for a new review
+   * only after a real change). */
+  changed: boolean;
 }
 
 function settingsPath(
@@ -548,7 +603,7 @@ function ownedHookFor(
 }
 
 export const CLAUDE_POST_TOOL_MATCHER =
-  "mcp__mindgraph__.*|Edit|MultiEdit|Write|NotebookEdit|Bash|Task|Agent";
+  `${MINDGRAPH_TOOL_MATCHER}|Edit|MultiEdit|Write|NotebookEdit|Bash|Task|Agent`;
 
 function desiredEntries(
   harness: HookHarness,
@@ -582,7 +637,8 @@ function desiredEntries(
     ],
     PreToolUse: [
       {
-        matcher: "mcp__mindgraph__.*",
+        // Both server names MindGraph registers under (server-names.ts).
+        matcher: MINDGRAPH_TOOL_MATCHER,
         // Repository resolution over a large multi-repo workspace plus three
         // git probes can exceed 3s on the first (uncached) call; a killed
         // PreToolUse means the call goes through untagged.
@@ -683,7 +739,11 @@ function installHooks(
   codexHomeDir?: string,
   homeDir?: string,
   features: ClaudeHookFeatures = {},
-  options: { keepRunner?: boolean } = {},
+  options: {
+    keepRunner?: boolean;
+    /** The registered binary is the package's: write the stable command. */
+    packaged?: boolean;
+  } = {},
 ): InstallResult {
   // An evaluation run never writes the person's real user settings.
   const explicitDir = harness === "codex" ? codexHomeDir : homeDir;
@@ -691,7 +751,8 @@ function installHooks(
   if (refusal) throw new Error(refusal);
   const file = settingsPath(harness, scope, projectDir, codexHomeDir, homeDir);
   const settings = readSettings(file);
-  const kept = options.keepRunner && harness === "claude-code" ? existingRunnerTarget(settings) : undefined;
+  const before = JSON.stringify(settings.hooks ?? null);
+  const kept = options.keepRunner ? existingRunnerTarget(settings, harness) : undefined;
   const hooks =
     settings.hooks &&
     typeof settings.hooks === "object" &&
@@ -701,7 +762,11 @@ function installHooks(
   let added = 0;
   let updated = 0;
   const removedEvents: string[] = [];
-  const desired = desiredEntries(harness, features, { scope, homeDir, posix: kept });
+  const desired = desiredEntries(harness, features, {
+    scope,
+    homeDir,
+    ...(options.packaged ? { packaged: true } : kept ?? {}),
+  });
   // A disabled optional event loses its owned hooks; foreign hooks stay,
   // including one that shares an entry with ours.
   for (const optional of ["UserPromptSubmit", "PreCompact"]) {
@@ -732,8 +797,18 @@ function installHooks(
     hooks[event] = kept;
   }
   settings.hooks = hooks;
-  writeSettings(file, settings);
-  return { path: file, added, updated, removedEvents };
+  const changed = JSON.stringify(hooks) !== before;
+  // Rewrite only when the bytes would differ, so a repeated install leaves
+  // the file as it was.
+  const text = `${JSON.stringify(settings, null, 2)}\n`;
+  let current: string | undefined;
+  try {
+    current = fs.readFileSync(file, "utf8");
+  } catch {
+    current = undefined;
+  }
+  if (current !== text) writeSettings(file, settings);
+  return { path: file, added, updated, removedEvents, changed };
 }
 
 function uninstallHooks(
@@ -773,8 +848,11 @@ export function installClaudeHooks(
   scope: HookScope,
   projectDir = process.cwd(),
   features: ClaudeHookFeatures = {},
+  options: { packaged?: boolean; homeDir?: string } = {},
 ): InstallResult {
-  return installHooks("claude-code", scope, projectDir, undefined, undefined, features);
+  return installHooks("claude-code", scope, projectDir, undefined, options.homeDir, features, {
+    packaged: options.packaged,
+  });
 }
 
 export function uninstallClaudeHooks(
@@ -788,8 +866,11 @@ export function installCodexHooks(
   scope: HookScope,
   projectDir = process.cwd(),
   codexHomeDir?: string,
+  options: { packaged?: boolean } = {},
 ): InstallResult {
-  return installHooks("codex", scope, projectDir, codexHomeDir);
+  return installHooks("codex", scope, projectDir, codexHomeDir, undefined, {}, {
+    packaged: options.packaged,
+  });
 }
 
 export function uninstallCodexHooks(
@@ -798,4 +879,95 @@ export function uninstallCodexHooks(
   codexHomeDir?: string,
 ): { path: string; removed: number } {
   return uninstallHooks("codex", scope, projectDir, codexHomeDir);
+}
+
+/** What `desktop doctor` reports about one harness's user hook entries. */
+export interface HookEntriesReport {
+  harness: HookHarness;
+  file: string;
+  /** MindGraph-owned hooks in the file. */
+  owned: number;
+  /** `packaged` (the stable command), `runner` (the pinned runner), `mixed`
+   * or `other`; null with none. */
+  form: "packaged" | "runner" | "mixed" | "other" | null;
+  /** Every owned hook is in the form this install writes. */
+  canonical: boolean;
+  /** Codex only: how many owned hooks `config.toml` records a review for
+   * (`trusted_hash`) and marks enabled. The hash itself is not checked. */
+  codexReview?: { reviewed: number; enabled: number };
+  error?: string;
+}
+
+/** Codex's event key in `[hooks.state."<file>:<event>:<i>:<j>"]`. */
+function codexEventKey(event: string): string {
+  return event.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+}
+
+/** Read-only: the owned user-scope hook entries of `harness`. */
+export function inspectUserHooks(
+  harness: HookHarness,
+  env: NodeJS.ProcessEnv,
+  expectPackaged: boolean,
+): HookEntriesReport {
+  const home = env.HOME || os.homedir();
+  const codexHome = env.CODEX_HOME || path.join(home, ".codex");
+  const file = harness === "codex"
+    ? path.join(codexHome, "hooks.json")
+    : path.join(
+        env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : path.join(home, ".claude"),
+        "settings.json",
+      );
+  const report: HookEntriesReport = { harness, file, owned: 0, form: null, canonical: false };
+  let settings: JsonObject;
+  try {
+    settings = readSettings(file);
+  } catch (error) {
+    return { ...report, error: (error as Error).message };
+  }
+  const hooks = settings.hooks && typeof settings.hooks === "object" && !Array.isArray(settings.hooks)
+    ? (settings.hooks as JsonObject)
+    : {};
+  const runnerForm = new RegExp(
+    `^node ("\\$HOME/\\.mindgraph/bin/mindgraph-hook\\.cjs"|'/[^']*/bin/mindgraph-hook\\.cjs') hook --harness ${harness} --owner mindgraph$`,
+  );
+  const forms = new Set<string>();
+  const positions: string[] = [];
+  for (const [event, entries] of Object.entries(hooks)) {
+    if (!Array.isArray(entries)) continue;
+    entries.forEach((entry, i) => {
+      const inner = (entry as { hooks?: unknown })?.hooks;
+      if (!Array.isArray(inner)) return;
+      inner.forEach((hook, j) => {
+        const text = hookCommand(hook);
+        if (!text?.includes(OWNER_MARKER)) return;
+        report.owned += 1;
+        positions.push(`${file}:${codexEventKey(event)}:${i}:${j}`);
+        forms.add(text === packagedHookCommand(harness) ? "packaged" : runnerForm.test(text) ? "runner" : "other");
+      });
+    });
+  }
+  if (report.owned) {
+    report.form = forms.size > 1 ? "mixed" : ([...forms][0] as HookEntriesReport["form"]);
+    report.canonical = report.form === (expectPackaged ? "packaged" : "runner");
+  }
+  if (harness === "codex" && report.owned) {
+    let toml = "";
+    try {
+      toml = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
+    } catch {
+      // No config: nothing reviewed.
+    }
+    const review = { reviewed: 0, enabled: 0 };
+    for (const key of positions) {
+      const header = `[hooks.state.${JSON.stringify(key)}]`;
+      const at = toml.indexOf(header);
+      if (at < 0) continue;
+      const rest = toml.slice(at + header.length);
+      const body = rest.slice(0, rest.search(/^\s*\[/m) >= 0 ? rest.search(/^\s*\[/m) : undefined);
+      if (/^\s*trusted_hash\s*=/m.test(body)) review.reviewed += 1;
+      if (/^\s*enabled\s*=\s*true\b/m.test(body)) review.enabled += 1;
+    }
+    report.codexReview = review;
+  }
+  return report;
 }

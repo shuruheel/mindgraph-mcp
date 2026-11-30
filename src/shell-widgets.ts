@@ -425,7 +425,19 @@ export function formatBarStatus(opts: {
   dashboardUrl?: string;
   /** Basename of the most recently active repository session. */
   activeProject?: string;
+  /** The shell service is not answering under a browser sign-in: the hooks
+   * rely on it to renew the sign-in, so they will skip. */
+  serviceStopped?: boolean;
 }): OmarchyBarStatus {
+  const bar = formatBarStatusInner(opts);
+  if (!opts.connected || !opts.serviceStopped) return bar;
+  return { ...bar, tooltip: `${bar.tooltip} ${SERVICE_STOPPED_TEXT}` };
+}
+
+/** What the bar and `desktop doctor` say when the shell service is stopped. */
+export const SERVICE_STOPPED_TEXT = "MindGraph's background service is stopped, so session hooks will skip.";
+
+function formatBarStatusInner(opts: Parameters<typeof formatBarStatus>[0]): OmarchyBarStatus {
   if (!opts.connected) {
     return {
       text: "MindGraph",
