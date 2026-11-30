@@ -1,15 +1,18 @@
 name: Publish to npm
 
 on:
+  # Only a pushed release tag publishes. A `v*` tag ruleset lets only the
+  # maintainer create these tags; there is no manual dispatch.
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
 
 jobs:
   publish:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    # Must match the environment configured on the npm trusted-publisher.
+    # Must match the environment configured on the npm trusted-publisher. The
+    # environment requires the maintainer's approval before this job runs.
     environment: npm
     permissions:
       contents: read
@@ -27,13 +30,13 @@ jobs:
       # Trusted publishing (OIDC) requires npm >= 11.5.1; Node 22 ships an older npm.
       - run: npm install -g npm@latest
 
-      - run: npm install
+      - run: npm ci
       - run: npm run build
       - run: npm run lint
+      # Includes the contract tests against the loopback Cloud-rules fake.
       - run: npm run test
 
       - name: Verify tag matches package.json version
-        if: github.ref_type == 'tag'
         run: |
           TAG="${GITHUB_REF_NAME#v}"
           PKG="$(node -p "require('./package.json').version")"
@@ -50,5 +53,7 @@ jobs:
       #   Repository:         mindgraph-mcp
       #   Workflow filename:  publish.yml
       #   Environment:        npm
-      # Provenance is attached automatically.
-      - run: npm publish --access public
+      # Provenance is attached automatically. A release goes to the `next`
+      # dist-tag; the maintainer moves it to `latest` after acceptance with
+      # `npm dist-tag add mindgraph-mcp@<version> latest`.
+      - run: npm publish --access public --tag next
