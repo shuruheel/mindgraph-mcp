@@ -1,14 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.37.0 (2026-11-30)
 
 ### Added
 
-- **"Needs you" in the bar panel.** The panel now lists the blockers and decisions waiting on you (up to five, most urgent first) and your lanes (up to four). Clicking a row opens its card on the MindGraph Cloud dashboard. `desktop bar-status --json` carries them as `needsYou`, `moreNeedsYou` and `lanes`; a link from the feed is kept only when it stays on the dashboard's own address. A self-hosted server has no work feed, so the panel looks the same there.
+- **"Needs you" in the bar panel (`#108`).** The panel now lists the blockers and decisions waiting on you (up to five, most urgent first) and your lanes (up to four). Clicking a row opens its card on the MindGraph Cloud dashboard. `desktop bar-status --json` carries them as `needsYou`, `moreNeedsYou` and `lanes`; a link from the feed is kept only when it stays on the dashboard's own address. A self-hosted server has no work feed, so the panel looks the same there.
+- **Device-partitioned presence, lease keepalives & Cockpit command RPCs (`#105`).** Added device-partitioned presence reporting, lease keepalives, and Cockpit command RPC support in `shell-daemon`.
+- **Active project reporting to `shell.sock` & Omarchy bar (`#109`).** `desktop-agent` MCP shims report the resolved active project to `shell-daemon` (guarded on `shell.sock` existence so non-Omarchy/consent-gated sessions never open a socket), surfaced in `get_summary` and `desktop bar-status --json` (`activeProject` + idle tooltip).
+- **Per-machine `device_id` and `device_label` on device sign-in (`#110`).** Persists a stable per-machine ID in `~/.config/mindgraph/device-id` (mode `0600`) and sends `device_id` + sanitized hostname `device_label` on `/dashboard/connect/device` for independent per-device OAuth grants.
 
 ### Changed
 
-- **Decisions and lanes are on by default.** The default widget selection was blockers only, so pending decisions never reached the bar. A saved selection (`desktop widgets`) is kept as it is.
+- **Decisions and lanes are on by default (`#108`).** The default widget selection was blockers only, so pending decisions never reached the bar. A saved selection (`desktop widgets`) is kept as it is.
+- **Prefer `/usr/bin/mindgraph-mcp` MCP registration & migrate legacy shims (`#109`).** `desktop install` and `desktop reconcile` prefer `/usr/bin/mindgraph-mcp` when installed and automatically upgrade legacy `node .../cli.js desktop-agent` registrations across `claude`, `codex`, `agy`, and `opencode` without touching custom user MCP entries.
 
 ## 0.36.0 (2026-11-29)
 
