@@ -230,6 +230,14 @@ describe("createGraphRemoteResolver", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it("creates nothing for an unknown repository when the credential may not create a Space", async () => {
+    const { client, entity, memoryConfig } = fakeClient({ status: "absent" });
+    const resolve = createGraphRemoteResolver({ client, connection, root: "/work/widgets", canCreateSpace: false });
+    expect(await resolve({ normalizedOrigin: ORIGIN })).toEqual({ status: "ambiguous", candidateCount: 0 });
+    expect(memoryConfig).not.toHaveBeenCalled();
+    expect(entity).toHaveBeenCalledTimes(1);
+  });
+
   it("returns the Space that already owns a known repository, creating nothing", async () => {
     const { client, entity, memoryConfig } = fakeClient({ status: "existing", uid: "ent_1" });
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ node: { uid: "ent_1", space_uid: "space:team:core" } })));
@@ -242,6 +250,14 @@ describe("createGraphRemoteResolver", () => {
   it("does not choose a Space for an identity that has none", async () => {
     const { client, memoryConfig } = fakeClient({ status: "existing", uid: "ent_1" });
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ node: { uid: "ent_1" } })));
+    const resolve = createGraphRemoteResolver({ client, connection, root: "/work/widgets", fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(await resolve({ normalizedOrigin: ORIGIN })).toEqual({ status: "ambiguous", candidateCount: 1 });
+    expect(memoryConfig).not.toHaveBeenCalled();
+  });
+
+  it("does not link a repository into an agent's own Space", async () => {
+    const { client, memoryConfig } = fakeClient({ status: "existing", uid: "ent_1" });
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ node: { uid: "ent_1", space_uid: "space:agent:codex" } })));
     const resolve = createGraphRemoteResolver({ client, connection, root: "/work/widgets", fetchImpl: fetchImpl as unknown as typeof fetch });
     expect(await resolve({ normalizedOrigin: ORIGIN })).toEqual({ status: "ambiguous", candidateCount: 1 });
     expect(memoryConfig).not.toHaveBeenCalled();

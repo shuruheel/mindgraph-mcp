@@ -1,4 +1,5 @@
 import { resolveRuntimeConsent } from "./checkout-recognition.js";
+import { installBoundAgentFetch } from "./agent-identity.js";
 import { resolveDesktopCredentials } from "./desktop-credentials.js";
 import { loadDeviceAuth } from "./device-auth.js";
 import { sessionConsent } from "./session-consent.js";
@@ -738,6 +739,8 @@ async function interactiveInit(baseUrl?: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // A browser sign-in binds the agent identity on the server; see agent-identity.ts.
+  installBoundAgentFetch();
   const {
     command,
     apiKey,
@@ -1327,7 +1330,10 @@ async function main(): Promise<void> {
         const linkTo = { baseUrl: url, apiKey: creds.apiKey, orgId: creds.orgId, agentId: creds.agentId };
         const result = await autoLinkCheckout(process.cwd(), {
           version: __PACKAGE_VERSION__,
-          resolverFor: (root) => createGraphRemoteResolver({ client: graphClient(linkTo), connection: linkTo, root }),
+          resolverFor: (root) => createGraphRemoteResolver({
+            client: graphClient(linkTo), connection: linkTo, root,
+            canCreateSpace: creds.source !== "device_grant",
+          }),
         });
         if (result.linked) {
           console.error(`[mindgraph-mcp] linked ${result.repoId} to ${result.spaceUid}${result.provisioned ? " (new Space)" : ""}`);
