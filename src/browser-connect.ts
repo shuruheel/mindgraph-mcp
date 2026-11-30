@@ -11,6 +11,9 @@ const DEFAULT_CLOUD_DASHBOARD = "https://mindgraph.cloud";
 
 export const DEFAULT_DEVICE_CLIENT_ID = "mindgraph-omarchy";
 export const DEFAULT_DEVICE_SCOPES = ["graph:read", "graph:write", "board:read"] as const;
+/** Requested only when the authorization server advertises it: MindGraph
+ * refuses a sign-in that asks for a scope it does not know. */
+export const FORGET_SCOPE = "graph:forget";
 
 export interface BrowserDeviceSignInOptions {
   out?: (line: string) => void;
@@ -222,6 +225,28 @@ async function pollForDeviceCode(
  * Runs the OAuth 2.0 PKCE (RFC 7636) device authorization flow in the browser
  * and returns a validated `DeviceAuthRecord` ready for `saveDeviceAuth`.
  */
+/**
+ * The scopes the authorization server's metadata
+ * (`/.well-known/oauth-authorization-server`) lists in `scopes_supported`,
+ * or undefined when it cannot be read. Never throws.
+ */
+export async function advertisedScopes(
+  apiBaseUrl: string,
+  env: NodeJS.ProcessEnv,
+  fetchFn: typeof fetch = fetch,
+): Promise<string[] | undefined> {
+  try {
+    const url = assertEvalBaseUrl(`${apiBaseUrl}/.well-known/oauth-authorization-server`, env);
+    const res = await fetchFn(url, { redirect: "error", signal: AbortSignal.timeout(5_000) });
+    if (!res.ok) return undefined;
+    const body = (await res.json()) as { scopes_supported?: unknown };
+    const supported = body?.scopes_supported;
+    return Array.isArray(supported) ? supported.filter((s): s is string => typeof s === "string") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function browserDeviceSignIn(
   opts: BrowserDeviceSignInOptions = {},
 ): Promise<DeviceAuthRecord> {
@@ -233,7 +258,7 @@ export async function browserDeviceSignIn(
   const timeoutMs = opts.timeoutMs ?? POLL_TIMEOUT;
   const now = opts.now ?? (() => Date.now());
   const clientId = nonEmptyString(opts.clientId) ?? DEFAULT_DEVICE_CLIENT_ID;
-  const scopes = opts.scopes && opts.scopes.length > 0 ? [...opts.scopes] : [...DEFAULT_DEVICE_SCOPES];
+  const explicitScopes = opts.scopes && opts.scopes.length > 0 ? [...opts.scopes] : undefined;
 
   const dashboard = stripTrailingSlashes(
     assertHttpUrl(
@@ -243,6 +268,13 @@ export async function browserDeviceSignIn(
   );
   if (opts.apiBaseUrl) {
     assertHttpUrl(assertEvalBaseUrl(opts.apiBaseUrl, env), "API base");
+  }
+
+  const scopes = explicitScopes ?? [...DEFAULT_DEVICE_SCOPES];
+  if (!explicitScopes) {
+    const metadataBase = opts.apiBaseUrl || env.MINDGRAPH_API_URL || (isLoopbackUrl(dashboard) ? dashboard : DEFAULT_CLOUD_API);
+    const supported = await advertisedScopes(stripTrailingSlashes(metadataBase), env, fetchFn);
+    if (supported?.includes(FORGET_SCOPE)) scopes.push(FORGET_SCOPE);
   }
 
   const verifier = generatePkceVerifier();

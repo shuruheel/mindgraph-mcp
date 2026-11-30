@@ -22,6 +22,11 @@ import { tempDir } from "./fixtures/consent.js";
 let tmp: string;
 let env: NodeJS.ProcessEnv;
 
+/** Sign-in first reads the authorization server's metadata; stubs that count
+ * calls answer it with 404 (no `graph:forget`) and leave it out. */
+const METADATA_PATH = "/.well-known/oauth-authorization-server";
+const notFound = () => new Response("", { status: 404 });
+
 beforeEach(() => {
   tmp = tempDir("mg-browser-connect-");
   const store = path.join(tmp, "store");
@@ -77,6 +82,7 @@ describe("browserDeviceSignIn", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = init?.method ?? "GET";
       const body = init?.body ? String(init.body) : undefined;
+      if (url.includes(METADATA_PATH)) return notFound();
       seenRequests.push({ url, method, body });
 
       if (url.startsWith("http://127.0.0.1:18901/api/connect/device")) {
@@ -218,6 +224,7 @@ describe("browserDeviceSignIn", () => {
         pollIntervalMs: 1,
         timeoutMs: 5_000,
         fetchFn: async (input) => {
+          if (String(input).includes(METADATA_PATH)) return notFound();
           calls.push(String(input));
           return new Response(JSON.stringify({ status: "expired" }), { status: 410 });
         },
@@ -239,6 +246,7 @@ describe("browserDeviceSignIn", () => {
         pollIntervalMs: 1,
         timeoutMs: 5_000,
         fetchFn: async (input) => {
+          if (String(input).includes(METADATA_PATH)) return notFound();
           calls.push(String(input));
           return new Response(JSON.stringify({ status: "denied" }), { status: 200 });
         },
@@ -363,6 +371,7 @@ describe("browserDeviceSignIn", () => {
       timeoutMs: 5_000,
       fetchFn: async (input) => {
         const url = String(input);
+        if (url.includes(METADATA_PATH)) return notFound();
         fetchedUrls.push(url);
         return new Response(
           JSON.stringify({

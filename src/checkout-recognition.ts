@@ -10,7 +10,7 @@ import {
   type OnDecision,
   type PinnedRepository,
 } from "./consent.js";
-import { getValidDesktopToken, loadDeviceAuth } from "./device-auth.js";
+import { DesktopCredentialError, getValidDesktopToken, loadDeviceAuth } from "./device-auth.js";
 import { evalBaseUrlRefusal } from "./eval-guard.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir } from "./hook-env.js";
 import { sessionConsent } from "./session-consent.js";
@@ -873,6 +873,8 @@ export async function resolveRuntimeConsent(
     env?: NodeJS.ProcessEnv;
     fetchImpl?: typeof fetch;
     resolveRemote?: RemoteResolver;
+    /** `"never"` (hooks): use the stored token as it is and never refresh it. */
+    refresh?: "auto" | "never";
   } = {},
 ): Promise<ConsentDecision> {
   const env = opts.env ?? process.env;
@@ -905,7 +907,13 @@ export async function resolveRuntimeConsent(
       baseUrl: device.baseUrl,
       orgId: device.orgId,
       fetchImpl: opts.fetchImpl,
-      getAccessToken: async () => (await getValidDesktopToken(env))?.token ?? device.accessToken,
+      getAccessToken: async () => {
+        const valid = await getValidDesktopToken(env, { refresh: opts.refresh });
+        if (valid) return valid.token;
+        // An expired token under refresh "never": could not check, with no call.
+        if (opts.refresh === "never") throw new DesktopCredentialError("unreachable", "token-expired: the stored sign-in has expired.");
+        return device.accessToken;
+      },
     });
 
   // Only a failure of the lookup itself can mean "could not check"; anything

@@ -9,7 +9,7 @@ import { openBrowser } from "./browser-connect.js";
 import { configureAgent, configureSelectedAgents, HOOKS_LATER_TEXT, selectCodingApps } from "./desktop-agent.js";
 import { doctorApps, isProblem, reconcileRegistrations, registrationBuild, restoreRegistrations, type DoctorAppEntry, type RegistrationOutcome } from "./desktop-registration.js";
 import { BUILD_ID } from "./build-info.js";
-import { CLOUD_API, checkConnection, connection, graphClient, humanSetup, linkProject, pick, projectIdentity, reconnectPreference, record, setupConnection, type DesktopIo } from "./desktop-setup.js";
+import { CLOUD_API, checkConnection, connection, connectionFrom, graphClient, withLiveToken, type Connection, humanSetup, linkProject, pick, projectIdentity, reconnectPreference, record, setupConnection, type DesktopIo } from "./desktop-setup.js";
 import {
   addExcludedDirectory,
   addExcludedRemote,
@@ -110,10 +110,15 @@ export const SHELL_SYNC_TICK_MS = 15_000;
  * begins syncing on the next tick.
  */
 export function startShellSync(
-  daemon: { syncIfDue(): Promise<unknown> },
+  daemon: { syncIfDue(): Promise<unknown>; refreshTokenIfDue?(): Promise<unknown> },
   tickMs: number = SHELL_SYNC_TICK_MS,
 ): () => void {
-  const sync = () => { void daemon.syncIfDue().catch(() => undefined); };
+  const sync = () => {
+    // Hooks never refresh the sign-in: the daemon renews it ahead of expiry,
+    // checked on every tick so it also catches up soon after a resume.
+    void daemon.refreshTokenIfDue?.().catch(() => undefined);
+    void daemon.syncIfDue().catch(() => undefined);
+  };
   sync();
   const timer = setInterval(sync, tickMs);
   return () => clearInterval(timer);
@@ -517,7 +522,7 @@ async function welcome(io: DesktopIo): Promise<void> {
   humanSetup(io);
   // A sign-in that could not be renewed leads into a new one, not an error.
   const resolved = await resolveDesktopCredentials(io.env);
-  let saved = { baseUrl: resolved.baseUrl, apiKey: resolved.apiKey, orgId: resolved.orgId, agentId: resolved.agentId };
+  let saved: Connection = connectionFrom(resolved);
   if (!resolved.problem && (saved.apiKey || isLoopbackUrl(saved.baseUrl))) {
     io.out(printable(`Connected to ${new URL(saved.baseUrl).host}.`));
   } else {
@@ -525,6 +530,8 @@ async function welcome(io: DesktopIo): Promise<void> {
     if (!next) return;
     saved = next;
   }
+  // The app choice may stay open past the token's hour.
+  saved = withLiveToken(saved, io.env);
   await firstRunDesktopEntries(io, true);
   const selection = await selectCodingApps(io);
   if (!selection) return;
@@ -696,6 +703,8 @@ type SignInState = "connected" | "needs_sign_in" | "unreachable" | "signed_out";
 async function signInReport(env: NodeJS.ProcessEnv): Promise<{ state: SignInState; authMode: string | null; checkedByService: boolean }> {
   const status = desktopConnectionStatus(env, CLOUD_API);
   if (!status.connected) return { state: "signed_out", authMode: null, checkedByService: false };
+  // Recorded by whichever process the token endpoint refused.
+  if (status.needsSignIn) return { state: "needs_sign_in", authMode: status.authMode, checkedByService: false };
   try {
     const res = await queryShellDaemon(shellSocketPath(env), { id: "doctor", method: "get_summary" }, 800);
     const state = res.ok ? (res.result as { state?: unknown } | undefined)?.state : undefined;
@@ -967,12 +976,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   const projects = listProjects(io);
   const hadDeviceAuth = Boolean(loadDeviceAuth(io.env));
   const resolvedCreds = await resolveDesktopCredentials(io.env);
-  let saved = {
-    baseUrl: resolvedCreds.baseUrl,
-    apiKey: resolvedCreds.apiKey,
-    orgId: resolvedCreds.orgId,
-    agentId: resolvedCreds.agentId,
-  };
+  let saved: Connection = connectionFrom(resolvedCreds);
   const firstRun = (!projects.length && !hadDeviceAuth) || (!saved.apiKey && !isLoopbackUrl(saved.baseUrl));
   // A sign-in that could not be renewed: every menu action first offers a
   // new one instead of stopping with the refresh error.
@@ -983,6 +987,9 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   }
   const initialIo = io;
   io = { ...io, checkConnection: () => checkConnection(initialIo, saved) };
+  // The dialog may stay open past the token's hour: under a browser sign-in
+  // every request reads the current token instead of the one read now.
+  saved = withLiveToken(saved, io.env);
   const client = graphClient(saved, io.env);
   let repo: PinnedRepository | undefined;
   if (action === "setup" && (projects.length > 0 || hadDeviceAuth)) {
