@@ -1,0 +1,296 @@
+{
+  "contract": "mindgraph-desktop-cloud-rules",
+  "revision": 1,
+  "about": "Client-facing rules of MindGraph Cloud and the graph server that the desktop client depends on: status codes, error codes and body shapes only. test/support/cloud-rules-fake.ts serves these rules on loopback. Placeholders: a string that is exactly \"{name}\" is replaced by the value itself; \"{name}\" inside a longer string is replaced by its text.",
+
+  "token": {
+    "token_endpoint": "/oauth/token",
+    "revocation_endpoint": "/oauth/revoke",
+    "client_id": "mindgraph-omarchy",
+    "client_auth": "none",
+    "offered_scopes": ["graph:read", "graph:write", "graph:evolve", "board:read", "offline_access"],
+    "default_scope": "graph:read graph:write graph:evolve",
+    "access_token_ttl_seconds": 3600,
+    "refresh_ttl_days": 30,
+    "family_ttl_days": 180,
+    "code_ttl_seconds": 600,
+    "rotation_grace_seconds": 30,
+    "response_keys": ["access_token", "token_type", "expires_in", "scope", "refresh_token", "org_id", "account_id", "grant_id"],
+    "response_headers": { "cache-control": "no-store", "pragma": "no-cache" },
+    "error_body_keys": ["error", "error_description"],
+    "errors": {
+      "form_required": { "status": 400, "error": "invalid_request", "error_description": "the body must be application/x-www-form-urlencoded" },
+      "repeated_parameter": { "status": 400, "error": "invalid_request", "error_description": "parameters must not be repeated" },
+      "missing_parameter": { "status": 400, "error": "invalid_request", "error_description": "{name} is required" },
+      "unsupported_grant_type": { "status": 400, "error": "unsupported_grant_type", "error_description": "grant_type is not supported" },
+      "unknown_client": { "status": 401, "error": "invalid_client", "error_description": "unknown client_id" },
+      "public_client_secret": { "status": 401, "error": "invalid_client", "error_description": "this client is public and has no secret" },
+      "exchange_not_allowed": { "status": 400, "error": "unauthorized_client", "error_description": "token exchange is limited to the MCP host" },
+      "unknown_code": { "status": 400, "error": "invalid_grant", "error_description": "unknown code" },
+      "code_client_mismatch": { "status": 400, "error": "invalid_grant", "error_description": "the code was not issued to this client and redirect_uri" },
+      "code_used": { "status": 400, "error": "invalid_grant", "error_description": "the code was already used" },
+      "code_expired": { "status": 400, "error": "invalid_grant", "error_description": "the code is expired or not redeemable" },
+      "verifier_mismatch": { "status": 400, "error": "invalid_grant", "error_description": "code_verifier does not match" },
+      "grant_inactive": { "status": 400, "error": "invalid_grant", "error_description": "the grant is no longer active" },
+      "scope_not_covered": { "status": 400, "error": "invalid_grant", "error_description": "the grant does not cover the requested scope" },
+      "unknown_refresh_token": { "status": 400, "error": "invalid_grant", "error_description": "unknown refresh token" },
+      "refresh_revoked": { "status": 400, "error": "invalid_grant", "error_description": "the refresh token was revoked" },
+      "refresh_expired": { "status": 400, "error": "invalid_grant", "error_description": "the refresh token has expired" },
+      "scope_widened": { "status": 400, "error": "invalid_scope", "error_description": "scope may only narrow the grant" }
+    }
+  },
+
+  "jwt": {
+    "header": { "alg": "ES256", "typ": "at+jwt" },
+    "claims": ["iss", "sub", "org", "client_id", "grant_id", "jti", "iat", "exp", "aud", "token_use", "scope"],
+    "token_use": "api",
+    "stamped_claim": "agent_id",
+    "expiry_leeway_seconds": 60,
+    "other_bearers": "A bearer token whose header names another kid (or none) is checked as a dashboard session JWT instead: an undecodable header (fewer than three parts, or an alg that is not a JWS algorithm, such as none) is auth_invalid_jwt, any other is auth_invalid_session_jwt. Only this issuer's own tokens get auth_invalid_token.",
+    "bound_agent": "mcp:{client_host}:{sub}",
+    "client_host": "127.0.0.1",
+    "stamped_agent": "mcp:mindgraph-omarchy:{sub}",
+    "token_scope_map": { "graph:read": "read", "graph:write": "write", "graph:evolve": "evolve", "board:read": "board:read" }
+  },
+
+  "rules": {
+    "auth_missing_bearer": { "status": 401, "body": { "error": "missing Authorization: Bearer <token> header" } },
+    "auth_invalid_token": { "status": 401, "body": { "error": "invalid or expired token" } },
+    "auth_invalid_jwt": { "status": 401, "body": { "error": "invalid JWT" } },
+    "auth_invalid_session_jwt": { "status": 401, "body": { "error": "invalid or expired JWT" } },
+    "auth_invalid_api_key": { "status": 401, "body": { "error": "invalid API key" } },
+    "auth_org_mismatch": { "status": 403, "body": { "error": "x-mindgraph-org does not match the token's organization" } },
+    "management_denied": { "status": 403, "body": { "error": "OAuth access tokens cannot call management routes" } },
+    "scope_missing": { "status": 403, "body": { "error": "API key lacks required '{scope}' scope" } },
+    "presence_scope_missing": { "status": 403, "body": { "error": "API key lacks required 'write' or 'board:read' scope" } },
+    "agent_identity_mismatch": { "status": 403, "body": { "error": "agent_id '{agent_id}' does not match the authenticated agent", "code": "agent_identity_mismatch" } },
+    "scope_not_found": { "status": 404, "body": { "error": "No Space with this ID is visible to this credential", "code": "scope_not_found", "retriable": false } },
+    "space_uid_invalid": { "status": 400, "body": { "error": "space_uid must be 1..=512 bytes without surrounding whitespace", "code": "invalid_scope", "retriable": false } },
+    "scope_space_uid_invalid": { "status": 400, "body": { "error": "scope.space_uid: scope.space_uid must be 1..=512 bytes without surrounding whitespace", "code": "invalid_scope", "retriable": false } },
+    "space_uid_unsupported": { "status": 400, "body": { "error": "space_uid is not supported for {action}", "code": "space_uid_unsupported" } },
+    "space_write_forbidden": { "status": 403, "body": { "error": "identity_space_uid is not writable by this principal", "code": "space_write_forbidden" } },
+    "identity_namespace_forbidden": { "status": 403, "body": { "error": "missing capability identity:write:{namespace}", "code": "identity_namespace_forbidden" } },
+    "memory_v1_invalid_request": { "status": 400, "body": { "error": "{field}: invalid field names, values or types", "code": "invalid_request", "retriable": false } },
+    "unscoped_principal_required": { "status": 403, "body": { "error": "{operation} requires an unscoped human or organization key", "code": "unscoped_principal_required" } },
+    "ensure_space_invalid_uid": { "status": 400, "body": { "error": "space_uid must be 1..=512 bytes without surrounding whitespace", "code": "invalid_scope" } },
+    "ensure_space_reserved": { "status": 400, "body": { "error": "the org Space and agent Spaces are created by the server, not by ensure_space", "code": "invalid_scope" } },
+    "node_not_found": { "status": 404, "body": { "error": "node {uid} not found" } },
+    "invalid_origin": { "status": 400, "body": { "error": "{message}", "code": "invalid_origin" } },
+    "invalid_device_id": { "status": 400, "body": { "error": "device_id must be 1..=64 ASCII characters matching [a-zA-Z0-9._:-].", "code": "invalid_device_id" } },
+    "viewer_denied": { "status": 403, "body": { "error": "Read-only viewers may not mutate execution sessions or enqueue commands.", "code": "access_denied" } },
+    "quota_monthly_calls": { "status": 429, "body": { "error": "monthly API call limit exceeded", "plan": "{plan}", "limit": "{limit}" } }
+  },
+
+  "allowlists": {
+    "base": [
+      { "method": "GET", "path": "/v1/ontology/tools" },
+      { "method": "GET", "path": "/v1/work-dashboard/feed" },
+      { "method": "GET", "path": "/v1/work-dashboard/widgets" },
+      { "method": "GET", "path": "/v1/work-dashboard/sessions" },
+      { "method": "PUT", "path": "/v1/work-dashboard/sessions" },
+      { "method": "POST", "path": "/v1/checkouts/resolve" }
+    ],
+    "device-sessions": [
+      { "method": "GET", "path": "/v1/ontology/tools" },
+      { "method": "GET", "path": "/v1/work-dashboard/feed" },
+      { "method": "GET", "path": "/v1/work-dashboard/widgets" },
+      { "method": "GET", "path": "/v1/work-dashboard/sessions" },
+      { "method": "PUT", "path": "/v1/work-dashboard/sessions" },
+      { "method": "POST", "path": "/v1/checkouts/resolve" },
+      { "method": "GET", "path": "/v1/work-dashboard/execution-sessions" },
+      { "method": "GET", "path": "/v1/work-dashboard/devices/{device_id}/commands" },
+      { "method": "PUT", "path": "/v1/work-dashboard/devices/{device_id}/sessions" },
+      { "method": "PATCH", "path": "/v1/work-dashboard/execution-sessions/{session_id}/binding" },
+      { "method": "POST", "path": "/v1/work-dashboard/execution-sessions/{session_id}/commands" },
+      { "method": "POST", "path": "/v1/work-dashboard/execution-sessions/{session_id}/promote-ticket" },
+      { "method": "POST", "path": "/v1/work-dashboard/devices/{device_id}/commands/{command_id}/ack" }
+    ]
+  },
+
+  "scopes": {
+    "none": ["/health", "/health/deep"],
+    "admin_exact": ["/clear"],
+    "admin_prefix": ["/stats/schema-fill"],
+    "evolve": ["/evolve", "/memory/forget", "/memory/v1/forget", "/curator/undo"],
+    "read_only_post": ["/search", "/retrieve", "/retrieve/context", "/memory/v1/context", "/memory/v1/profile", "/memory/v1/list", "/traverse", "/navigate", "/nodes/batch", "/edges/batch"],
+    "work_dashboard": "GET allowlisted work-dashboard routes take board:read or read; PUT presence takes write or board:read; PATCH and POST work-dashboard routes take write; POST /v1/checkouts/resolve takes read",
+    "default": "GET and HEAD take read; every other request takes write"
+  },
+
+  "identity": {
+    "fields": ["body.agent_id", "query.agent_id", "body.by", "body.mapping.agent_id"],
+    "creator_filters": [
+      { "method": "POST", "path": "/search", "field": "body.agent_id" },
+      { "method": "POST", "path": "/search/agent", "field": "body.agent_id" },
+      { "method": "POST", "path": "/nodes/delete", "field": "body.agent_id" }
+    ],
+    "blank_is_absent": true,
+    "tolerant_header": "x-mindgraph-agent-id",
+    "checked_on": "The graph server checks these fields only where it attributes a write (the cognitive and CRUD writes, /agent/plan, /agent/governance, /memory/config, /memory/remember, /memory/forget), and ?agent_id only on DELETE /node and DELETE /edge; read routes such as /retrieve and /traverse ignore them. The fake deliberately checks every graph route, so it is stricter than production on reads. memory.v1 bodies refuse the fields as unknown instead (memory_v1_invalid_request)."
+  },
+
+  "spaces": {
+    "always_known": ["space:org"],
+    "typed_write_routes": {
+      "/reality/capture": { "field": "action", "placement": "*" },
+      "/intent/commitment": { "field": "action", "placement": "*" },
+      "/intent/deliberation": { "field": "action", "placement": ["open_decision", "add_option", "add_constraint"], "unsupported": "deliberation {action}" },
+      "/memory/session": { "field": "action", "placement": ["journal"], "unsupported": "session {action}" },
+      "/memory/distill": { "field": "output_type", "refused": ["skill"], "unsupported": "output_type {action}" },
+      "/agent/plan": { "field": "action", "placement": ["create_task"], "unsupported": "plan {action}" },
+      "/reality/entity": { "field": "action", "placement": [], "unsupported": "/reality/entity" }
+    },
+    "scoped_read_routes": ["/memory/v1/list", "/memory/v1/context", "/memory/v1/profile"],
+    "tagging_routes": ["/memory/v1/remember"],
+    "grant_checked_writes": {
+      "about": "These writes check only that the credential may write the named Space, never that it exists, and then place a node there. An unknown Space so becomes a tag-only Space: every route admits it from then on, but it has no Space node (GET /node is 404 and ensure_space still creates the node). A Space-scoped key is refused a Space outside its list with space_write_forbidden; an identity anchor also needs a namespace capability, which a Space-scoped key does not carry (identity_namespace_forbidden). A blank or absent space_uid means space:org.",
+      "routes": {
+        "/memory/remember": { "field": "space_uid" },
+        "/curator/turn": { "field": "space_uid", "skipped_by": "dry_run" },
+        "/reality/entity": { "field": "identity_space_uid", "action": "create", "requires": "identity", "namespace_capability": true }
+      }
+    },
+    "memory_v1": {
+      "prefix": "/memory/v1/",
+      "headers": { "x-mindgraph-contract": "memory.v1", "cache-control": "no-store" },
+      "echo": ["contract", "scope", "include_org_space on context and profile"],
+      "bodies": {
+        "about": "Each body admits only these fields, and scope only space_uid. An unknown top-level field (agent_id and by included, whatever their value), a missing required one or a body that is not a JSON object is memory_v1_invalid_request naming request; a problem inside scope names scope. This is checked before anything else, and the answer carries the memory.v1 headers.",
+        "/memory/v1/remember": { "fields": ["scope", "text", "custom_id", "label", "props", "confidence", "salience", "on_near_duplicate"], "required": ["scope", "text"] },
+        "/memory/v1/forget": { "fields": ["scope", "uid", "custom_id", "dry_run", "cascade", "reason"], "required": ["scope"] },
+        "/memory/v1/list": { "fields": ["scope", "project_uid", "node_filter", "limit", "cursor"], "required": ["scope"] },
+        "/memory/v1/profile": { "fields": ["scope", "project_uid", "include_org_space", "node_filter", "sections", "max_items", "format", "max_tokens"], "required": ["scope"] },
+        "/memory/v1/context": {
+          "fields": ["scope", "query", "project_uid", "include_org_space", "node_filter", "node_limit", "article_limit", "chunk_limit", "node_types", "layer", "graph_expansion_limit", "graph_max_depth", "valid_at", "as_of", "occurred_from", "occurred_to", "known_on", "sort", "ontology", "format", "max_tokens"],
+          "required": ["scope", "query"]
+        }
+      }
+    },
+    "ensure_space": {
+      "route": "/memory/config",
+      "action": "ensure_space",
+      "profiles": {
+        "member-with-roles": "unscoped_principal_required, even for a Space that exists",
+        "space-creator": "200 {space_uid, created:true, kind} for a Space with no Space node (new, or only tagged), then the Space has one; 200 {space_uid, created:false} for one that has it"
+      },
+      "kinds": { "space:project:": "project", "space:workspace:": "workspace", "default": "team" }
+    }
+  },
+
+  "recognition": {
+    "route": "/v1/checkouts/resolve",
+    "request_keys": ["normalized_origin", "normalizedOrigin"],
+    "matched": { "status": "matched", "orgId": "{org}", "spaceUid": "space:repo:{repo_id}", "repoUid": "{repo_id}" },
+    "ambiguous": { "status": "ambiguous", "candidateCount": "{count}" },
+    "new_identity": { "status": "new_identity", "spaceUid": "space:personal:{digest16}" },
+    "new_identity_digest": "first 16 hex characters of sha256(org + \":\" + sub + \":\" + lowercase(origin))"
+  },
+
+  "work_dashboard": {
+    "widgets": {
+      "cursor": "3",
+      "syncedAt": "{now}",
+      "memberId": "{member}",
+      "objectives": [],
+      "blockers": [
+        {
+          "org_id": "{org}",
+          "blocker_id": "blocker-sample-1",
+          "blocking_episode": "episode-sample-1",
+          "story_uid": "card-sample-2",
+          "lane_id": "lane-sample-1",
+          "lane_state": "active",
+          "work_state": "stopped",
+          "required_responder_id": "{member}",
+          "question": "Which fixture should the sample story use?",
+          "thread_url": "/dashboard/projects/project-sample?tab=board&card=card-sample-2"
+        }
+      ],
+      "decisions": [
+        {
+          "decision_id": "card-sample-1:revision-sample-1",
+          "story_uid": "card-sample-1",
+          "title": "Approve card-sample-1 (revision-sample-1)",
+          "requested_by": "planner",
+          "href": "/dashboard/projects/project-sample?tab=board&card=card-sample-1"
+        }
+      ],
+      "updates": [
+        {
+          "event_id": "event-sample-2",
+          "story_uid": "card-sample-3",
+          "title": "Evidence ready",
+          "summary": "The sample story attached its evidence.",
+          "href": "/dashboard/projects/project-sample?tab=board&card=card-sample-3"
+        }
+      ],
+      "tasks": [
+        {
+          "task_uid": "card-sample-1",
+          "title": "Sample story",
+          "objective_id": "objective-sample-1",
+          "lane_id": "lane-sample-1",
+          "status": "submitted",
+          "repo_id": null,
+          "branch_or_pr": null,
+          "claimed_by_session_id": null,
+          "claimed_by_executor": null,
+          "destination_url": "/dashboard/projects/project-sample?tab=board&card=card-sample-1"
+        }
+      ],
+      "lanes": [
+        {
+          "lane_id": "lane-sample-1",
+          "objective_id": "objective-sample-1",
+          "objective_uids": ["objective-sample-1"],
+          "name": "Sample lane",
+          "state": "active",
+          "href": "/dashboard/projects/project-sample?tab=lanes"
+        }
+      ]
+    },
+    "feed": {
+      "cursor": "3",
+      "reset": false,
+      "needs_you_count": 1,
+      "events": [
+        {
+          "seq": 3,
+          "event_id": "event-sample-3",
+          "cursor": "3",
+          "org_id": "{org}",
+          "project_uid": "project-sample",
+          "timestamp": "2026-01-02T03:04:05+00:00",
+          "kind": "approval_requested",
+          "story_uid": "card-sample-1",
+          "lane_id": "lane-sample-1",
+          "lane_name": "Sample lane",
+          "lane_state": "active",
+          "title": "Sample story submitted for approval",
+          "summary": "revision-sample-1 is ready for review.",
+          "actionable": true,
+          "blocker_id": null,
+          "blocker_state": null,
+          "revision_uid": "revision-sample-1",
+          "evidence_href": null
+        }
+      ]
+    },
+    "sessions": { "updated_at": null, "sessions": [] },
+    "presence_put": { "accepted": "{accepted}", "updated_at": "{now}" },
+    "device_presence_put": { "accepted": "{accepted}", "detached": 0, "device_id": "{device_id}", "lease_expires_at": "{lease_expires_at}", "updated_at": "{now}" },
+    "device_commands": { "device_id": "{device_id}", "commands": [], "expired_count": 0 },
+    "device_id_pattern": "^[a-zA-Z0-9._:-]{1,64}$"
+  },
+
+  "ontology_tools": { "tools": [] },
+
+  "governance_permit": {
+    "decision": "permit",
+    "obligations": [],
+    "fired_policies": [],
+    "shadow_fired": [],
+    "mode": "permit_default",
+    "explain": []
+  }
+}
