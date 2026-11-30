@@ -63,6 +63,52 @@ export async function selectCodingApps(io: DesktopIo): Promise<CodingAppSelectio
   return CODING_APPS.filter((_, i) => picked.has(i + 1)).map(app => app.agent);
 }
 
+export const PACKAGED_MINDGRAPH_BIN = "/usr/bin/mindgraph-mcp";
+
+/**
+ * Resolve the command + args registered for `mindgraph-desktop` MCP servers.
+ * Outside eval mode, prefers `/usr/bin/mindgraph-mcp` when installed so Node
+ * upgrades (e.g. via mise) never break existing agent registrations.
+ */
+export function desktopAgentCommand(
+  harness: string,
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { packagedBin?: string; execPath?: string; cliPath?: string } = {},
+): { command: string; args: string[] } {
+  const packagedBin = opts.packagedBin ?? PACKAGED_MINDGRAPH_BIN;
+  if (!evalMode(env)) {
+    try {
+      fs.accessSync(packagedBin, fs.constants.X_OK);
+      return { command: packagedBin, args: ["desktop-agent", harness] };
+    } catch {
+      // Fall back to current Node + CLI path when no system binary is installed.
+    }
+  }
+  return {
+    command: opts.execPath ?? process.execPath,
+    args: [opts.cliPath ?? path.resolve(process.argv[1]), "desktop-agent", harness],
+  };
+}
+
+/**
+ * True when an existing `mindgraph-desktop` registration was created by an
+ * older version embedding a Node binary + `cli.js` path for the same harness.
+ */
+export function isLegacyDesktopAgentRegistration(
+  entryCommand: string | undefined,
+  entryArgs: unknown,
+  harness: string,
+): boolean {
+  if (!entryCommand || !Array.isArray(entryArgs) || entryArgs.length !== 3) return false;
+  const [script, subcmd, registeredHarness] = entryArgs;
+  return (
+    typeof script === "string" &&
+    path.basename(script) === "cli.js" &&
+    subcmd === "desktop-agent" &&
+    registeredHarness === harness
+  );
+}
+
 // Antigravity has `mcp add|remove|list` and no hooks. The registration is the
 // whole setup; `mcp list` prints NAME TYPE STATUS COMMAND in columns.
 function configureAntigravity(io: DesktopIo, env: NodeJS.ProcessEnv, name: string, command: string, args: string[]): void {
@@ -76,7 +122,17 @@ function configureAntigravity(io: DesktopIo, env: NodeJS.ProcessEnv, name: strin
   };
   const wanted = ["stdio", "enabled", [command, ...args].join(" ")];
   const matches = (columns: string[] | undefined) => columns !== undefined && wanted.every((value, i) => columns[i + 1] === value);
-  const current = registered();
+  const isLegacyAgy = (columns: string[] | undefined): boolean => {
+    const cmdLine = columns?.[3];
+    if (!cmdLine) return false;
+    const parts = cmdLine.trim().split(/\s+/);
+    return parts.length === 4 && isLegacyDesktopAgentRegistration(parts[0], parts.slice(1), "antigravity");
+  };
+  let current = registered();
+  if (current && !matches(current) && isLegacyAgy(current)) {
+    spawnSync("agy", ["mcp", "remove", name], options);
+    current = registered();
+  }
   if (current && !matches(current)) throw new Error(`A different ${name} registration already exists in agy. Review it with agy mcp list.`);
   if (!current) {
     const add = spawnSync("agy", ["mcp", "add", name, "--", command, ...args], options);
@@ -141,14 +197,19 @@ function configureOpencodeMcp(name: string, command: string, args: string[], env
   const existing = mcp[name];
   if (existing !== undefined) {
     const entry = record(existing);
-    if (
-      entry.type !== "local" ||
-      entry.enabled === false ||
-      JSON.stringify(entry.command) !== JSON.stringify(desiredCommand)
-    ) {
+    const existingCmd = Array.isArray(entry.command) ? entry.command : [];
+    const exactMatch =
+      entry.type === "local" &&
+      entry.enabled !== false &&
+      JSON.stringify(existingCmd) === JSON.stringify(desiredCommand);
+    if (exactMatch) return file;
+    const migratableLegacy =
+      entry.type === "local" &&
+      typeof existingCmd[0] === "string" &&
+      isLegacyDesktopAgentRegistration(existingCmd[0], existingCmd.slice(1), "opencode");
+    if (!migratableLegacy) {
       throw new Error(`A different ${name} registration already exists in ${file}. Review it in OpenCode's MCP settings.`);
     }
-    return file;
   }
   config.mcp = {
     ...mcp,
@@ -209,7 +270,8 @@ async function configureSingleAgent(
   if (agent === "agy") {
     if (confirm && (await io.ask("Set up the MindGraph coding tools for agy on this desktop? [y/N] ")).trim().toLowerCase() !== "y") return false;
     checkConnection(io, saved);
-    configureAntigravity(io, { ...io.env }, "mindgraph-desktop", process.execPath, [path.resolve(process.argv[1]), "desktop-agent", "antigravity"]);
+    const agyCmd = desktopAgentCommand("antigravity", io.env);
+    configureAntigravity(io, { ...io.env }, "mindgraph-desktop", agyCmd.command, agyCmd.args);
     return true;
   }
   const harness = agent === "claude" ? "claude-code" : agent;
@@ -220,8 +282,7 @@ async function configureSingleAgent(
   const baseEnv = { ...io.env };
   const cli = path.resolve(process.argv[1]);
   const name = "mindgraph-desktop";
-  const command = process.execPath;
-  const args = [cli, "desktop-agent", harness];
+  const { command, args } = desktopAgentCommand(harness, baseEnv, { cliPath: cli });
   if (agent === "opencode") {
     if (evalMode(baseEnv) && !baseEnv.OPENCODE_CONFIG_DIR) {
       throw new Error("Refusing to modify opencode user settings during an evaluation run.");
@@ -254,10 +315,29 @@ async function configureSingleAgent(
     } catch { return false; }
   };
 
+  const isLegacyEntry = (output: string): boolean => {
+    if (agent === "claude") {
+      const cmdLine = output.split(/\r?\n/).find(l => l.trim().startsWith("Command: "));
+      const argsLine = output.split(/\r?\n/).find(l => l.trim().startsWith("Args: "));
+      if (!cmdLine || !argsLine) return false;
+      const existingCmd = cmdLine.trim().slice("Command: ".length).trim();
+      const existingArgs = argsLine.trim().slice("Args: ".length).trim().split(/\s+/);
+      return isLegacyDesktopAgentRegistration(existingCmd, existingArgs, harness);
+    }
+    try {
+      const entry = JSON.parse(output);
+      return isLegacyDesktopAgentRegistration(entry.transport?.command, entry.transport?.args, harness);
+    } catch { return false; }
+  };
+
   for (const env of targetEnvs) {
     const options = { env, cwd, encoding: "utf8" as const, timeout: 30000 };
     const read = () => spawnSync(agent, ["mcp", "get", name, ...(agent === "codex" ? ["--json"] : [])], options);
-    const current = read();
+    let current = read();
+    if (current.status === 0 && !matches(current.stdout) && isLegacyEntry(current.stdout)) {
+      spawnSync(agent, ["mcp", "remove", ...(agent === "claude" ? ["--scope", "user"] : []), name], options);
+      current = read();
+    }
     if (current.status === 0 && !matches(current.stdout)) throw new Error(`A different ${name} registration already exists in ${agent}. Review it in the agent's MCP settings.`);
     if (current.status !== 0) {
       const add = spawnSync(agent, ["mcp", "add", ...(agent === "claude" ? ["--scope", "user"] : []), name, "--", command, ...args], options);
@@ -273,7 +353,7 @@ async function configureSingleAgent(
       ...(hasDeviceAuth ? {} : { MINDGRAPH_API_KEY: saved.apiKey || "" }),
     };
     if (hasDeviceAuth) delete hookEnv.MINDGRAPH_API_KEY;
-    const hooks = spawnSync(command, [cli, "install-hooks", "--harness", hookHarness, "--scope", "user"], { ...options, env: hookEnv });
+    const hooks = spawnSync(process.execPath, [cli, "install-hooks", "--harness", hookHarness, "--scope", "user"], { ...options, env: hookEnv });
     if (hooks.status !== 0) throw new Error(`Registered the coding tools. Reopen setup to retry installing the ${agent} hooks.`);
   }
   const accountNote = discoveredHomes.length > 1 ? ` across ${discoveredHomes.length} Omarchy accounts` : "";

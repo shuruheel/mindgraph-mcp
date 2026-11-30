@@ -237,6 +237,8 @@ export interface OmarchyBarStatus {
   pendingDecisions: number;
   /** Where the connected server runs; absent when signed out. */
   server?: BarServer;
+  /** Most recently active repository name reported by a coding-agent shim. */
+  activeProject?: string;
   /** Open blockers and pending decisions, most urgent first, for the panel. */
   needsYou: BarPanelItem[];
   /** How many more wait beyond `needsYou`. */
@@ -314,6 +316,8 @@ export function formatBarStatus(opts: {
   lanes?: BarLaneInput[];
   /** Dashboard origin that feed links resolve against. */
   dashboardUrl?: string;
+  /** Basename of the most recently active repository session. */
+  activeProject?: string;
 }): OmarchyBarStatus {
   if (!opts.connected) {
     return {
@@ -391,17 +395,18 @@ export function formatBarStatus(opts: {
     };
   }
   const where = opts.serverHost ? ` (${opts.serverHost})` : "";
+  const projectSuffix = opts.activeProject ? ` · ${opts.activeProject}` : "";
   return {
     text: "MindGraph",
     tooltip: opts.server === "local"
-      ? `MindGraph on this computer${where}.`
+      ? `MindGraph on this computer${where}${projectSuffix}.`
       : opts.server === "self-hosted"
-        ? `MindGraph on your server${where}.`
+        ? `MindGraph on your server${where}${projectSuffix}.`
         : opts.feedUnsupported
-          ? "Connected · this server has no work feed."
+          ? `Connected${projectSuffix} · this server has no work feed.`
           : pausedBlockers.length > 0
-        ? `Connected · ${pausedBlockers.length} blocker(s) in paused lane(s).`
-        : `Connected · ${opts.lanesCount ?? 0} lane(s) active.`,
+        ? `Connected${projectSuffix} · ${pausedBlockers.length} blocker(s) in paused lane(s).`
+        : `Connected${projectSuffix} · ${opts.lanesCount ?? 0} lane(s) active.`,
     class: "idle",
     alt: "idle",
     connected: true,
@@ -410,5 +415,6 @@ export function formatBarStatus(opts: {
     pendingDecisions: 0,
     ...(opts.server ? { server: opts.server } : {}),
     ...panel,
+    ...(opts.activeProject ? { activeProject: opts.activeProject } : {}),
   };
 }

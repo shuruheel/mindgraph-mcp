@@ -537,11 +537,16 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     let decisions: BarDecisionInput[] = [];
     let lanes: BarLaneInput[] = [];
     let feedUnsupported = false;
+    let activeProject: string | undefined;
     if (status.connected) {
       try {
         const res = await queryShellDaemon(shellSocketPath(io.env), { id: "bar", method: "get_summary" }, 800);
         if (res.ok && res.result && typeof res.result === "object") {
           feedUnsupported = (res.result as { feed?: unknown }).feed === "unsupported";
+          const reported = (res.result as { activeProject?: { name?: unknown } | null }).activeProject;
+          if (reported && typeof reported.name === "string" && reported.name.trim()) {
+            activeProject = reported.name.trim();
+          }
           const widgets = (res.result as { widgets?: Record<string, unknown> }).widgets;
           if (widgets && typeof widgets === "object") {
             const rows = (value: unknown) => Array.isArray(value)
@@ -565,6 +570,7 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
       lanesCount: lanes.length,
       feedUnsupported,
       ...(onCloud ? { dashboardUrl: status.dashboardUrl || "https://mindgraph.cloud" } : {}),
+      ...(activeProject ? { activeProject } : {}),
       ...(status.connected ? barServer(status.authMode, status.baseUrl) : {}),
     });
     io.out(rest[0] === "--json" ? JSON.stringify(bar) : bar.text);
