@@ -20,7 +20,7 @@ import {
 import { resolveDesktopCredentials } from "./desktop-credentials.js";
 import { desktopConnectionStatus, loadDeviceAuth, revokeDeviceAuth } from "./device-auth.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hook-env.js";
-import { clearShellRuntimeState, formatBarStatus, type BarDecisionInput, type BarLaneInput, type BarServer, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type WidgetKind } from "./shell-widgets.js";
+import { clearShellRuntimeState, describeShellCadence, formatBarStatus, isBarState, loadShellCadence, saveShellCadence, SHELL_CADENCE_NAMES, type BarDecisionInput, type BarLaneInput, type BarServer, type BarState, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type ShellCadence, type WidgetKind } from "./shell-widgets.js";
 import { createShellDaemon, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
 import { loadConsentStore, pathContains, resolveConsent, writeConsent, type PinnedRepository } from "./consent.js";
@@ -92,22 +92,27 @@ export function desktopTerminal(): DesktopIo {
 }
 
 const NOTE_BYTES = 8192;
-/** How often the shell service asks MindGraph Cloud for work-feed changes. */
-export const SHELL_SYNC_INTERVAL_MS = 60_000;
+/**
+ * How often the shell service asks the daemon whether a sync is due. The
+ * daemon decides (its cadence, backoff, sign-in and quota state); a tick that
+ * is not due makes no network call.
+ */
+export const SHELL_SYNC_TICK_MS = 15_000;
 
 /**
- * Sync the shell daemon now and then on an interval; returns a stop function.
- * The daemon's own polling stops for good after a signed-out tick, so this
- * drives `syncNow()`, which rechecks the connection on every call: a desktop
- * that signs in after the service starts begins syncing on the next tick.
+ * Ask the shell daemon now and then on every tick whether a work-feed sync is
+ * due; returns a stop function. The daemon's own polling stops for good after
+ * a signed-out tick, so this drives `syncIfDue()`, which rechecks the
+ * connection on every call: a desktop that signs in after the service starts
+ * begins syncing on the next tick.
  */
 export function startShellSync(
-  daemon: { syncNow(): Promise<unknown> },
-  intervalMs: number = SHELL_SYNC_INTERVAL_MS,
+  daemon: { syncIfDue(): Promise<unknown> },
+  tickMs: number = SHELL_SYNC_TICK_MS,
 ): () => void {
-  const sync = () => { void daemon.syncNow().catch(() => undefined); };
+  const sync = () => { void daemon.syncIfDue().catch(() => undefined); };
   sync();
-  const timer = setInterval(sync, intervalMs);
+  const timer = setInterval(sync, tickMs);
   return () => clearInterval(timer);
 }
 
@@ -534,11 +539,14 @@ async function welcome(io: DesktopIo): Promise<void> {
 
 export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   const [action, ...rest] = args;
-  const validActions = ["install-menu", "uninstall-menu", "install-bar", "uninstall-bar", "private", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "bar-status", "recognition", "welcome", "exclude", "include"];
-  const validStatusArgs = (action === "status" || action === "bar-status") && (rest.length === 0 || (rest.length === 1 && rest[0] === "--json"));
-  const allowsRest = action === "status" || action === "bar-status" || action === "widgets" || action === "recognition" || action === "exclude" || action === "include";
+  const validActions = ["install-menu", "uninstall-menu", "install-bar", "uninstall-bar", "private", "setup", "remember", "recall", "resume", "disconnect", "status", "dashboard", "widgets", "shell-daemon", "shell-cadence", "bar-status", "recognition", "welcome", "exclude", "include"];
+  // bar-status also takes --panel, which the bar sends while its panel is open.
+  const statusFlags = action === "bar-status" ? ["--json", "--panel"] : ["--json"];
+  const validStatusArgs = (action === "status" || action === "bar-status") &&
+    rest.every(arg => statusFlags.includes(arg)) && new Set(rest).size === rest.length;
+  const allowsRest = action === "status" || action === "bar-status" || action === "widgets" || action === "shell-cadence" || action === "recognition" || action === "exclude" || action === "include";
   if (!validActions.includes(action) || (!allowsRest && rest.length !== 0) || ((action === "status" || action === "bar-status") && !validStatusArgs)) {
-    throw new Error("Usage: mindgraph-mcp desktop install-menu|uninstall-menu|install-bar|uninstall-bar|setup|remember|recall|resume|disconnect|status [--json]|bar-status [--json]|dashboard|widgets|shell-daemon|welcome|recognition [on|off]|exclude|include [path | --remote <origin>]");
+    throw new Error("Usage: mindgraph-mcp desktop install-menu|uninstall-menu|install-bar|uninstall-bar|setup|remember|recall|resume|disconnect|status [--json]|bar-status [--json] [--panel]|dashboard|widgets|shell-daemon|shell-cadence [normal|slow]|welcome|recognition [on|off]|exclude|include [path | --remote <origin>]");
   }
   if (action === "recognition") { await runRecognition(rest, io); return; }
   if (action === "exclude" || action === "include") return runExclusion(action, rest, io);
@@ -552,11 +560,25 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     let lanes: BarLaneInput[] = [];
     let feedUnsupported = false;
     let activeProject: string | undefined;
+    let state: BarState | undefined;
+    let syncedAt: string | null = null;
+    let decisionsCount: number | undefined;
+    let lanesCount: number | undefined;
     if (status.connected) {
       try {
-        const res = await queryShellDaemon(shellSocketPath(io.env), { id: "bar", method: "get_summary" }, 800);
+        const request = rest.includes("--panel")
+          ? { id: "bar", method: "get_summary", params: { panel: "open" } }
+          : { id: "bar", method: "get_summary" };
+        const res = await queryShellDaemon(shellSocketPath(io.env), request, 800);
         if (res.ok && res.result && typeof res.result === "object") {
-          feedUnsupported = (res.result as { feed?: unknown }).feed === "unsupported";
+          const result = res.result as { feed?: unknown; state?: unknown; syncedAt?: unknown; counts?: Record<string, unknown> };
+          feedUnsupported = result.feed === "unsupported";
+          if (isBarState(result.state)) state = result.state;
+          if (typeof result.syncedAt === "string") syncedAt = result.syncedAt;
+          // Counts cover the whole snapshot, whichever widgets are shown.
+          const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
+          decisionsCount = count(result.counts?.decisions);
+          lanesCount = count(result.counts?.lanes);
           const reported = (res.result as { activeProject?: { name?: unknown } | null }).activeProject;
           if (reported && typeof reported.name === "string" && reported.name.trim()) {
             activeProject = reported.name.trim();
@@ -578,19 +600,33 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     const onCloud = status.connected && (status.authMode === "device_grant" || isCloudApiUrl(status.baseUrl));
     const bar = formatBarStatus({
       connected: status.connected,
+      ...(state ? { state } : {}),
+      syncedAt,
       blockers,
       decisions,
       lanes,
-      lanesCount: lanes.length,
+      ...(decisionsCount !== undefined ? { decisionsCount } : {}),
+      lanesCount: lanesCount ?? lanes.length,
       feedUnsupported,
       ...(onCloud ? { dashboardUrl: status.dashboardUrl || "https://mindgraph.cloud" } : {}),
       ...(activeProject ? { activeProject } : {}),
       ...(status.connected ? barServer(status.authMode, status.baseUrl) : {}),
     });
-    io.out(rest[0] === "--json" ? JSON.stringify(bar) : bar.text);
+    io.out(rest.includes("--json") ? JSON.stringify(bar) : bar.text);
     return;
   }
   if (action === "widgets") return runWidgets(rest, io);
+  if (action === "shell-cadence") {
+    const refusal = evalHomeRefusal(io.env);
+    if (refusal) throw new Error(refusal);
+    const [choice, ...extra] = rest;
+    if (extra.length || (choice !== undefined && !SHELL_CADENCE_NAMES.includes(choice as ShellCadence))) {
+      throw new Error("Usage: mindgraph-mcp desktop shell-cadence [normal|slow]");
+    }
+    // The running daemon reads the stored choice before each sync.
+    io.out(describeShellCadence(choice ? saveShellCadence(choice as ShellCadence, io.env) : loadShellCadence(io.env)));
+    return;
+  }
   if (action === "shell-daemon") {
     const refusal = evalHomeRefusal(io.env);
     if (refusal) throw new Error(refusal);

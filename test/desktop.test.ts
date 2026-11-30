@@ -3,7 +3,7 @@ import path from "node:path";
 import { parse } from "jsonc-parser";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runOff, runOn, type ConsentIo } from "../src/consent-cli.js";
-import { barServer, isCloudApiUrl, runDesktop, SHELL_SYNC_INTERVAL_MS, startShellSync } from "../src/desktop.js";
+import { barServer, isCloudApiUrl, runDesktop, SHELL_SYNC_TICK_MS, startShellSync } from "../src/desktop.js";
 import { configureSelectedAgents, selectCodingApps } from "../src/desktop-agent.js";
 import { sessionConsent } from "../src/session-consent.js";
 import { loadConsentStore, writeConsent } from "../src/consent.js";
@@ -560,19 +560,41 @@ it("private folders lists exclusions and never excludes the folder it opens in",
   expect(loadDesktopExclusions(io.env).excludedDirectories).not.toContain(io.cwd);
 });
 
-it("syncs the shell daemon at once and then every interval, surviving failed syncs", async () => {
+it("asks the shell daemon at once and then on every tick whether a sync is due, surviving failed syncs", async () => {
   vi.useFakeTimers();
   try {
     let calls = 0;
-    const daemon = { syncNow: () => { calls += 1; return calls === 2 ? Promise.reject(new Error("offline")) : Promise.resolve(); } };
+    const daemon = { syncIfDue: () => { calls += 1; return calls === 2 ? Promise.reject(new Error("offline")) : Promise.resolve(undefined); } };
     const stop = startShellSync(daemon);
     expect(calls).toBe(1);
-    await vi.advanceTimersByTimeAsync(SHELL_SYNC_INTERVAL_MS * 2);
+    await vi.advanceTimersByTimeAsync(SHELL_SYNC_TICK_MS * 2);
     expect(calls).toBe(3);
     stop();
-    await vi.advanceTimersByTimeAsync(SHELL_SYNC_INTERVAL_MS * 2);
+    await vi.advanceTimersByTimeAsync(SHELL_SYNC_TICK_MS * 2);
     expect(calls).toBe(3);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("stores the shell cadence and keeps bar-status's flags strict", async () => {
+  const nonTty = { ...io, stdin: { isTTY: false }, stdout: { isTTY: false } };
+  await runDesktop(["shell-cadence"], nonTty);
+  expect(shown.at(-1)).toMatch(/^Shell cadence: normal\. The work feed syncs every minute/);
+  await runDesktop(["shell-cadence", "slow"], nonTty);
+  expect(shown.at(-1)).toMatch(/^Shell cadence: slow\. The work feed syncs every 5 minutes/);
+  await runDesktop(["shell-cadence"], nonTty);
+  expect(shown.at(-1)).toMatch(/^Shell cadence: slow\./);
+  await expect(runDesktop(["shell-cadence", "fast"], nonTty)).rejects.toThrow("shell-cadence [normal|slow]");
+  await expect(runDesktop(["shell-cadence", "slow", "normal"], nonTty)).rejects.toThrow("shell-cadence [normal|slow]");
+  await runDesktop(["shell-cadence", "normal"], nonTty);
+
+  // The bar sends --panel while its panel is open; anything else is still refused.
+  for (const args of [["bar-status"], ["bar-status", "--json"], ["bar-status", "--json", "--panel"], ["bar-status", "--panel", "--json"]]) {
+    await runDesktop(args, nonTty);
+  }
+  expect(JSON.parse(shown.at(-1)!)).toMatchObject({ connected: true, state: "connected" });
+  for (const args of [["bar-status", "--json", "--json"], ["bar-status", "--bogus"], ["status", "--panel"]]) {
+    await expect(runDesktop(args, nonTty)).rejects.toThrow("Usage: mindgraph-mcp desktop");
   }
 });

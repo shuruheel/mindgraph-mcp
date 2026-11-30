@@ -4,7 +4,10 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import {
+  DesktopSignInRequiredError,
+  SIGN_IN_AGAIN_TEXT,
   desktopConnectionStatus,
+  desktopSignInRequired,
   getValidDesktopToken,
   type DesktopConnectionStatus,
 } from "./device-auth.js";
@@ -12,17 +15,21 @@ import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { mindgraphRuntimeDir } from "./hook-env.js";
 import {
+  SHELL_CADENCES,
   WIDGET_KINDS,
   blockerEpisodeKey,
   clearShellRuntimeState,
   dismissBlockerAlert,
   evaluateBlockerInterruptions,
+  loadShellCadence,
   loadShellRuntimeState,
   loadWidgetPreferences,
   saveShellRuntimeState,
   saveWidgetPreferences,
+  type BarState,
   type BlockerAlert,
   type BlockerSummary,
+  type ShellCadence,
   type ShellRuntimeState,
   type WidgetKind,
   type WidgetPreferences,
@@ -47,20 +54,24 @@ export interface ObjectiveSummary {
   detail_url: string;
 }
 
+// The widget types below use the field names of Cloud's
+// `GET /v1/work-dashboard/widgets` snapshot. Links (`href`, `thread_url`,
+// `destination_url`) are dashboard-relative.
+
 export interface DecisionSummary {
   decision_id: string;
   story_uid: string;
-  prompt: string;
+  title: string;
   requested_by: string;
-  decision_url: string;
+  href: string;
 }
 
 export interface UpdateSummary {
   event_id: string;
   story_uid: string;
+  title: string;
   summary: string;
-  occurred_at: string;
-  evidence_url: string;
+  href?: string | null;
 }
 
 export interface TaskSummary {
@@ -85,9 +96,7 @@ export interface LaneSummary {
   objective_uids?: string[];
   name: string;
   state: "active" | "suspended";
-  latest_delivery?: string;
-  blocker_count?: number;
-  lane_url: string;
+  href?: string;
 }
 
 export interface LocalDeviceIdentity {
@@ -108,14 +117,8 @@ export interface ShellSummarySnapshot {
   lanes: LaneSummary[];
 }
 
-export interface ShellFeedReset {
-  reset: true;
-  snapshot?: ShellSummarySnapshot;
-}
-
-export type ShellFeedResult = ShellSummarySnapshot | ShellFeedReset;
-
-export type ShellFeedFetcher = (cursor?: string) => Promise<ShellFeedResult>;
+/** Returns the work feed's widget snapshot body; `parseWidgetSnapshot` checks it. */
+export type ShellFeedFetcher = () => Promise<unknown>;
 export type ShellPresencePusher = (sessions: SessionPresenceRecord[]) => Promise<void>;
 export type BlockerNotifier = (alert: BlockerAlert) => void | Promise<void>;
 export type QuietModeCheck = () => boolean | Promise<boolean>;
@@ -137,9 +140,39 @@ export interface ActiveProjectSummary {
   reportedAt: string;
 }
 
+/**
+ * `connected` and `signed_out` as before; with a stored sign-in the daemon
+ * can also report `needs_sign_in` (the token endpoint refused it),
+ * `limit_reached` (a monthly-quota answer paused background calls) or
+ * `offline` (the last sync failed for a network reason, or syncs have failed
+ * or not happened for three cadences).
+ */
+export type ShellConnectionState = BarState;
+
+export type ShellSyncErrorKind =
+  | "network"
+  | "needs_sign_in"
+  | "limit_reached"
+  | "denied"
+  | "server"
+  | "http"
+  | "other";
+
+export interface ShellSyncStatus {
+  /** When the daemon last asked for the work feed. */
+  lastAttemptAt: string | null;
+  /** Why that attempt failed; null after a success. */
+  lastError: { kind: ShellSyncErrorKind; message: string; at: string } | null;
+  /** The work-feed interval in force now, backoff included. */
+  intervalMs: number;
+  cadence: ShellCadence;
+  /** Background calls are paused until then after a monthly-quota answer. */
+  pausedUntil: string | null;
+}
+
 export interface ShellSummaryResponse {
   connected: boolean;
-  state: "connected" | "signed_out";
+  state: ShellConnectionState;
   authMode: DesktopConnectionStatus["authMode"];
   syncedAt: string | null;
   cursor: string | null;
@@ -147,10 +180,14 @@ export interface ShellSummaryResponse {
   enabledWidgets: WidgetKind[];
   notifyBlockers: boolean;
   dismissedEpisodes: string[];
+  /** The enabled widgets' items. */
   widgets: ShellSummaryWidgets;
+  /** Items in the whole snapshot, whichever widgets are enabled (open blockers of this org). */
   counts: Record<WidgetKind, number>;
   /** `unsupported` when the connected server has no work feed (a self-hosted server). */
   feed: ShellFeedSupport;
+  /** Present while connected. */
+  sync?: ShellSyncStatus;
   /** Most recently reported active repository from a running coding-agent shim. */
   activeProject?: ActiveProjectSummary | null;
 }
@@ -167,12 +204,13 @@ export interface ShellPingResponse {
 export interface ShellSyncResult {
   synced: boolean;
   connected: boolean;
-  resynced: boolean;
   cursor: string | null;
   syncedAt: string | null;
   alertsDelivered: number;
   openBlockers: number;
   feed?: ShellFeedSupport;
+  /** Why nothing was fetched: the sign-in needs renewing, or the monthly quota paused sync. */
+  state?: ShellConnectionState;
 }
 
 export interface ShellDaemonState {
@@ -356,24 +394,34 @@ export interface ShellDaemonOptions {
   pushPresence?: ShellPresencePusher;
   bindSessionTarget?: (params: ShellBindSessionParams) => Promise<Record<string, unknown>>;
   enqueueSessionCommand?: (params: ShellEnqueueCommandParams) => Promise<Record<string, unknown>>;
+  /** `available: false` when this Cloud offers no command queue to this credential. */
   pollDeviceCommands?: (includeRecent?: boolean) => Promise<{
     device_id: string;
     commands: ExecutionCommandRecord[];
     expired_count?: number;
+    available?: boolean;
   }>;
   ackDeviceCommand?: (params: ShellAckCommandParams) => Promise<ExecutionCommandRecord>;
   promoteSessionTicket?: (params: ShellPromoteTicketParams) => Promise<Record<string, unknown>>;
   notify?: BlockerNotifier;
   quietMode?: QuietModeCheck;
+  /** Ask `syncIfDue` on this interval; 0 (the default) leaves it to the caller. */
   pollIntervalMs?: number;
   getConnectionStatus?: () => DesktopConnectionStatus;
+  /** Clock for the cadence, backoff and pauses (tests). */
+  now?: () => number;
+  /** Where sync problems are reported, one line per distinct problem (default: stderr, the journal). */
+  log?: (line: string) => void;
 }
 
 export interface ShellDaemon {
   readonly socketPath: string;
   start(): Promise<void>;
   stop(): Promise<void>;
+  /** Fetch the work feed now, unless the sign-in needs renewing or the quota paused sync. */
   syncNow(): Promise<ShellSyncResult>;
+  /** Fetch the work feed only when the daemon's cadence says it is due. */
+  syncIfDue(): Promise<ShellSyncResult | undefined>;
   clearOnDisconnect(): void;
   getState(): ShellDaemonState;
 }
@@ -431,13 +479,31 @@ function emptyCounts(): Record<WidgetKind, number> {
   };
 }
 
-function isFeedReset(value: ShellFeedResult): value is ShellFeedReset {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "reset" in value &&
-    value.reset === true
-  );
+const SNAPSHOT_KINDS = ["objectives", "blockers", "decisions", "updates", "tasks", "lanes"] as const;
+
+/**
+ * Check a `GET /v1/work-dashboard/widgets` body and copy it into a snapshot.
+ * A missing widget array becomes `[]` and a non-object row is dropped. A body
+ * that is not an object, or has none of the widget arrays (such as the event
+ * feed's `{cursor, reset, events}`), is refused.
+ */
+export function parseWidgetSnapshot(body: unknown, now: Date = new Date()): ShellSummarySnapshot {
+  if (!isRecord(body) || !SNAPSHOT_KINDS.some((kind) => Array.isArray(body[kind]))) {
+    throw new Error("The work feed did not answer with a widget snapshot.");
+  }
+  const rows = <T>(value: unknown): T[] =>
+    Array.isArray(value) ? value.filter(isRecord).map((row) => ({ ...row }) as T) : [];
+  return {
+    ...(typeof body.cursor === "string" && body.cursor ? { cursor: body.cursor } : {}),
+    syncedAt: typeof body.syncedAt === "string" && body.syncedAt ? body.syncedAt : now.toISOString(),
+    memberId: typeof body.memberId === "string" ? body.memberId : "",
+    objectives: rows(body.objectives),
+    blockers: rows(body.blockers),
+    decisions: rows(body.decisions),
+    updates: rows(body.updates),
+    tasks: rows(body.tasks),
+    lanes: rows(body.lanes),
+  };
 }
 
 function cloneSnapshot(snapshot: ShellSummarySnapshot): ShellSummarySnapshot {
@@ -495,8 +561,117 @@ export class ShellFeedUnsupportedError extends Error {
 /** How long the daemon waits before asking a feed-less server again. */
 export const FEED_UNSUPPORTED_RECHECK_MS = 60 * 60_000;
 
-/** Renew server-side 180s device leases every 60s even when telemetry is unchanged. */
-export const PRESENCE_KEEPALIVE_MS = 60_000;
+/** The daemon asks Cloud for device commands at most this often, even when the route works. */
+export const SHELL_MIN_POLL_MS = 60_000;
+/** Ceiling of the doubling backoff after a refusal or a server error. */
+export const SHELL_MAX_BACKOFF_MS = 30 * 60_000;
+/** Background calls pause this long after a monthly-quota answer. */
+export const QUOTA_PAUSE_MS = 60 * 60_000;
+/** A device route Cloud refused is tried again after this long. */
+export const DEVICE_ROUTE_RECHECK_MS = 60 * 60_000;
+/** The bar panel polls every 15 s while open; it counts as open this long after its last poll. */
+export const PANEL_OPEN_TTL_MS = 45_000;
+/** A published coding session counts as active this long (Cloud keeps presence rows 600 s). */
+export const PRESENCE_ACTIVE_WINDOW_MS = 10 * 60_000;
+
+/** Cloud's body for an OAuth token on a `/v1` route outside its allowlist (no `code` yet). */
+export const MANAGEMENT_DENIED_MESSAGE = "OAuth access tokens cannot call management routes";
+export const SESSION_CONTROLS_UNAVAILABLE_TEXT = "This MindGraph Cloud does not offer session controls yet.";
+const QUOTA_TEXT =
+  "This organization has used its MindGraph Cloud API calls for the month; background sync pauses for an hour.";
+
+/** The doubling backoff: 60 s after the first failure, then 2, 4, 8 … minutes, at most 30. */
+export function shellBackoffMs(failures: number): number {
+  return Math.min(SHELL_MIN_POLL_MS * 2 ** Math.max(0, failures - 1), SHELL_MAX_BACKOFF_MS);
+}
+
+/**
+ * Cloud refuses this `/v1` route to OAuth (browser sign-in) tokens. Matches
+ * the code a later Cloud adds and today's exact message.
+ */
+export function isManagementDenied(status: number, body: unknown): boolean {
+  if (status !== 403 || !isRecord(body)) return false;
+  return body.code === "management_route_denied" || body.error === MANAGEMENT_DENIED_MESSAGE;
+}
+
+/** Cloud's monthly-quota answer: a 429 whose body names the plan's `limit`. */
+export function isQuotaExceeded(status: number, body: unknown): boolean {
+  return status === 429 && isRecord(body) && body.limit !== undefined && body.limit !== null;
+}
+
+/** A read-only viewer may not publish presence or steer sessions. */
+function isViewerDenied(status: number, body: unknown): boolean {
+  return status === 403 && isRecord(body) && body.code === "access_denied";
+}
+
+/** A non-2xx answer from Cloud, with its JSON body. */
+export class ShellHttpError extends Error {
+  readonly code?: string;
+
+  constructor(
+    readonly status: number,
+    readonly body: Record<string, unknown>,
+    what: string,
+  ) {
+    const code = typeof body.code === "string" && body.code ? body.code : undefined;
+    const detail = typeof body.error === "string" && body.error ? `: ${body.error}` : "";
+    super(`${what} (HTTP ${status}${code ? ` ${code}` : ""})${detail}.`.replace(/\.\.$/, "."));
+    this.name = "ShellHttpError";
+    this.code = code;
+  }
+}
+
+async function responseBody(response: Response): Promise<Record<string, unknown>> {
+  const text = await response.text().catch(() => "");
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EPIPE",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function isNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "TimeoutError" || error.name === "AbortError") return true;
+  // fetch reports the socket error as its cause.
+  const cause = (error as { cause?: unknown }).cause;
+  const source = isRecord(cause) || cause instanceof Error ? cause : error;
+  const code = (source as { code?: unknown }).code;
+  if (typeof code === "string" && NETWORK_ERROR_CODES.has(code)) return true;
+  return error instanceof TypeError && /fetch failed/i.test(error.message);
+}
+
+/** Why a call to Cloud failed, for the backoff and the bar. */
+export function classifyShellError(error: unknown): ShellSyncErrorKind {
+  if (error instanceof DesktopSignInRequiredError) return "needs_sign_in";
+  if (error instanceof ShellHttpError) {
+    if (isQuotaExceeded(error.status, error.body)) return "limit_reached";
+    if (isManagementDenied(error.status, error.body)) return "denied";
+    return error.status >= 500 ? "server" : "http";
+  }
+  if (error instanceof ShellRpcStatusError && error.code === "quota_exceeded") return "limit_reached";
+  if (isNetworkError(error)) return "network";
+  return "other";
+}
+
+function errorText(error: unknown): string {
+  return boundedString(error instanceof Error ? error.message : String(error), 240) || "Unknown error.";
+}
 
 const SAFE_PATH_SEGMENT_RE = /^[a-zA-Z0-9._:@-]{1,128}$/;
 
@@ -625,10 +800,8 @@ function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
   };
 }
 
-async function defaultFetchFeed(
-  env: NodeJS.ProcessEnv,
-  cursor?: string,
-): Promise<ShellFeedResult> {
+/** GET Cloud's widget snapshot. The event feed (`/feed`) is not a snapshot. */
+async function defaultFetchFeed(env: NodeJS.ProcessEnv): Promise<unknown> {
   const auth = await getValidDesktopToken(env);
   // A loopback server may run without an API key; it is still connected.
   const status = auth ? undefined : desktopConnectionStatus(env);
@@ -638,9 +811,6 @@ async function defaultFetchFeed(
   }
   const base = assertEvalBaseUrl(baseUrl, env).replace(/\/+$/, "");
   const url = new URL(`${base}/v1/work-dashboard/widgets`);
-  if (cursor) {
-    url.searchParams.set("cursor", cursor);
-  }
   const headers: Record<string, string> = {
     Accept: "application/json",
   };
@@ -657,17 +827,13 @@ async function defaultFetchFeed(
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
-  if (response.status === 410) {
-    return { reset: true };
-  }
   if (response.status === 404 || response.status === 405 || response.status === 501) {
     throw new ShellFeedUnsupportedError(response.status);
   }
   if (!response.ok) {
-    throw new Error(`Shell feed sync failed (HTTP ${response.status}).`);
+    throw new ShellHttpError(response.status, await responseBody(response), "Work feed sync failed");
   }
-  const payload = (await response.json()) as ShellFeedResult;
-  return payload;
+  return (await response.json()) as unknown;
 }
 
 function clonePresenceRecords(sessions: SessionPresenceRecord[]): SessionPresenceRecord[] {
@@ -693,10 +859,18 @@ class ShellRpcStatusError extends Error {
   }
 }
 
+/** Whether Cloud recently refused (or lacked) the per-device routes. */
+interface DeviceRouteMemory {
+  unavailableUntil: number;
+  now: () => number;
+  note: (channel: string, message: string) => void;
+}
+
 async function defaultPushPresence(
   env: NodeJS.ProcessEnv,
   sessions: SessionPresenceRecord[],
   device: LocalDeviceIdentity | undefined,
+  routes: DeviceRouteMemory,
 ): Promise<void> {
   const auth = await getValidDesktopToken(env);
   if (!auth) {
@@ -713,8 +887,10 @@ async function defaultPushPresence(
   }
 
   // Without a saved device id there is no device route to use: publish
-  // through the member-level route that predates it.
-  const deviceResp = device
+  // through the member-level route that predates it. The same holds for an
+  // hour after Cloud refused or lacked the device route.
+  const useDeviceRoute = device !== undefined && routes.unavailableUntil <= routes.now();
+  const deviceResp = useDeviceRoute
     ? await fetch(
         new URL(`${base}/v1/work-dashboard/devices/${encodeURIComponent(device.device_id)}/sessions`),
         {
@@ -733,25 +909,37 @@ async function defaultPushPresence(
       )
     : undefined;
   if (deviceResp?.ok) {
+    routes.unavailableUntil = 0;
     return;
   }
-  // Backward-compatible fallback for older servers before Phase 1 deployment,
-  // and the only route without a device id.
-  if (!deviceResp || deviceResp.status === 404 || deviceResp.status === 405) {
-    const legacyUrl = new URL(`${base}/v1/work-dashboard/sessions`);
-    const legacyResp = await fetch(legacyUrl, {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ sessions }),
-      redirect: "error",
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (legacyResp.ok) {
-      return;
+  if (deviceResp) {
+    const body = await responseBody(deviceResp);
+    // Fall back to the member route on a Cloud without the device route
+    // (404/405) and on one that refuses it to browser sign-in tokens.
+    const denied = isManagementDenied(deviceResp.status, body);
+    if (!denied && deviceResp.status !== 404 && deviceResp.status !== 405) {
+      throw new ShellHttpError(deviceResp.status, body, "Session presence sync failed");
     }
-    throw new Error(`Session presence sync failed (HTTP ${legacyResp.status}).`);
+    routes.unavailableUntil = routes.now() + DEVICE_ROUTE_RECHECK_MS;
+    routes.note(
+      "device routes",
+      denied
+        ? "MindGraph Cloud does not let this sign-in use the device presence route yet; publishing through the member route for an hour."
+        : `MindGraph Cloud has no device presence route (HTTP ${deviceResp.status}); publishing through the member route for an hour.`,
+    );
   }
-  throw new Error(`Session presence sync failed (HTTP ${deviceResp.status}).`);
+  const legacyUrl = new URL(`${base}/v1/work-dashboard/sessions`);
+  const legacyResp = await fetch(legacyUrl, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ sessions }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (legacyResp.ok) {
+    return;
+  }
+  throw new ShellHttpError(legacyResp.status, await responseBody(legacyResp), "Session presence sync failed");
 }
 
 const SENSITIVE_PATH_KEYS = new Set([
@@ -826,6 +1014,26 @@ async function authedCloudJsonRequest(
   return { status: response.status, data: parsed };
 }
 
+/**
+ * The RPC error for a refused session-control call. A Cloud that refuses these
+ * routes to browser sign-in tokens answers `not_available`.
+ */
+function sessionControlError(
+  status: number,
+  data: Record<string, unknown>,
+  what: string,
+): ShellRpcStatusError {
+  if (isManagementDenied(status, data)) {
+    return new ShellRpcStatusError("not_available", SESSION_CONTROLS_UNAVAILABLE_TEXT);
+  }
+  if (isQuotaExceeded(status, data)) return new ShellRpcStatusError("quota_exceeded", QUOTA_TEXT);
+  const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
+  return new ShellRpcStatusError(
+    code,
+    typeof data.error === "string" ? data.error : `${what} (HTTP ${status}).`,
+  );
+}
+
 async function defaultBindSessionTarget(
   env: NodeJS.ProcessEnv,
   params: ShellBindSessionParams,
@@ -848,13 +1056,7 @@ async function defaultBindSessionTarget(
     return { ...data, conflict: true, status };
   }
   if (status < 200 || status >= 300) {
-    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
-    throw new ShellRpcStatusError(
-      code,
-      typeof data.error === "string"
-        ? data.error
-        : `Session binding update failed (HTTP ${status}).`,
-    );
+    throw sessionControlError(status, data, "Session binding update failed");
   }
   return { ...data, conflict: false };
 }
@@ -879,11 +1081,7 @@ async function defaultEnqueueSessionCommand(
     },
   );
   if (status < 200 || status >= 300) {
-    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
-    throw new ShellRpcStatusError(
-      code,
-      typeof data.error === "string" ? data.error : `Enqueue command failed (HTTP ${status}).`,
-    );
+    throw sessionControlError(status, data, "Enqueue command failed");
   }
   return data;
 }
@@ -896,24 +1094,22 @@ async function defaultPollDeviceCommands(
   device_id: string;
   commands: ExecutionCommandRecord[];
   expired_count?: number;
+  available?: boolean;
 }> {
   // No saved device id: no command queue can be addressed to this machine.
-  if (!device) return { device_id: "", commands: [], expired_count: 0 };
+  if (!device) return { device_id: "", commands: [], expired_count: 0, available: false };
   const qs = includeRecent ? "?include_recent=true" : "";
   const { status, data } = await authedCloudJsonRequest(
     env,
     "GET",
     `/v1/work-dashboard/devices/${encodeURIComponent(device.device_id)}/commands${qs}`,
   );
-  if (status === 404 || status === 405 || status === 501) {
-    return { device_id: device.device_id, commands: [], expired_count: 0 };
+  // An older Cloud has no command queue; today's refuses it to browser sign-in tokens.
+  if (status === 404 || status === 405 || status === 501 || isManagementDenied(status, data)) {
+    return { device_id: device.device_id, commands: [], expired_count: 0, available: false };
   }
   if (status < 200 || status >= 300) {
-    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
-    throw new ShellRpcStatusError(
-      code,
-      typeof data.error === "string" ? data.error : `Poll device commands failed (HTTP ${status}).`,
-    );
+    throw new ShellHttpError(status, data, "Poll device commands failed");
   }
   return {
     device_id: typeof data.device_id === "string" ? data.device_id : device.device_id,
@@ -943,11 +1139,7 @@ async function defaultAckDeviceCommand(
     },
   );
   if (status < 200 || status >= 300) {
-    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
-    throw new ShellRpcStatusError(
-      code,
-      typeof data.error === "string" ? data.error : `Ack device command failed (HTTP ${status}).`,
-    );
+    throw sessionControlError(status, data, "Ack device command failed");
   }
   return data as unknown as ExecutionCommandRecord;
 }
@@ -967,11 +1159,7 @@ async function defaultPromoteSessionTicket(
     },
   );
   if (status < 200 || status >= 300) {
-    const code = typeof data.code === "string" && data.code ? data.code : `http_${status}`;
-    throw new ShellRpcStatusError(
-      code,
-      typeof data.error === "string" ? data.error : `Promote ticket failed (HTTP ${status}).`,
-    );
+    throw sessionControlError(status, data, "Promote ticket failed");
   }
   return data;
 }
@@ -1035,10 +1223,20 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   // MINDGRAPH_HOME throws here, before the socket is bound.
   const deviceIdentity: LocalDeviceIdentity | undefined = loadOrCreateDeviceIdentity(env);
   const deviceId = deviceIdentity?.device_id ?? "";
-  const fetchFeed: ShellFeedFetcher =
-    opts.fetchFeed ?? ((cursor) => defaultFetchFeed(env, cursor));
+  const now = opts.now ?? (() => Date.now());
+  const log = opts.log ?? ((line: string) => void process.stderr.write(`${line}\n`));
+  // One journal line per distinct problem on each channel, until it clears.
+  const logged = new Map<string, string>();
+  const note = (channel: string, message: string): void => {
+    if (logged.get(channel) === message) return;
+    logged.set(channel, message);
+    log(`MindGraph shell daemon (${channel}): ${message}`);
+  };
+  const deviceRoutes: DeviceRouteMemory = { unavailableUntil: 0, now, note };
+  const fetchFeed: ShellFeedFetcher = opts.fetchFeed ?? (() => defaultFetchFeed(env));
   const pushPresence: ShellPresencePusher =
-    opts.pushPresence ?? ((sessions) => defaultPushPresence(env, sessions, deviceIdentity));
+    opts.pushPresence ??
+    ((sessions) => defaultPushPresence(env, sessions, deviceIdentity, deviceRoutes));
   const bindSessionTarget =
     opts.bindSessionTarget ?? ((p: ShellBindSessionParams) => defaultBindSessionTarget(env, p));
   const enqueueSessionCommand =
@@ -1079,9 +1277,180 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let feedUnsupported: { baseUrl: string | undefined; recheckAt: number } | undefined;
   let feedAvailable = false;
 
+  // The daemon owns the cadence of every background call to Cloud.
+  let connectionKey: string | undefined;
+  let quotaPausedUntil = 0;
+  let presenceUpdatedAtMs = 0;
+  let panelSeenAt: number | undefined;
+  const feedSync: {
+    lastAttemptAt?: number;
+    lastSuccessAt?: number;
+    failingSince?: number;
+    failures: number;
+    lastError?: { kind: ShellSyncErrorKind; message: string; at: number };
+  } = { failures: 0 };
+  const commandPoll: {
+    lastAttemptAt?: number;
+    windowMs: number;
+    failures: number;
+    deviceId: string;
+  } = {
+    windowMs: SHELL_MIN_POLL_MS,
+    failures: 0,
+    deviceId,
+  };
+  const presenceRetry = { failures: 0, retryAt: 0 };
+  let presenceRefusedUntil = 0;
+
   function feedSupport(status: DesktopConnectionStatus): ShellFeedSupport {
     if (feedUnsupported && feedUnsupported.baseUrl === status.baseUrl) return "unsupported";
     return feedAvailable ? "available" : "unknown";
+  }
+
+  /** Forget backoffs, pauses and refusals: a new connection starts fresh. */
+  function resetCloudState(): void {
+    quotaPausedUntil = 0;
+    feedSync.lastAttemptAt = undefined;
+    feedSync.lastSuccessAt = undefined;
+    feedSync.failingSince = undefined;
+    feedSync.failures = 0;
+    feedSync.lastError = undefined;
+    commandPoll.lastAttemptAt = undefined;
+    commandPoll.windowMs = SHELL_MIN_POLL_MS;
+    commandPoll.failures = 0;
+    commandPoll.deviceId = deviceId;
+    presenceRetry.failures = 0;
+    presenceRetry.retryAt = 0;
+    presenceRefusedUntil = 0;
+    deviceRoutes.unavailableUntil = 0;
+    logged.clear();
+  }
+
+  function noteConnection(status: DesktopConnectionStatus): void {
+    const key = [status.authMode, status.baseUrl, status.orgId, status.accountId].join("\n");
+    if (connectionKey !== undefined && connectionKey !== key) resetCloudState();
+    connectionKey = key;
+  }
+
+  function cadence() {
+    return SHELL_CADENCES[loadShellCadence(env)];
+  }
+
+  function panelOpen(t: number): boolean {
+    return panelSeenAt !== undefined && t - panelSeenAt < PANEL_OPEN_TTL_MS;
+  }
+
+  function presenceActive(t: number): boolean {
+    return sessionPresence.length > 0 && t - presenceUpdatedAtMs < PRESENCE_ACTIVE_WINDOW_MS;
+  }
+
+  /** The work-feed interval before any backoff: active or idle. */
+  function baseFeedIntervalMs(t: number): number {
+    const timings = cadence();
+    return panelOpen(t) || presenceActive(t) ? timings.activeMs : timings.idleMs;
+  }
+
+  /** Failures that back the feed off; sign-in and quota have their own gates. */
+  function feedBackingOff(): boolean {
+    const kind = feedSync.lastError?.kind;
+    if (feedSync.failures === 0 || kind === undefined) return false;
+    return kind !== "network" && kind !== "needs_sign_in" && kind !== "limit_reached";
+  }
+
+  function feedIntervalMs(t: number): number {
+    const base = baseFeedIntervalMs(t);
+    if (!feedBackingOff()) return base;
+    return Math.min(Math.max(base, shellBackoffMs(feedSync.failures)), Math.max(base, SHELL_MAX_BACKOFF_MS));
+  }
+
+  /** Why no background call may go to Cloud now, if any. Makes no network call. */
+  function backgroundBlock(): "needs_sign_in" | "limit_reached" | undefined {
+    if (desktopSignInRequired(env)) return "needs_sign_in";
+    if (quotaPausedUntil > now()) return "limit_reached";
+    return undefined;
+  }
+
+  function pauseForQuota(body?: Record<string, unknown>): void {
+    quotaPausedUntil = now() + QUOTA_PAUSE_MS;
+    const plan = typeof body?.plan === "string" && body.plan ? body.plan : undefined;
+    const limit =
+      typeof body?.limit === "number" || typeof body?.limit === "string" ? `, ${body.limit} calls` : "";
+    const detail = plan ? ` (${plan} plan${limit})` : "";
+    note(
+      "quota",
+      `MindGraph Cloud reports this organization's monthly API calls are used up${detail}; background sync pauses for an hour.`,
+    );
+  }
+
+  /** Classify a failed call, pause for a quota answer, and report it once. */
+  function cloudFailure(channel: string, error: unknown): ShellSyncErrorKind {
+    const kind = classifyShellError(error);
+    if (kind === "limit_reached") {
+      pauseForQuota(error instanceof ShellHttpError ? error.body : undefined);
+    } else {
+      note(channel, errorText(error));
+    }
+    return kind;
+  }
+
+  function connectionState(t: number): ShellConnectionState {
+    const blocked = backgroundBlock();
+    if (blocked) return blocked;
+    if (feedSync.failures > 0) {
+      if (feedSync.lastError?.kind === "network") return "offline";
+      // Server errors for three cadences.
+      const since = feedSync.failingSince;
+      if (feedBackingOff() && since !== undefined && t - since > 3 * baseFeedIntervalMs(t)) return "offline";
+    }
+    // Nothing synced for three idle cadences: the bar's data is stale.
+    const lastSuccess = feedSync.lastSuccessAt;
+    if (lastSuccess !== undefined && t - lastSuccess > 3 * cadence().idleMs) return "offline";
+    return "connected";
+  }
+
+  function syncStatus(t: number): ShellSyncStatus {
+    const iso = (ms: number | undefined) => (ms === undefined ? null : new Date(ms).toISOString());
+    const error = feedSync.lastError;
+    return {
+      lastAttemptAt: iso(feedSync.lastAttemptAt),
+      lastError: error ? { kind: error.kind, message: error.message, at: new Date(error.at).toISOString() } : null,
+      intervalMs: feedIntervalMs(t),
+      cadence: loadShellCadence(env),
+      pausedUntil: quotaPausedUntil > t ? new Date(quotaPausedUntil).toISOString() : null,
+    };
+  }
+
+  /** Why session presence is not sent to Cloud right now, if it is held back. */
+  function presenceHold(t: number): string | undefined {
+    const blocked = backgroundBlock();
+    if (blocked === "needs_sign_in") return `Session presence was not sent. ${SIGN_IN_AGAIN_TEXT}`;
+    if (blocked === "limit_reached") return `Session presence was not sent. ${QUOTA_TEXT}`;
+    if (presenceRefusedUntil > t) {
+      return "Session presence was not sent: MindGraph Cloud does not permit this member to publish it.";
+    }
+    if (presenceRetry.retryAt > t) {
+      return "Session presence was not sent: MindGraph Cloud failed recently; it is retried later.";
+    }
+    return undefined;
+  }
+
+  /** The RPC error for a session control while the sign-in or the quota holds calls back. */
+  function controlHold(): { code: string; message: string } | undefined {
+    const blocked = backgroundBlock();
+    if (blocked === "needs_sign_in") return { code: "needs_sign_in", message: SIGN_IN_AGAIN_TEXT };
+    if (blocked === "limit_reached") return { code: "quota_exceeded", message: QUOTA_TEXT };
+    return undefined;
+  }
+
+  /** The bar panel polls with `panel: "open"`: sync at once when it opens, at most once a minute. */
+  function notePanelOpen(): void {
+    const t = now();
+    const opening = !panelOpen(t);
+    panelSeenAt = t;
+    if (!opening || backgroundBlock()) return;
+    const since = feedSync.lastAttemptAt === undefined ? Infinity : t - feedSync.lastAttemptAt;
+    const floor = feedBackingOff() ? feedIntervalMs(t) : SHELL_MIN_POLL_MS;
+    if (since >= floor) void syncNow().catch(() => undefined);
   }
 
   function stopPolling(): void {
@@ -1095,8 +1464,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     stopPolling();
     if (pollIntervalMs > 0 && running && !disconnected) {
       pollTimer = setInterval(() => {
-        void syncNow().catch(() => {
-          // Background poll errors are retried on the next interval.
+        void syncIfDue().catch(() => {
+          // Background poll errors are retried when the next sync is due.
         });
       }, pollIntervalMs);
       pollTimer.unref();
@@ -1108,6 +1477,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       return { connected: false, authMode: "none" };
     }
     const status = readConnectionStatus();
+    if (status.connected) noteConnection(status);
     if (!status.connected) {
       // Credentials were removed externally; clear cached in-memory snapshot immediately.
       snapshot = undefined;
@@ -1130,6 +1500,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     snapshot = undefined;
     feedUnsupported = undefined;
     feedAvailable = false;
+    resetCloudState();
+    connectionKey = undefined;
     sessionPresence = [];
     presenceUpdatedAt = null;
     lastPushedPresenceHash = null;
@@ -1188,13 +1560,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     const counts = emptyCounts();
 
     if (snapshot) {
+      const blockers = filterBlockersForConnection(snapshot.blockers, status);
       if (enabled.has("objectives")) {
         widgets.objectives = snapshot.objectives.map((item) => ({ ...item }));
       }
       if (enabled.has("blockers")) {
-        widgets.blockers = filterBlockersForConnection(snapshot.blockers, status).map(
-          (item) => ({ ...item }),
-        );
+        widgets.blockers = blockers.map((item) => ({ ...item }));
       }
       if (enabled.has("decisions")) {
         widgets.decisions = snapshot.decisions.map((item) => ({ ...item }));
@@ -1208,18 +1579,20 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       if (enabled.has("lanes")) {
         widgets.lanes = snapshot.lanes.map((item) => ({ ...item }));
       }
-    }
-
-    for (const kind of WIDGET_KINDS) {
-      counts[kind] = widgets[kind].length;
+      // Counts come from the whole snapshot, whichever widgets are enabled.
+      const all: ShellSummaryWidgets = { ...snapshot, blockers };
+      for (const kind of WIDGET_KINDS) {
+        counts[kind] = all[kind].length;
+      }
     }
 
     const latestRuntime = loadShellRuntimeState(env);
     runtime = latestRuntime;
+    const t = now();
 
     return {
       connected: true,
-      state: "connected",
+      state: connectionState(t),
       authMode: status.authMode,
       syncedAt: snapshot?.syncedAt ?? null,
       cursor: snapshot?.cursor ?? runtime.cursor ?? null,
@@ -1230,6 +1603,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       widgets,
       counts,
       feed: feedSupport(status),
+      sync: syncStatus(t),
       ...(activeProject ? { activeProject: { ...activeProject } } : {}),
     };
   }
@@ -1241,7 +1615,6 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       return {
         synced: false,
         connected: false,
-        resynced: false,
         cursor: null,
         syncedAt: null,
         alertsDelivered: 0,
@@ -1250,13 +1623,26 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     }
 
     disconnected = false;
+    noteConnection(liveStatus);
     runtime = loadShellRuntimeState(env);
-    const previousCursor = snapshot?.cursor ?? runtime.cursor;
+
+    // Nothing goes to Cloud while the sign-in needs renewing or the quota pause holds.
+    const blocked = backgroundBlock();
+    if (blocked) {
+      return {
+        synced: false,
+        connected: true,
+        cursor: snapshot?.cursor ?? null,
+        syncedAt: snapshot?.syncedAt ?? null,
+        alertsDelivered: 0,
+        openBlockers: 0,
+        state: blocked,
+      };
+    }
 
     const unsupportedResult: ShellSyncResult = {
       synced: false,
       connected: true,
-      resynced: false,
       cursor: null,
       syncedAt: null,
       alertsDelivered: 0,
@@ -1266,46 +1652,31 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (
       feedUnsupported &&
       feedUnsupported.baseUrl === liveStatus.baseUrl &&
-      Date.now() < feedUnsupported.recheckAt
+      now() < feedUnsupported.recheckAt
     ) {
       return unsupportedResult;
     }
 
-    let resynced = false;
-    let feedResult: ShellFeedResult;
-    try {
-      feedResult = await fetchFeed(previousCursor);
-    } catch (error) {
-      if (!(error instanceof ShellFeedUnsupportedError)) throw error;
-      feedUnsupported = {
-        baseUrl: liveStatus.baseUrl,
-        recheckAt: Date.now() + FEED_UNSUPPORTED_RECHECK_MS,
-      };
-      feedAvailable = false;
-      snapshot = undefined;
-      return unsupportedResult;
-    }
-    feedUnsupported = undefined;
-    feedAvailable = true;
+    const attemptAt = now();
+    feedSync.lastAttemptAt = attemptAt;
     let nextSnapshot: ShellSummarySnapshot;
-
-    if (isFeedReset(feedResult)) {
-      resynced = true;
-      if (feedResult.snapshot) {
-        nextSnapshot = cloneSnapshot(feedResult.snapshot);
-      } else {
-        const fresh = await fetchFeed(undefined);
-        if (isFeedReset(fresh)) {
-          if (!fresh.snapshot) {
-            throw new Error("Shell feed returned reset without a resync snapshot.");
-          }
-          nextSnapshot = cloneSnapshot(fresh.snapshot);
-        } else {
-          nextSnapshot = cloneSnapshot(fresh);
-        }
+    try {
+      nextSnapshot = parseWidgetSnapshot(await fetchFeed());
+    } catch (error) {
+      if (error instanceof ShellFeedUnsupportedError) {
+        feedUnsupported = {
+          baseUrl: liveStatus.baseUrl,
+          recheckAt: now() + FEED_UNSUPPORTED_RECHECK_MS,
+        };
+        feedAvailable = false;
+        snapshot = undefined;
+        return unsupportedResult;
       }
-    } else {
-      nextSnapshot = cloneSnapshot(feedResult);
+      const kind = cloudFailure("feed", error);
+      feedSync.failures += 1;
+      feedSync.failingSince ??= attemptAt;
+      feedSync.lastError = { kind, message: errorText(error), at: attemptAt };
+      throw error;
     }
 
     // If disconnect happened while fetchFeed was awaiting, discard the stale response.
@@ -1313,7 +1684,6 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       return {
         synced: false,
         connected: false,
-        resynced,
         cursor: null,
         syncedAt: null,
         alertsDelivered: 0,
@@ -1321,6 +1691,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       };
     }
 
+    // Only an accepted snapshot makes the feed available.
+    feedUnsupported = undefined;
+    feedAvailable = true;
+    feedSync.failures = 0;
+    feedSync.failingSince = undefined;
+    feedSync.lastError = undefined;
+    feedSync.lastSuccessAt = now();
+    logged.delete("feed");
     snapshot = nextSnapshot;
 
     const prefs = loadWidgetPreferences(env);
@@ -1353,12 +1731,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     return {
       synced: true,
       connected: true,
-      resynced,
       cursor: nextSnapshot.cursor ?? null,
       syncedAt: nextSnapshot.syncedAt,
       alertsDelivered: evaluation.alerts.length,
       openBlockers: evaluation.openBlockers.length,
       feed: "available",
+      state: "connected",
     };
   }
 
@@ -1366,6 +1744,21 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     const task = syncQueue.then(() => runSyncOnce());
     syncQueue = task.catch(() => undefined);
     return task;
+  }
+
+  /**
+   * The daemon's cadence: the work feed every minute while a coding session
+   * reports presence or the bar panel is open, every 10 minutes otherwise
+   * (5 and 30 with `shell-cadence slow`), doubling up to 30 minutes after a
+   * refusal or a server error. Signed-out, needs-sign-in and quota-paused
+   * ticks make no network call.
+   */
+  function syncIfDue(): Promise<ShellSyncResult | undefined> {
+    const t = now();
+    if (feedSync.lastAttemptAt !== undefined && t - feedSync.lastAttemptAt < feedIntervalMs(t)) {
+      return Promise.resolve(undefined);
+    }
+    return syncNow();
   }
 
   async function handleRpcRequest(raw: unknown): Promise<ShellRpcResponse> {
@@ -1396,6 +1789,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         }
 
         case "get_summary": {
+          // The bar panel asks with panel "open" while it is open.
+          if (params.panel === "open" && currentConnection().connected) notePanelOpen();
           return { id, ok: true, result: buildSummary() };
         }
 
@@ -1559,10 +1954,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
             const rec = sanitizeSessionPresence(item);
             if (rec) sanitized.push(rec);
           }
-          const nowMs = Date.now();
+          const nowMs = now();
           const updatedAt = new Date(nowMs).toISOString();
           sessionPresence = sanitized;
           presenceUpdatedAt = updatedAt;
+          presenceUpdatedAtMs = nowMs;
+          const keepaliveMs = cadence().keepaliveMs;
 
           const payloadHash = hashPresencePayload(sanitized);
           let cloudSynced = true;
@@ -1577,8 +1974,15 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
                 return;
               }
               const leaseKeepaliveDue =
-                sanitized.length > 0 && nowMs - lastPushedPresenceAtMs >= PRESENCE_KEEPALIVE_MS;
+                sanitized.length > 0 && nowMs - lastPushedPresenceAtMs >= keepaliveMs;
               if (payloadHash !== lastPushedPresenceHash || leaseKeepaliveDue) {
+                // Held back, not lost: the next publish after the hold sends it.
+                const held = presenceHold(nowMs);
+                if (held) {
+                  cloudSynced = false;
+                  cloudError = held;
+                  return;
+                }
                 presencePushInFlight = true;
                 try {
                   await pushPresence(clonePresenceRecords(sanitized));
@@ -1586,11 +1990,24 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
                     lastPushedPresenceHash = payloadHash;
                     lastPushedPresenceAtMs = nowMs;
                   }
+                  presenceRetry.failures = 0;
+                  presenceRetry.retryAt = 0;
+                  logged.delete("presence");
                 } catch (error) {
                   cloudSynced = false;
                   cloudError =
                     boundedString(error instanceof Error ? error.message : String(error), 200) ||
                     "Upstream presence sync failed.";
+                  if (error instanceof ShellHttpError && isViewerDenied(error.status, error.body)) {
+                    presenceRefusedUntil = nowMs + DEVICE_ROUTE_RECHECK_MS;
+                    note(
+                      "presence",
+                      "MindGraph Cloud does not permit this member to publish session presence (read-only viewer).",
+                    );
+                  } else if (cloudFailure("presence", error) === "server") {
+                    presenceRetry.failures += 1;
+                    presenceRetry.retryAt = nowMs + shellBackoffMs(presenceRetry.failures);
+                  }
                 } finally {
                   presencePushInFlight = false;
                 }
@@ -1636,6 +2053,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               error: { code: "not_connected", message: "MindGraph is not connected." },
             };
           }
+          const held = controlHold();
+          if (held) return { id, ok: false, error: held };
           const sessionId = sanitizePathSegmentId(params.session_id, 128);
           const expectedVersion =
             typeof params.expected_binding_version === "number" &&
@@ -1689,6 +2108,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               error: { code: "not_connected", message: "MindGraph is not connected." },
             };
           }
+          const held = controlHold();
+          if (held) return { id, ok: false, error: held };
           const sessionId = sanitizePathSegmentId(params.session_id, 128);
           const commandType = boundedString(params.command_type, 32);
           const idempotencyKey =
@@ -1735,7 +2156,43 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               },
             };
           }
-          const polled = await pollDeviceCommands(Boolean(params.include_recent));
+          // The watcher asks every few seconds; Cloud is asked at most once per
+          // window, and never while the sign-in needs renewing or quota pauses.
+          const t = now();
+          const answer = (commands: ExecutionCommandRecord[], expired = 0) => ({
+            id,
+            ok: true as const,
+            result: {
+              connected: true,
+              device_id: commandPoll.deviceId || deviceId,
+              commands: commands.map((c) => ({ ...c })),
+              expired_count: expired,
+            },
+          });
+          if (backgroundBlock()) return answer([]);
+          const lastPoll = commandPoll.lastAttemptAt;
+          if (lastPoll !== undefined && t - lastPoll < commandPoll.windowMs) return answer(cachedDeviceCommands);
+          commandPoll.lastAttemptAt = t;
+          const backOff = () => {
+            commandPoll.failures += 1;
+            commandPoll.windowMs = Math.max(shellBackoffMs(commandPoll.failures), SHELL_MIN_POLL_MS);
+            cachedDeviceCommands = [];
+          };
+          let polled: Awaited<ReturnType<typeof pollDeviceCommands>>;
+          try {
+            polled = await pollDeviceCommands(Boolean(params.include_recent));
+          } catch (error) {
+            const kind = cloudFailure("commands", error);
+            if (kind === "network") {
+              commandPoll.windowMs = Math.max(cadence().activeMs, SHELL_MIN_POLL_MS);
+              cachedDeviceCommands = [];
+            } else {
+              backOff();
+            }
+            // A server, network, sign-in or quota failure is "no commands for now".
+            if (kind === "http" || kind === "other") throw error;
+            return answer([]);
+          }
           if (disconnected) {
             return {
               id,
@@ -1748,17 +2205,23 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               },
             };
           }
+          if (polled.available === false) {
+            backOff();
+            note(
+              "commands",
+              "MindGraph Cloud offers no device command queue to this sign-in yet; polling backs off up to 30 minutes.",
+            );
+            return answer([]);
+          }
+          // Success: back to the shortest window, and the device routes work again.
+          commandPoll.failures = 0;
+          commandPoll.windowMs = Math.max(cadence().activeMs, SHELL_MIN_POLL_MS);
+          commandPoll.deviceId = polled.device_id || deviceId;
+          deviceRoutes.unavailableUntil = 0;
+          logged.delete("commands");
+          logged.delete("device routes");
           cachedDeviceCommands = polled.commands.map((c) => ({ ...c }));
-          return {
-            id,
-            ok: true,
-            result: {
-              connected: true,
-              device_id: polled.device_id,
-              commands: cachedDeviceCommands.map((c) => ({ ...c })),
-              expired_count: polled.expired_count ?? 0,
-            },
-          };
+          return answer(cachedDeviceCommands, polled.expired_count ?? 0);
         }
 
         case "ack_device_command": {
@@ -1770,6 +2233,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               error: { code: "not_connected", message: "MindGraph is not connected." },
             };
           }
+          const held = controlHold();
+          if (held) return { id, ok: false, error: held };
           const commandId = sanitizePathSegmentId(params.command_id, 128);
           const ackStatus = boundedString(params.status, 32);
           if (
@@ -1803,6 +2268,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               error: { code: "not_connected", message: "MindGraph is not connected." },
             };
           }
+          const held = controlHold();
+          if (held) return { id, ok: false, error: held };
           const sessionId = sanitizePathSegmentId(params.session_id, 128);
           const projectUid = boundedString(params.project_uid, 96);
           if (!sessionId || !projectUid) {
@@ -1851,7 +2318,22 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           };
       }
     } catch (error) {
+      if (error instanceof DesktopSignInRequiredError) {
+        return { id, ok: false, error: { code: error.code, message: boundedString(error.message, 240) } };
+      }
+      if (error instanceof ShellHttpError) {
+        if (isQuotaExceeded(error.status, error.body)) pauseForQuota(error.body);
+        return {
+          id,
+          ok: false,
+          error: {
+            code: error.code ?? `http_${error.status}`,
+            message: boundedString(error.message, 240) || "Request failed.",
+          },
+        };
+      }
       if (error instanceof ShellRpcStatusError) {
+        if (error.code === "quota_exceeded") pauseForQuota();
         return {
           id,
           ok: false,
@@ -2015,6 +2497,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     start,
     stop,
     syncNow,
+    syncIfDue,
     clearOnDisconnect,
     getState,
   };
