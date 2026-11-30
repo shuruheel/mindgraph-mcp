@@ -2,8 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  DesktopSignInRequiredError,
+  SIGN_IN_AGAIN_TEXT,
   clearDeviceAuth,
   desktopConnectionStatus,
+  desktopSignInRequired,
   deviceAuthPath,
   getValidDesktopToken,
   loadDeviceAuth,
@@ -164,5 +167,63 @@ describe("Multi-process device auth store", () => {
     expect(offlineRevoke.pendingRemoteRevocation).toBe(true);
     expect(loadDeviceAuth(env)).toBeUndefined();
     expect(clearDeviceAuth(env)).toBe(false);
+  });
+
+  it("latches needs-sign-in after invalid_grant: no further token call until device-auth.json changes", async () => {
+    saveDeviceAuth(makeRecord({ expiresAt: Date.now() - 1_000 }), env);
+    let tokenCalls = 0;
+    const fetchFn = (async () => {
+      tokenCalls += 1;
+      return new Response(JSON.stringify({ error: "invalid_grant", error_description: "the refresh token was revoked" }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    // Five concurrent callers: one token call, five refusals that name the remedy.
+    const results = await Promise.allSettled(Array.from({ length: 5 }, () => getValidDesktopToken(env, { fetchFn })));
+    expect(tokenCalls).toBe(1);
+    for (const result of results) {
+      expect(result.status).toBe("rejected");
+      const error = (result as PromiseRejectedResult).reason as DesktopSignInRequiredError;
+      expect(error).toBeInstanceOf(DesktopSignInRequiredError);
+      expect(error.code).toBe("needs_sign_in");
+      expect(error.message).toContain(SIGN_IN_AGAIN_TEXT);
+    }
+    expect(results.map((r) => ((r as PromiseRejectedResult).reason as Error).message)[0]).toContain("HTTP 400 invalid_grant");
+    expect(desktopSignInRequired(env)).toMatchObject({ reason: "invalid_grant" });
+
+    // Later calls make no network call at all.
+    await expect(getValidDesktopToken(env, { fetchFn })).rejects.toBeInstanceOf(DesktopSignInRequiredError);
+    expect(tokenCalls).toBe(1);
+
+    // A new sign-in rewrites the file, which clears the latch.
+    saveDeviceAuth(makeRecord({ accessToken: "atk_new_sign_in", expiresAt: Date.now() + 3_600_000 }), env);
+    expect(desktopSignInRequired(env)).toBeUndefined();
+    expect((await getValidDesktopToken(env, { fetchFn }))?.token).toBe("atk_new_sign_in");
+
+    // Removing the file (a disconnect) clears it too.
+    saveDeviceAuth(makeRecord({ expiresAt: Date.now() - 1_000 }), env);
+    await expect(getValidDesktopToken(env, { fetchFn })).rejects.toBeInstanceOf(DesktopSignInRequiredError);
+    expect(tokenCalls).toBe(2);
+    clearDeviceAuth(env);
+    expect(desktopSignInRequired(env)).toBeUndefined();
+  });
+
+  it("latches a session with no refresh token, but not a transient refresh failure", async () => {
+    saveDeviceAuth(makeRecord({ expiresAt: Date.now() - 1_000, refreshToken: undefined }), env);
+    await expect(getValidDesktopToken(env)).rejects.toBeInstanceOf(DesktopSignInRequiredError);
+    expect(desktopSignInRequired(env)).toMatchObject({ reason: "no_refresh_token" });
+
+    saveDeviceAuth(makeRecord({ expiresAt: Date.now() - 1_000 }), env);
+    let calls = 0;
+    const flaky = (async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ error: "temporarily_unavailable" }), { status: 503 });
+    }) as typeof fetch;
+    await expect(getValidDesktopToken(env, { fetchFn: flaky })).rejects.toThrow("HTTP 503");
+    await expect(getValidDesktopToken(env, { fetchFn: flaky })).rejects.toThrow("HTTP 503");
+    expect(calls).toBe(2);
+    expect(desktopSignInRequired(env)).toBeUndefined();
   });
 });

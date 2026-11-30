@@ -69,6 +69,74 @@ export type TokenRefreshFn = (
   scopes?: string[];
 }>;
 
+/** What the person does when the stored browser sign-in no longer works. */
+export const SIGN_IN_AGAIN_TEXT =
+  "Sign in again: open MindGraph in the app launcher, or run /usr/bin/mindgraph-mcp desktop welcome.";
+
+/**
+ * The stored browser sign-in can no longer be refreshed: the token endpoint
+ * refused it (`invalid_grant`), or it has no refresh token. Only a new sign-in,
+ * which rewrites `device-auth.json`, helps.
+ */
+export class DesktopSignInRequiredError extends Error {
+  readonly code = "needs_sign_in";
+
+  constructor(
+    readonly reason: string,
+    detail?: string,
+  ) {
+    super(
+      `MindGraph's sign-in on this computer is no longer valid (${detail ?? reason}). ${SIGN_IN_AGAIN_TEXT}`,
+    );
+    this.name = "DesktopSignInRequiredError";
+  }
+}
+
+interface FileStamp {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+}
+
+interface SignInLatch extends FileStamp {
+  reason: string;
+  at: number;
+}
+
+// One needs-sign-in latch per device-auth.json, shared by every caller in this
+// process (feed, presence, command poll, the MCP server's refresh wrapper and
+// CLI commands). It holds until the file changes, so a refused sign-in costs
+// one token-endpoint call per process, not one per request.
+const signInLatches = new Map<string, SignInLatch>();
+
+function fileStamp(file: string): FileStamp | undefined {
+  try {
+    const stat = fs.statSync(file);
+    return { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether this process has seen the token endpoint refuse the stored sign-in,
+ * and `device-auth.json` has not changed since. A changed (or removed) file
+ * clears the latch. Makes no network call.
+ */
+export function desktopSignInRequired(
+  env: NodeJS.ProcessEnv = process.env,
+): { reason: string; at: number } | undefined {
+  const file = deviceAuthPath(env);
+  const latch = signInLatches.get(file);
+  if (!latch) return undefined;
+  const stamp = fileStamp(file);
+  if (!stamp || stamp.mtimeMs !== latch.mtimeMs || stamp.size !== latch.size || stamp.ino !== latch.ino) {
+    signInLatches.delete(file);
+    return undefined;
+  }
+  return { reason: latch.reason, at: latch.at };
+}
+
 export function deviceAuthPath(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(mindgraphConfigDir(env).dir, DEVICE_AUTH_FILENAME);
 }
@@ -262,7 +330,7 @@ async function defaultRefreshGrant(
   scopes?: string[];
 }> {
   if (!current.refreshToken) {
-    throw new Error("Device session expired and has no refresh token. Reconnect MindGraph.");
+    throw new DesktopSignInRequiredError("no_refresh_token", "the session expired and has no refresh token");
   }
   const endpoint = current.tokenEndpoint || `${current.baseUrl.replace(/\/+$/, "")}/oauth/token`;
   assertEvalBaseUrl(endpoint, env);
@@ -279,6 +347,14 @@ async function defaultRefreshGrant(
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
+    const failure = (await response.json().catch(() => undefined)) as unknown;
+    const code =
+      failure && typeof failure === "object" && typeof (failure as { error?: unknown }).error === "string"
+        ? (failure as { error: string }).error
+        : undefined;
+    if (code === "invalid_grant") {
+      throw new DesktopSignInRequiredError("invalid_grant", `HTTP ${response.status} invalid_grant`);
+    }
     throw new Error(`Device token refresh failed (HTTP ${response.status}). Reconnect MindGraph.`);
   }
   const data = (await response.json()) as Record<string, unknown>;
@@ -300,6 +376,9 @@ async function defaultRefreshGrant(
  * - Uses `device-auth.json` when present, refreshing under an exclusive file
  *   lock with double-checked re-read so concurrent processes never race.
  * - Falls back seamlessly to legacy `hooks.json` `apiKey` during migration.
+ * - Once the token endpoint refuses the sign-in (`invalid_grant`), throws
+ *   `DesktopSignInRequiredError` with no network call until
+ *   `device-auth.json` changes (see `desktopSignInRequired`).
  */
 export async function getValidDesktopToken(
   env: NodeJS.ProcessEnv = process.env,
@@ -335,10 +414,15 @@ export async function getValidDesktopToken(
     };
   }
 
+  const latched = desktopSignInRequired(env);
+  if (latched) throw new DesktopSignInRequiredError(latched.reason);
+
   const refreshed = await withTokenLock(
     env,
     async () => {
       // Double-check after acquiring lock: another process may have just rotated it.
+      const file = deviceAuthPath(env);
+      const stamp = fileStamp(file);
       const latest = loadDeviceAuth(env);
       if (!latest) {
         throw new Error("MindGraph was disconnected while refreshing credentials.");
@@ -346,9 +430,20 @@ export async function getValidDesktopToken(
       if (latest.expiresAt - now() > skewMs) {
         return latest;
       }
-      const next = opts.refresh
-        ? await opts.refresh(latest)
-        : await defaultRefreshGrant(latest, env, opts.fetchFn);
+      // A caller that waited for the lock may find the sign-in refused meanwhile.
+      const refused = desktopSignInRequired(env);
+      if (refused) throw new DesktopSignInRequiredError(refused.reason);
+      let next: Awaited<ReturnType<TokenRefreshFn>>;
+      try {
+        next = opts.refresh
+          ? await opts.refresh(latest)
+          : await defaultRefreshGrant(latest, env, opts.fetchFn);
+      } catch (error) {
+        if (error instanceof DesktopSignInRequiredError && stamp) {
+          signInLatches.set(file, { ...stamp, reason: error.reason, at: now() });
+        }
+        throw error;
+      }
       const updated: DeviceAuthRecord = {
         ...latest,
         accessToken: next.accessToken,

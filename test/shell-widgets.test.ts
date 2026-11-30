@@ -2,14 +2,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  BAR_REMEDIES,
+  SHELL_CADENCES,
+  barSyncTime,
   clearShellRuntimeState,
+  describeShellCadence,
   dismissBlockerAlert,
   evaluateBlockerInterruptions,
   formatBarStatus,
+  loadShellCadence,
   loadShellRuntimeState,
   loadWidgetPreferences,
+  saveShellCadence,
   saveShellRuntimeState,
   saveWidgetPreferences,
+  shellCadencePath,
   type BlockerSummary,
 } from "../src/shell-widgets.js";
 import { tempDir } from "./fixtures/consent.js";
@@ -152,7 +159,9 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
       .toBe("MindGraph on your server (mg.example.org).");
     expect(formatBarStatus({ connected: true, feedUnsupported: true }).tooltip).toBe("Connected · this server has no work feed.");
     const cloud = formatBarStatus({ connected: true, server: "cloud" });
-    expect(cloud.tooltip).toBe("Connected · 0 lane(s) active.");
+    expect(cloud.tooltip).toBe("Connected · 0 lanes.");
+    expect(cloud.state).toBe("connected");
+    expect(formatBarStatus({ connected: true, lanesCount: 1 }).tooltip).toBe("Connected · 1 lane.");
     expect(cloud.server).toBe("cloud");
     expect(formatBarStatus({ connected: false }).server).toBeUndefined();
   });
@@ -193,12 +202,13 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
         makeBlocker({ blocker_id: "r", work_state: "resolved", question: "Done" }),
       ],
       decisions: [
-        { prompt: "Approve the merge", decision_url: "https://evil.example/steal" },
-        { prompt: "x".repeat(200), decision_url: "javascript:alert(1)" },
+        { title: "Approve the merge", href: "https://evil.example/steal" },
+        { title: "x".repeat(200), href: "javascript:alert(1)" },
       ],
       lanes: [
-        { name: "Billing", state: "active", blocker_count: 1, lane_url: "/dashboard/projects/p?lane=b" },
-        { name: "Docs", state: "suspended", lane_url: "//evil.example/x" },
+        // Cloud's lanes carry no blocker count; the bar counts open blockers by lane_id.
+        { lane_id: "memory-quality", name: "Billing", state: "active", href: "/dashboard/projects/p?lane=b" },
+        { name: "Docs", state: "suspended", href: "//evil.example/x" },
       ],
     });
     expect(bar.needsYou.map((item) => [item.kind, item.title, item.url])).toEqual([
@@ -209,7 +219,7 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
     ]);
     expect(bar.pendingDecisions).toBe(2);
     expect(bar.lanes).toEqual([
-      { name: "Billing", state: "active", blockers: 1, url: "https://mindgraph.cloud/dashboard/projects/p?lane=b" },
+      { name: "Billing", state: "active", blockers: 2, url: "https://mindgraph.cloud/dashboard/projects/p?lane=b" },
       { name: "Docs", state: "suspended", blockers: 0 },
     ]);
 
@@ -224,5 +234,56 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
     // Without a dashboard (a self-hosted server) nothing is linked.
     expect(formatBarStatus({ connected: true, blockers: [makeBlocker({})] }).needsYou[0].url).toBeUndefined();
     expect(formatBarStatus({ connected: false }).needsYou).toEqual([]);
+  });
+
+  it("formatBarStatus says when the sign-in needs renewing, the bar is offline or the monthly limit is reached", () => {
+    const blockers = [makeBlocker({})];
+    const signIn = formatBarStatus({ connected: true, state: "needs_sign_in", blockers });
+    expect(signIn).toMatchObject({ state: "needs_sign_in", connected: true, class: "signed-out", text: "MindGraph · Sign in again" });
+    expect(signIn.tooltip).toBe(`Sign in again · ${BAR_REMEDIES.needs_sign_in.remedy}`);
+    // What was last synced stays listed in the panel.
+    expect(signIn.needsYou).toHaveLength(1);
+
+    const syncedAt = "2026-11-27T18:05:00.000Z";
+    expect(barSyncTime(syncedAt)).toMatch(/^\d{2}:\d{2}$/);
+    expect(barSyncTime("not a time")).toBeUndefined();
+    const offline = formatBarStatus({ connected: true, state: "offline", syncedAt, lanesCount: 2 });
+    expect(offline).toMatchObject({ state: "offline", class: "idle", text: "MindGraph · Offline" });
+    expect(offline.tooltip).toBe(`Offline · last synced ${barSyncTime(syncedAt)} · ${BAR_REMEDIES.offline.remedy}`);
+    expect(formatBarStatus({ connected: true, state: "offline" }).tooltip).toBe(
+      `Offline · not synced yet · ${BAR_REMEDIES.offline.remedy}`,
+    );
+
+    const limit = formatBarStatus({ connected: true, state: "limit_reached", blockers });
+    expect(limit).toMatchObject({ state: "limit_reached", class: "blocker", text: "MindGraph · Monthly limit reached" });
+    expect(limit.tooltip).toBe(`Monthly limit reached · ${BAR_REMEDIES.limit_reached.remedy}`);
+
+    // A stored credential is never reported as signed out, and signed out ignores any state.
+    expect(formatBarStatus({ connected: true, state: "signed_out" }).state).toBe("connected");
+    expect(formatBarStatus({ connected: false, state: "offline" })).toMatchObject({
+      state: "signed_out",
+      tooltip: BAR_REMEDIES.signed_out.remedy,
+    });
+    // The whole snapshot's count wins over the decisions listed in the panel.
+    expect(formatBarStatus({ connected: true, decisionsCount: 3, decisions: [] })).toMatchObject({
+      pendingDecisions: 3,
+      text: "MindGraph · 3 to review",
+    });
+  });
+
+  it("stores the shell cadence beside the widget preferences", () => {
+    expect(loadShellCadence(env)).toBe("normal");
+    expect(saveShellCadence("slow", env)).toBe("slow");
+    expect(loadShellCadence(env)).toBe("slow");
+    expect(fs.statSync(shellCadencePath(env)).mode & 0o777).toBe(0o600);
+    expect(SHELL_CADENCES).toEqual({
+      normal: { activeMs: 60_000, idleMs: 600_000, keepaliveMs: 60_000 },
+      slow: { activeMs: 300_000, idleMs: 1_800_000, keepaliveMs: 300_000 },
+    });
+    expect(describeShellCadence("slow")).toBe(
+      "Shell cadence: slow. The work feed syncs every 5 minutes while a coding session is active or the panel is open, and every 30 minutes otherwise. Session presence is renewed every 5 minutes.",
+    );
+    fs.writeFileSync(shellCadencePath(env), "{broken");
+    expect(loadShellCadence(env)).toBe("normal");
   });
 });

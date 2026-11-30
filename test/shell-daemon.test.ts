@@ -12,6 +12,7 @@ import {
   createShellDaemon,
   FEED_UNSUPPORTED_RECHECK_MS,
   ShellFeedUnsupportedError,
+  parseWidgetSnapshot,
   queryShellDaemon,
   shellSocketPath,
   type SessionPresenceRecord,
@@ -94,18 +95,18 @@ function makeFullSnapshot(overrides: Partial<ShellSummarySnapshot> = {}): ShellS
       {
         decision_id: "dec_1",
         story_uid: "story_citation_source",
-        prompt: "Approve revision r2 for unavailable citation fallback",
+        title: "Approve revision r2 for unavailable citation fallback",
         requested_by: "planner-agent",
-        decision_url: "https://mindgraph.cloud/dashboard/stories/story_citation_source?rev=r2",
+        href: "/dashboard/projects/proj_1?tab=board&card=story_citation_source",
       },
     ],
     updates: [
       {
         event_id: "evt_1",
         story_uid: "story_citation_source",
+        title: "Evidence ready",
         summary: "Measured 3/3 fixture cases passed on commit abc123",
-        occurred_at: "2026-11-27T17:45:00.000Z",
-        evidence_url: "https://mindgraph.cloud/dashboard/stories/story_citation_source#evidence",
+        href: "/dashboard/projects/proj_1?tab=board&card=story_citation_source",
       },
     ],
     tasks: [
@@ -124,9 +125,7 @@ function makeFullSnapshot(overrides: Partial<ShellSummarySnapshot> = {}): ShellS
         objective_id: "obj_trust",
         name: "Memory quality",
         state: "active",
-        latest_delivery: "Citation source preview",
-        blocker_count: 1,
-        lane_url: "https://mindgraph.cloud/dashboard/objectives/obj_trust/lanes/memory-quality",
+        href: "/dashboard/projects/proj_1?tab=lanes",
       },
     ],
     ...overrides,
@@ -294,7 +293,6 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
       result: {
         synced: true,
         connected: true,
-        resynced: false,
         cursor: "cur_1",
         alertsDelivered: 1,
         openBlockers: 1,
@@ -346,6 +344,15 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     expect(filtered.result.widgets.decisions).toEqual([]);
     expect(filtered.result.widgets.updates).toEqual([]);
     expect(filtered.result.widgets.tasks).toEqual([]);
+    // Counts still cover the whole snapshot, so the bar's numbers do not depend on which widgets show.
+    expect(filtered.result.counts).toEqual({
+      objectives: 1,
+      blockers: 1,
+      decisions: 1,
+      updates: 1,
+      tasks: 1,
+      lanes: 1,
+    });
     expect(alerts).toHaveLength(1);
   });
 
@@ -406,77 +413,60 @@ describe("Omarchy shell plugin Unix domain socket daemon", () => {
     await expect(daemon.syncNow()).rejects.toThrow("HTTP 500");
   });
 
-  it("resumes from cursor and performs clean snapshot resync on expired cursor without duplicate alerts", async () => {
+  it("accepts a partial widget snapshot, refuses other bodies, and marks the feed available only after a snapshot", async () => {
     saveDeviceAuth(makeDeviceAuth(), env);
-    const seenCursors: Array<string | undefined> = [];
-    const delivered: BlockerAlert[] = [];
-
-    let phase = 0;
+    const lines: string[] = [];
+    let body: unknown = { cursor: "3", reset: false, needs_you_count: 1, events: [] };
     const daemon = track(
       createShellDaemon({
         env,
-        notify: (alert) => {
-          delivered.push(alert);
-        },
-        fetchFeed: async (cursor) => {
-          seenCursors.push(cursor);
-          phase += 1;
-          if (phase === 1) {
-            return makeFullSnapshot({
-              cursor: "cur_1",
-              blockers: [makeBlocker({ blocker_id: "blk_1", blocking_episode: "ep_1" })],
-            });
-          }
-          if (phase === 2) {
-            // Normal cursor resume.
-            return makeFullSnapshot({
-              cursor: "cur_expired",
-              syncedAt: "2026-11-27T18:05:00.000Z",
-              blockers: [makeBlocker({ blocker_id: "blk_1", blocking_episode: "ep_1" })],
-            });
-          }
-          if (cursor === "cur_expired") {
-            // Simulate server reporting expired cursor.
-            return { reset: true };
-          }
-          // Fresh snapshot resync (cursor === undefined) replays blk_1:ep_1 and introduces blk_2:ep_1.
-          return makeFullSnapshot({
-            cursor: "cur_fresh_1",
-            syncedAt: "2026-11-27T18:10:00.000Z",
-            blockers: [
-              makeBlocker({ blocker_id: "blk_1", blocking_episode: "ep_1" }),
-              makeBlocker({ blocker_id: "blk_2", blocking_episode: "ep_1" }),
-            ],
-          });
-        },
+        notify: () => {},
+        log: (line) => lines.push(line),
+        fetchFeed: async () => body,
       }),
     );
-
     await daemon.start();
 
-    const s1 = await daemon.syncNow();
-    expect(s1.cursor).toBe("cur_1");
-    expect(s1.resynced).toBe(false);
-    expect(s1.alertsDelivered).toBe(1);
+    // The event feed's body is not a widget snapshot: refused, reported once, feed not available.
+    await expect(daemon.syncNow()).rejects.toThrow("did not answer with a widget snapshot");
+    await expect(daemon.syncNow()).rejects.toThrow("did not answer with a widget snapshot");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("widget snapshot");
+    let summary = await queryShellDaemon<ShellSummaryResponse>(daemon.socketPath, { id: 1, method: "get_summary" });
+    expect(summary.ok && summary.result.feed).toBe("unknown");
+    expect(summary.ok && summary.result.syncedAt).toBeNull();
 
-    const s2 = await daemon.syncNow();
-    expect(s2.cursor).toBe("cur_expired");
-    expect(s2.resynced).toBe(false);
-    expect(s2.alertsDelivered).toBe(0);
+    // A snapshot with only some arrays, a null cursor and a stray row is accepted.
+    body = { cursor: null, syncedAt: "2026-11-27T18:00:00.000Z", memberId: "usr_me", lanes: [{ lane_id: "l1", name: "Lane", state: "active" }, "junk"] };
+    const ok = await daemon.syncNow();
+    expect(ok).toMatchObject({ synced: true, feed: "available", cursor: null, syncedAt: "2026-11-27T18:00:00.000Z" });
+    summary = await queryShellDaemon<ShellSummaryResponse>(daemon.socketPath, { id: 2, method: "get_summary" });
+    if (!summary.ok) throw new Error("expected ok");
+    expect(summary.result.feed).toBe("available");
+    expect(summary.result.widgets.lanes).toEqual([{ lane_id: "l1", name: "Lane", state: "active" }]);
+    expect(summary.result.widgets.blockers).toEqual([]);
+    expect(summary.result.counts).toMatchObject({ lanes: 1, decisions: 0, objectives: 0 });
 
-    // Third sync hits expired cursor -> triggers { reset: true } -> calls fetchFeed(undefined).
-    const s3 = await daemon.syncNow();
-    expect(s3.resynced).toBe(true);
-    expect(s3.cursor).toBe("cur_fresh_1");
-    expect(s3.alertsDelivered).toBe(1);
-    expect(seenCursors).toEqual([undefined, "cur_1", "cur_expired", undefined]);
+    // A new problem after a success is reported again.
+    body = "not json";
+    await expect(daemon.syncNow()).rejects.toThrow("widget snapshot");
+    expect(lines).toHaveLength(2);
+  });
 
-    // blk_1:ep_1 was NOT re-notified; only blk_2:ep_1 fired once.
-    expect(delivered.map((a) => a.dedupeKey)).toEqual([
-      "org_demo:blk_1:ep_1",
-      "org_demo:blk_2:ep_1",
-    ]);
-    expect(loadShellRuntimeState(env).cursor).toBe("cur_fresh_1");
+  it("parses Cloud's widget snapshot shape", () => {
+    expect(() => parseWidgetSnapshot(null)).toThrow();
+    expect(() => parseWidgetSnapshot({ events: [] })).toThrow();
+    const now = new Date("2026-01-02T03:04:05.000Z");
+    expect(parseWidgetSnapshot({ decisions: [{ decision_id: "d", title: "T", href: "/x" }] }, now)).toEqual({
+      syncedAt: now.toISOString(),
+      memberId: "",
+      objectives: [],
+      blockers: [],
+      decisions: [{ decision_id: "d", title: "T", href: "/x" }],
+      updates: [],
+      tasks: [],
+      lanes: [],
+    });
   });
 
   it("delivers blocker notifications once per episode, defers in quiet mode, and keeps dismissed blockers open", async () => {

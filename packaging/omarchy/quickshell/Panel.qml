@@ -13,6 +13,9 @@ Panel {
   ipcTarget: moduleName
 
   property bool connected: false
+  // bar-status's state: connected, signed_out, needs_sign_in, offline or limit_reached.
+  property string barState: "signed_out"
+  readonly property bool needsSignIn: root.barState === "needs_sign_in"
   property string statusClass: "signed-out"
   // "cloud", "local" or "self-hosted"; the dashboard exists only on Cloud.
   property string server: "cloud"
@@ -29,7 +32,7 @@ Panel {
   readonly property int linkCount: root.needsYou.length + root.lanes.length
   readonly property int rowCount: root.linkCount + root.actions.length
 
-  readonly property var actions: !root.connected
+  readonly property var actions: !root.connected || root.needsSignIn
     ? ["connect"]
     : (root.server === "cloud" ? ["dashboard"] : []).concat(
         ["remember", "recall", "setup"])
@@ -39,6 +42,9 @@ Panel {
 
   function statusText() {
     if (!root.connected) return strings.t("status.signedOut")
+    if (root.needsSignIn) return strings.t("status.needsSignIn")
+    if (root.barState === "offline") return strings.t("status.offline")
+    if (root.barState === "limit_reached") return strings.t("status.limitReached")
     if (root.server === "local") return strings.t("status.local")
     if (root.server === "self-hosted") return strings.t("status.selfHosted")
     return strings.t("status.connected")
@@ -86,6 +92,13 @@ Panel {
     return lane.state === "suspended" ? lane.name + " · " + strings.t("lane.paused") : lane.name
   }
 
+  // While the panel is open, --panel tells the daemon to sync at once and keep the short cadence.
+  function startPoll() {
+    if (poll.running) return
+    poll.command = ["mindgraph-mcp", "desktop", "bar-status", "--json"].concat(root.opened ? ["--panel"] : [])
+    poll.running = true
+  }
+
   function moveCursor(dy) {
     root.selectedIndex = Math.max(0, Math.min(root.rowCount - 1, root.selectedIndex + dy))
   }
@@ -94,7 +107,7 @@ Panel {
     if (root.opened) {
       root.selectedIndex = 0
       root.cursorActive = false
-      if (!poll.running) poll.running = true
+      root.startPoll()
     }
   }
 
@@ -109,6 +122,7 @@ Panel {
         try {
           var parsed = JSON.parse(line)
           root.connected = parsed.connected === true
+          root.barState = typeof parsed.state === "string" ? parsed.state : (root.connected ? "connected" : "signed_out")
           root.statusClass = typeof parsed.class === "string" ? parsed.class : "signed-out"
           root.server = typeof parsed.server === "string" ? parsed.server : "cloud"
           root.tooltip = typeof parsed.tooltip === "string" ? parsed.tooltip.slice(0, 300) : ""
@@ -126,7 +140,7 @@ Panel {
     interval: 15000
     running: true
     repeat: true
-    onTriggered: if (!poll.running) poll.running = true
+    onTriggered: root.startPoll()
   }
 
   BarIconButton {
@@ -135,7 +149,7 @@ Panel {
     bar: root.bar
     text: "󰧑"
     active: root.statusClass === "blocker"
-    dimmed: !root.connected
+    dimmed: !root.connected || root.needsSignIn
     tooltipText: root.tooltip || strings.t("title")
     onPressed: root.toggle()
   }
