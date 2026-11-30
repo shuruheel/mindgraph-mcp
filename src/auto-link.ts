@@ -44,6 +44,9 @@ export interface GraphResolverOptions {
   /** The checkout being linked. Only its origin-derived id is sent. */
   root: string;
   fetchImpl?: typeof fetch;
+  /** False when the credential may not create a Space. A browser sign-in
+   * reads and writes the graph but never administers it. Default true. */
+  canCreateSpace?: boolean;
 }
 
 /**
@@ -59,9 +62,14 @@ export function createGraphRemoteResolver(options: GraphResolverOptions): Remote
       const space = await owningSpace(connection, anchor, options.fetchImpl);
       // An identity outside any Space predates Spaces. Choosing one for it
       // is the person's call.
-      if (!space) return { status: "ambiguous", candidateCount: 1 };
+      // An agent's own Space is not a project Space either: linking there
+      // would file the repository under one coding app.
+      if (!space || space.startsWith("space:agent:")) return { status: "ambiguous", candidateCount: 1 };
       return { status: "matched", orgId: connection.orgId ?? "", spaceUid: space, repoUid: anchor };
     }
+    // Nothing to link to and nothing this credential may create: the session
+    // falls back to runtime recognition, which needs no stored link.
+    if (options.canCreateSpace === false) return { status: "ambiguous", candidateCount: 0 };
     const spaceUid = projectSpaceUid(normalizedOrigin);
     await client.memoryConfig({
       action: "ensure_space",

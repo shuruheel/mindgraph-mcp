@@ -1,4 +1,5 @@
 import { resolveRuntimeConsent } from "./checkout-recognition.js";
+import { installBoundAgentFetch } from "./agent-identity.js";
 import { getValidDesktopToken } from "./device-auth.js";
 import { queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
@@ -65,6 +66,9 @@ if (!API_KEY && !(GATED && isLoopbackUrl(BASE_URL))) {
 }
 
 // ── MindGraph Client ──────────────────────────────────────────────────
+
+// Installed first, so it sees the token the refresh below puts on the request.
+installBoundAgentFetch();
 
 // Long-lived desktop-agent sessions launched with a PKCE device grant refresh
 // expiring bearer tokens transparently on every MindGraph API request.
