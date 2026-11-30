@@ -25,7 +25,6 @@ import {
   consentStatusLines,
   hookConfigFailure,
   INSTALL_CONSENT_LINE,
-  refreshRunnerForConsent,
   nodeConsentIo,
   runOff,
   runOn,
@@ -33,7 +32,8 @@ import {
 import { runOffAll } from "./consent-residue.js";
 import { printable } from "./consent-plan.js";
 import { desktopTerminal, runDesktop } from "./desktop.js";
-import { DESKTOP_HARNESSES } from "./desktop-agent.js";
+import { DESKTOP_HARNESSES, desktopRunnerRefresh } from "./desktop-agent.js";
+import { BUILD_ID } from "./build-info.js";
 import { runImportNotes } from "./import-notes.js";
 import {
   EVAL_REQUIRES_HOME,
@@ -67,6 +67,7 @@ import {
   installClaudeHooks,
   installCodexHooks,
   type InstallResult,
+  HookRunnerDowngradeError,
   installHookRunner,
   overrideRunner,
   refreshPortableRunnerBelowGate,
@@ -78,6 +79,14 @@ import {
 // Compile-time define (tsup); the pinned runner records it in a sidecar so
 // the MCP server can detect hook/server version skew.
 declare const __PACKAGE_VERSION__: string;
+
+/** The org pin an install-hooks run stores: undefined keeps the stored one,
+ * null clears it (only with --clear-org). An empty MINDGRAPH_ORG_ID counts
+ * as unset, so it never wipes a pin. */
+function installOrgPin(clearOrg: boolean): string | null | undefined {
+  if (clearOrg) return null;
+  return process.env.MINDGRAPH_ORG_ID || undefined;
+}
 
 // ── Hook health marker ────────────────────────────────────────────────
 
@@ -555,7 +564,9 @@ USAGE:
   mindgraph-mcp install-cursor   Install the local server (coding profile) into
                                  ~/.cursor/mcp.json
   mindgraph-mcp uninstall-cursor Remove from ~/.cursor/mcp.json
+  mindgraph-mcp --version        Print the build id (<version>+g<commit>)
   mindgraph-mcp install-hooks --harness claude-code|codex [--scope user|project]
+                                 [--allow-downgrade] [--clear-org]
   mindgraph-mcp uninstall-hooks --harness claude-code|codex [--scope user|project]
   mindgraph-mcp hooks preview [transcript_path] [--session-id <id>]
                                  Print exactly what transcript capture would
@@ -574,6 +585,10 @@ USAGE:
                                  Desktop launcher, status, widgets, daemon, handoff, and disconnect
   mindgraph-mcp desktop install-menu|uninstall-menu|install-bar|uninstall-bar
                                  Manage the Omarchy menu entries and bar widget for this user
+  mindgraph-mcp desktop reconcile [--dry-run] [--restore-registrations <backup>]
+                                 Move MindGraph's app registrations to this install
+  mindgraph-mcp desktop doctor [--json]
+                                 Read-only check of registrations, service and sign-in
   mindgraph-mcp on [path] [--space <uid>]
                                  Turn MindGraph on. --space pins a standalone repository
                                  (asks first; run it in your own terminal)
@@ -768,6 +783,8 @@ async function main(): Promise<void> {
     positionals,
     spaceUid,
     dir,
+    allowDowngrade,
+    clearOrg,
   } = parseArgs(process.argv);
 
   if (spaceUid && command !== "on") throw new Error("--space is supported by on only.");
@@ -775,7 +792,8 @@ async function main(): Promise<void> {
     case "desktop": {
       const io = desktopTerminal();
       const args = process.argv.slice(3);
-      io.refreshRunner = () => refreshRunnerForConsent(__PACKAGE_VERSION__, __filename);
+      // Under a browser sign-in, linking a checkout leaves the hooks as they are.
+      io.refreshRunner = desktopRunnerRefresh(io.env, __PACKAGE_VERSION__, __filename);
       const fromMenu = args.at(-1) === "--from-menu";
       if (fromMenu) args.pop();
       try {
@@ -869,6 +887,10 @@ async function main(): Promise<void> {
 
     case "help":
       printUsage();
+      break;
+
+    case "version":
+      console.log(BUILD_ID);
       break;
 
     case "init":
@@ -988,7 +1010,14 @@ async function main(): Promise<void> {
         );
         process.exit(1);
       }
-      const runner = installHookRunner(__filename, undefined, __PACKAGE_VERSION__);
+      let runner: string;
+      try {
+        runner = installHookRunner(__filename, undefined, __PACKAGE_VERSION__, { allowDowngrade });
+      } catch (error) {
+        if (!(error instanceof HookRunnerDowngradeError)) throw error;
+        console.error(`Error: ${error.message}`);
+        process.exit(1);
+      }
       console.log(`Installed pinned hook runner at ${runner}`);
       // Entries written before MINDGRAPH_HOME moved the runner (and committed
       // project settings) still run the one under $HOME: one that ignores
@@ -1027,9 +1056,9 @@ async function main(): Promise<void> {
           process.env.MINDGRAPH_AGENT_ID ||
           loadHookEnv().agentId ||
           stableAgentId(),
-        // The org pin follows the install environment exactly: installing
-        // without MINDGRAPH_ORG_ID clears any stale pin (null = clear).
-        orgId: process.env.MINDGRAPH_ORG_ID ?? null,
+        // The org pin is kept unless --clear-org: a set MINDGRAPH_ORG_ID
+        // replaces it, and an unset or empty one leaves it as stored.
+        orgId: installOrgPin(clearOrg),
       });
       console.log(`Saved hook connection settings to ${envPath} (mode 600)`);
       if (!apiKey && !baseUrl) {
@@ -1398,5 +1427,10 @@ async function main(): Promise<void> {
 main().catch((error) => {
   if (error instanceof MindgraphHomeRefusedError) exitOnHomeRefusal(error);
   console.error("Error:", error.message || error);
+  // A hook fails open: an empty result and exit 0, so the harness reports no failure.
+  if (process.argv[2] === "hook") {
+    process.stdout.write("{}\n");
+    process.exit(0);
+  }
   process.exit(1);
 });

@@ -6,6 +6,7 @@ import { browserDeviceSignIn } from "./browser-connect.js";
 import { originProjectSpace } from "./checkout-recognition.js";
 import { NO_REMOTE_TEXT } from "./consent-refusal.js";
 import type { CheckboxItem } from "./terminal-select.js";
+import type { AgentCommandOptions } from "./desktop-registration.js";
 import { requireHumanTerminal } from "./agent-shell.js";
 import { anchorRepository, type CodeClient } from "./code-tool.js";
 import { repositoryIdentityKey } from "./codegraph.js";
@@ -21,7 +22,10 @@ import { ensureSpaceForAnchor, repositoryLabel, RepositorySpaceUnavailable, repo
 export type DesktopIo = Pick<ConsentIo, "ask" | "out" | "stdin" | "stdout" | "env"> &
   Partial<Pick<ConsentIo, "cwd" | "refreshRunner">> & { secret?: (prompt: string) => Promise<string>; checkConnection?: () => void;
     /** A checkbox list; present only at a terminal that can read single keys. */
-    choose?: (question: string, items: CheckboxItem[], footer?: string) => Promise<number[] | undefined> };
+    choose?: (question: string, items: CheckboxItem[], footer?: string) => Promise<number[] | undefined>;
+    /** How the apps' registered command is chosen: `devCommand` from an
+     * interactive `desktop setup --dev-command`, and fakes in tests. */
+    agentCommand?: AgentCommandOptions };
 export const CLOUD_API = "https://api.mindgraph.cloud";
 
 export function record(value: unknown): Record<string, unknown> {

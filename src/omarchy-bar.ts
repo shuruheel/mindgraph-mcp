@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 /** The bar widget's Omarchy plugin id; also its folder name. */
 export const BAR_PLUGIN_ID = "mindgraph.status";
@@ -97,4 +98,62 @@ export function uninstallBarPlugin(opts: { home?: string; run?: OmarchyRunner } 
   }
   fs.rmSync(target, { recursive: true, force: true });
   return `Removed the MindGraph bar widget (${target}).`;
+}
+
+/**
+ * Tree hashes (`pluginTreeHash`) of every bar widget copy a release shipped,
+ * this one included. `desktop reconcile` replaces an installed copy only
+ * when it is one of these, so a copy the person edited is never overwritten.
+ * A release that changes the plugin adds its new hash here (a test checks
+ * that the shipped plugin's hash is listed).
+ */
+export const KNOWN_BAR_PLUGIN_HASHES: ReadonlySet<string> = new Set([
+  "3bbfcd825dca09dbfbfb92eb5cbc85d57ae83fdbb8e707c979a4ff6e04a17519",
+  "11c8a07c2a5cc52b91c0580cbab75124c450f8979a379fce5171723318ccd6d4",
+  "0e26c67b0ee56175d00919a517eb8932dff8996278ddf0f0a8766a2335dd09e2",
+  "0306a3121d94064b6180ca63d8e09fb22a7d5f351c00327c3424e64f0056b25f",
+  "a26b4267a801d335310e67ed04668bbbd17cfcec8e6373ae06a823c28d4646de",
+  "7c51cf22e41a791cf4468c63da67c85f3b1a6369c3cbdf928346223305776dcf",
+]);
+
+/** sha256 over `<relative path>\0<sha256 of the file>\n` for every regular
+ * file under `dir`, sorted by path. */
+export function pluginTreeHash(dir: string): string {
+  const files: Array<[string, string]> = [];
+  const walk = (at: string) => {
+    for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+      const full = path.join(at, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) {
+        files.push([path.relative(dir, full).split(path.sep).join("/"), createHash("sha256").update(fs.readFileSync(full)).digest("hex")]);
+      }
+    }
+  };
+  walk(dir);
+  files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256").update(files.map(([rel, hash]) => `${rel}\0${hash}\n`).join("")).digest("hex");
+}
+
+export type BarRefresh = "not_installed" | "current" | "edited" | "refreshed" | "would_refresh";
+
+/** Refresh the installed bar widget from this package, but only when the
+ * installed copy is one a release shipped unchanged. */
+export function refreshPackagedBarPlugin(opts: {
+  home?: string;
+  source?: string;
+  run?: OmarchyRunner;
+  rescan?: () => void;
+  dryRun?: boolean;
+} = {}): { result: BarRefresh; message: string } {
+  const target = path.join(omarchyPluginsDir(opts.home), BAR_PLUGIN_ID);
+  if (!fs.existsSync(target)) return { result: "not_installed", message: "The MindGraph bar widget is not installed; left alone." };
+  const source = opts.source ?? barPluginSource();
+  if (!source) return { result: "current", message: "The MindGraph bar plugin files were not found in this installation; the widget was left alone." };
+  const installed = pluginTreeHash(target);
+  if (installed === pluginTreeHash(source)) return { result: "current", message: "The MindGraph bar widget is current." };
+  if (!KNOWN_BAR_PLUGIN_HASHES.has(installed)) {
+    return { result: "edited", message: `The MindGraph bar widget at ${target} was changed by hand, so it was left alone. Run mindgraph-mcp desktop install-bar to replace it.` };
+  }
+  if (opts.dryRun) return { result: "would_refresh", message: `Would update the MindGraph bar widget at ${target}.` };
+  return { result: "refreshed", message: installBarPlugin({ home: opts.home, source, run: opts.run, rescan: opts.rescan }) };
 }

@@ -153,8 +153,10 @@ const consentGate = GATED
 // never self-heals: the trial's runner and settings are the ones its harness
 // installed, whatever MINDGRAPH_HOOK_AUTOUPDATE says.
 const INSIDE_CONSENT = START_DECISION?.state === "on";
+// Under a browser sign-in (or signed out, waiting for one) 0.37.1 changes no
+// hook runner or entry: those installs get their hooks with the next update.
 const REFRESH_SCOPES = (() => {
-  if (evalMode()) return undefined;
+  if (evalMode() || DESKTOP_AUTH) return undefined;
   try {
     return runnerRefreshScopes(
       INSIDE_CONSENT,

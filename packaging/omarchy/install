@@ -10,6 +10,8 @@ cp "$root/packaging/omarchy/mindgraph-shell.service" "$work/mindgraph/"
 cp "$root/packaging/omarchy/omarchy-memory-mindgraph" "$work/mindgraph/"
 cp "$root/packaging/omarchy/50-mindgraph.jsonc" "$work/mindgraph/"
 cp -r "$root/packaging/omarchy/quickshell" "$work/mindgraph/quickshell"
+# The copy has no .git, so the build id takes the checkout's describe.
+export MINDGRAPH_BUILD_DESCRIBE="$(git -C "$root" describe --always --dirty --exclude="*" 2>/dev/null || echo unknown)"
 cd "$work/mindgraph"
 npm ci --no-audit --no-fund
 npm run build

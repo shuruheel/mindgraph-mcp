@@ -1,10 +1,23 @@
 import type { HookScope } from "./hook-installer.js";
 import type { CuratorMode } from "./hook-env.js";
 
+/** Commands that parse their own arguments: everything after the command
+ * word reaches them untouched (`desktop bar-status --json`, `desktop exclude
+ * --remote <origin>`, `desktop-agent <harness>`). */
+export const PASS_THROUGH_COMMANDS: ReadonlySet<string> = new Set(["desktop", "desktop-agent"]);
+
+/** Flags some command reads itself from `process.argv`, on top of the ones
+ * parsed here. Any other dash flag is refused, so a typo is never ignored. */
+const COMMAND_FLAGS: ReadonlySet<string> = new Set(["--all", "--dry-run", "--include-user", "--allow-downgrade", "--clear-org"]);
+
 /**
  * argv parsing for the mindgraph-mcp CLI. Lives in its own module so tests
  * can exercise the REAL parser against the REAL installer output without
  * importing the CLI entrypoint (whose import runs main()).
+ *
+ * Command-aware: `desktop` and `desktop-agent` get their arguments untouched
+ * (as positionals); every other command's flags are owned here, and an
+ * unknown dash flag throws. `--version` and `-V` select the version command.
  */
 export function parseArgs(argv: string[]): {
   command: string;
@@ -25,6 +38,10 @@ export function parseArgs(argv: string[]): {
   /** --curator / --curator-shadow / --curator-live / --no-curator; undefined = keep stored choice. */
   curatorMode?: CuratorMode;
   sessionId?: string;
+  /** install-hooks: replace a newer hook runner. */
+  allowDowngrade: boolean;
+  /** install-hooks: clear the stored organization pin. */
+  clearOrg: boolean;
 } {
   const args = argv.slice(2);
   let command = "serve";
@@ -42,9 +59,16 @@ export function parseArgs(argv: string[]): {
   let capture: boolean | undefined;
   let curatorMode: CuratorMode | undefined;
   let sessionId: string | undefined;
+  let allowDowngrade = false;
+  let clearOrg = false;
+  const unknownFlags: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (PASS_THROUGH_COMMANDS.has(command)) {
+      positionals.push(arg);
+      continue;
+    }
     switch (arg) {
       case "--api-key":
         apiKey = args[++i];
@@ -117,8 +141,20 @@ export function parseArgs(argv: string[]): {
       case "-h":
         command = "help";
         break;
+      case "--version":
+      case "-V":
+        command = "version";
+        break;
+      case "--allow-downgrade":
+        allowDowngrade = true;
+        break;
+      case "--clear-org":
+        clearOrg = true;
+        break;
       default:
-        if (!arg.startsWith("-")) {
+        if (arg.startsWith("-")) {
+          if (!COMMAND_FLAGS.has(arg)) unknownFlags.push(arg);
+        } else {
           // First bare token is the command; the rest are positionals
           // (subcommands and paths, e.g. `skills pull`).
           if (command === "serve") {
@@ -129,6 +165,9 @@ export function parseArgs(argv: string[]): {
         }
         break;
     }
+  }
+  if (unknownFlags.length > 0 && !PASS_THROUGH_COMMANDS.has(command)) {
+    throw new Error(`Unknown option${unknownFlags.length > 1 ? "s" : ""} for ${command}: ${unknownFlags.join(", ")}. Run mindgraph-mcp --help.`);
   }
 
   return {
@@ -147,6 +186,8 @@ export function parseArgs(argv: string[]): {
     capture,
     curatorMode,
     sessionId,
+    allowDowngrade,
+    clearOrg,
   };
 }
 
