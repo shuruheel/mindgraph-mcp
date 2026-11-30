@@ -6,7 +6,9 @@ import { sessionConsent } from "./session-consent.js";
 import fs from "node:fs";
 import { resolvePendingCall } from "./call-ledger.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { MindGraph } from "mindgraph";
+import type { MindGraph } from "mindgraph";
+import { installCallSignalFetch } from "./call-signal.js";
+import { createMindGraphClients } from "./long-operations.js";
 import {
   HOME_REFUSED_EXIT_CODE,
   homeIsAccountHome,
@@ -93,8 +95,13 @@ installBoundAgentFetch();
 // sign-in is not sent; every tool call answers why (desktop-session-auth.ts).
 const DESKTOP_SESSION = DESKTOP_AUTH ? createDesktopSessionAuth({ baseUrl: BASE_URL }) : undefined;
 DESKTOP_SESSION?.install();
+// Installed last: a cancelled tool call aborts its requests, but never the
+// sign-in's token refresh, which uses the fetch captured before the wrapper above.
+installCallSignalFetch();
 
-const client = new MindGraph({
+// Every request has a deadline: 60 s on the default client, 300 s on the
+// client that serves the long operations (long-operations.ts).
+const { client, longClient } = createMindGraphClients({
   baseUrl: BASE_URL,
   apiKey: API_KEY,
   orgId: ORG_ID,
@@ -272,6 +279,7 @@ const MEMORY_RUNTIME_CONFIG = {
 // `initialize` handshake), and may build a discarded probe instance first.
 const buildServer = () => buildMindGraphServer({
   client,
+  longClient,
   serverVersion: __PACKAGE_VERSION__,
   instructions: INSTRUCTIONS,
   profile: PROFILE,

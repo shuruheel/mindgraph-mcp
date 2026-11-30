@@ -35,6 +35,8 @@ import { getPrompt, PROMPTS } from "./prompts.js";
 import { RESOURCES, RESOURCE_TEMPLATES, readGovernedResource } from "./resources.js";
 import { handleTool, localCodingToolRefusal, toolsForProfile } from "./tools.js";
 import type { ToolRuntime } from "./job-wait.js";
+import { withCallSignal } from "./call-signal.js";
+import { isLongOperation } from "./long-operations.js";
 import type { OnDecision } from "./consent.js";
 import {
   noConsentDecision,
@@ -48,6 +50,9 @@ export type { GeneratedToolsEntry, GovernanceLatch };
 /** Everything the request handlers close over. */
 export interface ServerWiring {
   client: MindGraph;
+  /** Serves the operations long-operations.ts lists, with a longer request
+   * deadline; omitted → `client` serves them too. */
+  longClient?: MindGraph;
   /** Fields a local harness hook recorded for a call (see call-ledger.ts).
    * Injected by the stdio entry so this module stays free of node:fs for the
    * hosted bundle. */
@@ -217,22 +222,21 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
       };
     }
 
-    // Route schema-qualified generated ontology tools, including relation-role
-    // reads and the structured composite.
-    if (desc) {
-      return handleGeneratedTool(client, desc, rawArgs);
-    }
+    // From here on the call's requests are aborted when the caller cancels it.
+    const runtime = toolRuntime(ctx, Boolean(hosted), wiring.profile, decision, wiring.governance.credential);
+    return withCallSignal(runtime.signal, async () => {
+      // Route schema-qualified generated ontology tools, including relation-role
+      // reads and the structured composite.
+      if (desc) {
+        return handleGeneratedTool(client, desc, rawArgs);
+      }
 
-    if (hosted && HOSTED_TOOL_NAMES.has(name)) {
-      return handleHostedTool(name, toolArgs, client, hosted);
-    }
-    return handleTool(
-      client,
-      name,
-      toolArgs,
-      wiring.memory,
-      toolRuntime(ctx, Boolean(hosted), wiring.profile, decision, wiring.governance.credential),
-    );
+      if (hosted && HOSTED_TOOL_NAMES.has(name)) {
+        return handleHostedTool(name, toolArgs, client, hosted);
+      }
+      const callClient = wiring.longClient && isLongOperation(name, toolArgs) ? wiring.longClient : client;
+      return handleTool(callClient, name, toolArgs, wiring.memory, runtime);
+    });
   });
 
   server.setRequestHandler('prompts/list', async () => {
