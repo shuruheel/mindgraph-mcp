@@ -316,6 +316,31 @@ describe("Tier 1 Omarchy wiring", () => {
     expect(
       discoverOmarchyAccountHomes("claude", { ...nonEvalEnv, CLAUDE_CONFIG_DIR: "/custom/claude" }, fakeRunner),
     ).toEqual(["/custom/claude"]);
+
+    // Parses real Omarchy 4.5 (3-column) and quattro (4-column) TSV output from
+    // `omarchy-agent-account-state homes <agent>`.
+    const tsvRunner = ((cmd: string, args: readonly string[]) => {
+      if (cmd === "omarchy-agent-account-state" && args[0] === "homes" && args[1] === "claude") {
+        return {
+          status: 0,
+          stdout: "main\t/home/dev/.claude\t1\t1\nwork\t/home/dev/.local/state/omarchy/agents/accounts/claude/work\t0\t0\n",
+        };
+      }
+      if (cmd === "omarchy-agent-account-state" && args[0] === "homes" && args[1] === "codex") {
+        return {
+          status: 0,
+          stdout: "main\t/home/dev/.codex\t1\n",
+        };
+      }
+      return { status: 0, stdout: "" };
+    }) as unknown as Parameters<typeof discoverOmarchyAccountHomes>[2];
+    expect(discoverOmarchyAccountHomes("claude", nonEvalEnv, tsvRunner)).toEqual([
+      "/home/dev/.claude",
+      "/home/dev/.local/state/omarchy/agents/accounts/claude/work",
+    ]);
+    expect(discoverOmarchyAccountHomes("codex", nonEvalEnv, tsvRunner)).toEqual([
+      "/home/dev/.codex",
+    ]);
   });
 
   it("ships a valid Quickshell plugin manifest and pacman systemd install hook", () => {
@@ -359,6 +384,54 @@ describe("Tier 1 Omarchy wiring", () => {
     });
     const afterUninstall = JSON.parse(fs.readFileSync(path.join(opencodeDir, "opencode.json"), "utf8"));
     expect(afterUninstall.mcp["mindgraph-desktop"]).toBeUndefined();
+
+    // uninstall-all parses real 3-column (4.5) and 4-column (quattro) TSV from
+    // `omarchy-agent-account-state homes`, keeps primary Claude implicit, and
+    // passes clean directory paths (no tabs/columns) to secondary & Codex homes.
+    const stubBin = path.join(tmp, "adapter-stubs");
+    const fakeHome = path.join(tmp, "adapter-home");
+    const callLog = path.join(tmp, "adapter-calls.log");
+    fs.mkdirSync(stubBin, { recursive: true });
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(stubBin, "omarchy-agent-account-state"),
+      `#!/usr/bin/env bash
+if [[ "\${1:-}" == "homes" && "\${2:-}" == "claude" ]]; then
+  printf 'main\\t%s/.claude\\t1\\t1\\nwork\\t%s/claude-work\\t0\\t0\\n' "${fakeHome}" "${tmp}"
+elif [[ "\${1:-}" == "homes" && "\${2:-}" == "codex" ]]; then
+  printf 'main\\t%s/.codex\\t1\\n' "${fakeHome}"
+fi
+`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(stubBin, "claude"),
+      `#!/usr/bin/env bash
+printf 'claude|%s|%s\\n' "\${CLAUDE_CONFIG_DIR-<unset>}" "$*" >>"${callLog}"
+`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(stubBin, "codex"),
+      `#!/usr/bin/env bash
+printf 'codex|%s|%s\\n' "\${CODEX_HOME-<unset>}" "$*" >>"${callLog}"
+`,
+      { mode: 0o755 },
+    );
+    execFileSync(adapter, ["uninstall-all"], {
+      env: {
+        ...process.env,
+        HOME: fakeHome,
+        MINDGRAPH_MCP_BIN: fakeBin,
+        PATH: `${stubBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      },
+    });
+    const calls = fs.readFileSync(callLog, "utf8").trim().split("\n");
+    expect(calls).toEqual([
+      "claude|<unset>|mcp remove --scope user mindgraph-desktop",
+      `claude|${tmp}/claude-work|mcp remove --scope user mindgraph-desktop`,
+      `codex|${fakeHome}/.codex|mcp remove mindgraph-desktop`,
+    ]);
   });
 
   it("prefers packaged /usr/bin/mindgraph-mcp outside eval mode and migrates legacy cli.js registrations", async () => {
