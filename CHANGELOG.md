@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.38.0 (unreleased)
+## 0.38.0 (2026-12-01)
 
 Lets a coding session see what on a project is waiting for a person, with a link that opens each item in the dashboard.
 
@@ -8,7 +8,7 @@ Lets a coding session see what on a project is waiting for a person, with a link
 
 - **`mindgraph_plan` `get_decisions`.** Lists everything on a project that waits for a person: stopped work, spend and tool approvals, questions, proposals and project health, oldest first, with counts and a dashboard link that opens each one. Read-only; answering, approving and reviewing stay with a signed-in person in the dashboard. Needs a MindGraph Cloud that serves `GET /v1/projects/{project_uid}/decisions`; older servers get a clear error.
 
-## 0.37.2 (unreleased)
+## 0.37.2 (2026-11-30, `next` only; superseded by 0.38.0)
 
 Turns session hooks on for the desktop server under browser sign-in, in Claude Code and Codex. Packaged installs get one stable hook command, so Codex asks for one review now and none after later upgrades.
 
@@ -34,7 +34,7 @@ Turns session hooks on for the desktop server under browser sign-in, in Claude C
 - A `package-on-tag` job in `publish.yml` builds the Omarchy package from the tag in an Arch container, installs it with `pacman -U`, checks `initialize` and `tools/list` through `/usr/bin/mindgraph-mcp` against the cloud-rules fake, and attaches the package and its `.sha256` to the GitHub release with a build-provenance attestation. `packaging/omarchy/install --build-only --nodeps` supports that build.
 - The package's install and upgrade messages say that setup turns the shell service on and that it holds back presence.
 
-## 0.37.1 (unreleased)
+## 0.37.1 (2026-11-30)
 
 Repairs the desktop MCP server under browser sign-in in Claude Code, Codex, Antigravity and OpenCode. Hooks are unchanged for browser sign-in, so Codex needs no new hook review.
 
