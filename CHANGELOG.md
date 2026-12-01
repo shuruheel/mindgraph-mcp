@@ -1,12 +1,16 @@
 # Changelog
 
-## 0.37.2 (unreleased)
+## 0.38.0 (unreleased)
 
-Turns session hooks on for the desktop server under browser sign-in, in Claude Code and Codex. Packaged installs get one stable hook command, so Codex asks for one review now and none after later upgrades.
+Lets a coding session see what on a project is waiting for a person, with a link that opens each item in the dashboard.
 
 ### Added
 
 - **`mindgraph_plan` `get_decisions`.** Lists everything on a project that waits for a person: stopped work, spend and tool approvals, questions, proposals and project health, oldest first, with counts and a dashboard link that opens each one. Read-only; answering, approving and reviewing stay with a signed-in person in the dashboard. Needs a MindGraph Cloud that serves `GET /v1/projects/{project_uid}/decisions`; older servers get a clear error.
+
+## 0.37.2 (unreleased)
+
+Turns session hooks on for the desktop server under browser sign-in, in Claude Code and Codex. Packaged installs get one stable hook command, so Codex asks for one review now and none after later upgrades.
 
 ### Fixed
 
