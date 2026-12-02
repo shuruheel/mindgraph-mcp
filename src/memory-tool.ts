@@ -51,7 +51,7 @@ export interface MemoryRuntimeConfig {
   agentId?: string;
   /** Resolves the repositories the local workspace declares. Present only
    * where the server runs beside a checkout (stdio), never when hosted. */
-  resolveWorkspaceScope?: (agentId: string) => Promise<RepositoryScope>;
+  resolveWorkspaceScope?: (agentId: string, callDecision?: OnDecision) => Promise<RepositoryScope>;
   /** The coding server's consent decision for this call. `open` and `index`
    * read only the memory space it pins. */
   consent?: OnDecision;
@@ -840,7 +840,7 @@ export async function handleMemoryTool(
           "scope='workspace' works only in the local coding setup (mindgraph-mcp install-code) inside a workspace where MindGraph is turned on; this server does not offer it. Pass scope_uids instead.",
         );
       }
-      workspace = await config.resolveWorkspaceScope(agentId ?? "mcp");
+      workspace = await config.resolveWorkspaceScope(agentId ?? "mcp", config.consent);
       if (workspace.uids.length === 0 && (workspace.failures.length > 0 || !workspace.absent?.length)) {
         // Unscoped would select from every task in the org and call it the
         // workspace.

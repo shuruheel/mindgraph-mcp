@@ -33,7 +33,7 @@ import {
 import type { MemoryRuntimeConfig } from "./memory-tool.js";
 import { getPrompt, PROMPTS } from "./prompts.js";
 import { RESOURCES, RESOURCE_TEMPLATES, readGovernedResource } from "./resources.js";
-import { handleTool, localCodingToolRefusal, toolsForProfile } from "./tools.js";
+import { handleTool, localCodingToolRefusal, repositoryScopedAction, toolsForProfile } from "./tools.js";
 import type { ToolRuntime } from "./job-wait.js";
 import { withCallSignal } from "./call-signal.js";
 import { isLongOperation } from "./long-operations.js";
@@ -41,6 +41,7 @@ import type { OnDecision } from "./consent.js";
 import {
   noConsentDecision,
   refusalResult,
+  repositoryFolderNeeded,
   type ConsentCheck,
 } from "./consent-refusal.js";
 import { signInRefusalResult, type SignInRefusalPayload } from "./sign-in-refusal.js";
@@ -157,11 +158,13 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     // request. A call that names its own directory must be on as well,
     // under the same root as this server's session.
     let decision: OnDecision | undefined;
+    let organization = false;
     const modelCwd = callDirectory(args as Record<string, unknown> | undefined);
     if (gate) {
       const check = await gate(modelCwd);
       if (!check.allowed) return refusalResult(check.payload);
       decision = check.decision;
+      organization = check.organization === true;
     }
 
     const rawArgs = {
@@ -177,7 +180,15 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
         const check = await gate(hookCwd);
         if (!check.allowed) return refusalResult(check.payload);
         decision = check.decision;
+        organization = check.organization === true;
       }
+    }
+    // At organization level (a session started outside every repository,
+    // and a call that names no repository folder), an action that needs a
+    // repository asks for its folder before anything is sent.
+    if (organization) {
+      const folderNeeded = repositoryScopedAction(name, rawArgs);
+      if (folderNeeded) return refusalResult(repositoryFolderNeeded(folderNeeded));
     }
     // Inject default agent_id if not provided. Static tools declare agent_id;
     // generated ontology tools do not, and their schemas reject it — so the
@@ -223,7 +234,7 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     }
 
     // From here on the call's requests are aborted when the caller cancels it.
-    const runtime = toolRuntime(ctx, Boolean(hosted), wiring.profile, decision, wiring.governance.credential);
+    const runtime = toolRuntime(ctx, Boolean(hosted), wiring.profile, decision, wiring.governance.credential, organization);
     return withCallSignal(runtime.signal, async () => {
       // Route schema-qualified generated ontology tools, including relation-role
       // reads and the structured composite.
@@ -359,6 +370,7 @@ function toolRuntime(
   profile: string,
   consent?: OnDecision,
   credential?: CredentialSource,
+  organization = false,
 ): ToolRuntime {
   const request = (ctx as CallContext | undefined)?.mcpReq;
   const token = request?._meta?.progressToken;
@@ -369,6 +381,7 @@ function toolRuntime(
     hosted,
     ...(consent ? { consent } : {}),
     ...(credential ? { credential } : {}),
+    ...(organization && !hosted ? { organization: true } : {}),
     ...(hosted ? { maxWaitSeconds: HOSTED_MAX_JOB_WAIT_SECONDS } : {}),
     ...(!hosted && token !== undefined && notify
       ? {

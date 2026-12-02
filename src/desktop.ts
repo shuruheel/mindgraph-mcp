@@ -18,6 +18,7 @@ import {
   removeExcludedDirectory,
   removeExcludedRemote,
   resolveRuntimeConsent,
+  worksAtOrganizationLevel,
 } from "./checkout-recognition.js";
 import { resolveDesktopCredentials, resolveDesktopCredentialsSync } from "./desktop-credentials.js";
 import { clearRecognitions, loadRecognitionEntries } from "./recognition-store.js";
@@ -27,7 +28,7 @@ import { clearShellRuntimeState, describeShellCadence, formatBarStatus, isBarSta
 import { createShellDaemon, PRESENCE_HELD_TEXT, presenceIsPrivate, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { inspectUserHooks, installedHookRunnerVersion, PACKAGED_HOOK_BIN } from "./hook-installer.js";
 import { sessionConsent } from "./session-consent.js";
-import { isVoidAgentLink, loadConsentStore, pathContains, removeVoidAgentLinks, resolveConsent, writeConsent, type ConsentRoot, type PinnedRepository } from "./consent.js";
+import { isVoidAgentLink, loadConsentStore, pathContains, removeVoidAgentLinks, resolveConsent, writeConsent, type ConsentDecision, type ConsentRoot, type PinnedRepository } from "./consent.js";
 import { AUTO_LINK_COMMAND } from "./auto-link.js";
 import { canCheckbox, checkboxPrompt, type CheckboxItem } from "./terminal-select.js";
 import { displayPath } from "./consent-cli.js";
@@ -802,6 +803,50 @@ async function signInReport(env: NodeJS.ProcessEnv): Promise<{ state: SignInStat
   return { state: "connected", authMode: status.authMode, checkedByService: false };
 }
 
+/** How MindGraph treats a session started in this folder. */
+export interface FolderReport {
+  path: string;
+  state: ConsentDecision["state"];
+  /** `organization`: outside every repository, so a session here works at
+   * organization level and a call that names a repository folder is decided
+   * for that repository. */
+  level: "repository" | "organization" | "off";
+  root: string | null;
+  spaceUid: string | null;
+}
+
+/** Local reads only: explicit consent, then the recognition file the hooks
+ * use. Nothing is sent and nothing is written. */
+export async function folderReport(cwd: string, env: NodeJS.ProcessEnv): Promise<FolderReport> {
+  let decision: ConsentDecision = sessionConsent(cwd, env);
+  if (worksAtOrganizationLevel(decision, cwd, env)) {
+    return { path: cwd, state: decision.state, level: "organization", root: null, spaceUid: null };
+  }
+  if (decision.state !== "on" && decision.inRepository === true) {
+    try {
+      const recognized = await resolveRuntimeConsent(cwd, { env, local: true, refresh: "never" });
+      if (recognized.state === "on") decision = recognized;
+    } catch {
+      // Not recognised.
+    }
+  }
+  return {
+    path: cwd,
+    state: decision.state,
+    level: decision.state === "on" ? "repository" : "off",
+    root: decision.root ?? null,
+    spaceUid: decision.state === "on" ? decision.space_uid : null,
+  };
+}
+
+export const ORGANIZATION_FOLDER_TEXT =
+  "not in a repository · MindGraph works at organization level here; a call that names a repository folder works for that repository";
+
+export function folderLine(folder: FolderReport): string {
+  if (folder.level === "organization") return `This folder: ${ORGANIZATION_FOLDER_TEXT}`;
+  return `This folder: ${folder.state === "on" ? `on${folder.spaceUid ? ` · ${folder.spaceUid}` : ""}` : folder.state}`;
+}
+
 /**
  * `desktop doctor [--json]`: read-only. Per app, whether MindGraph's entry is
  * present and this install's, whether its target exists, and its build; the
@@ -816,7 +861,7 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
   const apps = doctorApps(io.env, cwd, io.agentCommand);
   const service = serviceReport(io.env);
   const signIn = await signInReport(io.env);
-  const decision = sessionConsent(cwd, io.env);
+  const folder = await folderReport(cwd, io.env);
   const expectPackaged = apps.canonical === PACKAGED_HOOK_BIN;
   const hooks = (["claude-code", "codex"] as const).map(harness => inspectUserHooks(harness, io.env, expectPackaged));
   // Under a browser sign-in the hooks rely on the service to renew the
@@ -831,12 +876,7 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
     apps: apps.apps,
     service: { ...service, hooksSkip },
     signIn,
-    cwd: {
-      path: cwd,
-      state: decision.state,
-      root: decision.root ?? null,
-      spaceUid: decision.state === "on" ? decision.space_uid : null,
-    },
+    cwd: folder,
     hooks,
     runner: { build: installedHookRunnerVersion() ?? null },
     recognition: { entries: loadRecognitionEntries(io.env).length },
@@ -864,7 +904,7 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
   if (hooksSkip) io.out(SERVICE_STOPPED_TEXT);
   const signInText = { connected: "connected", needs_sign_in: "needs sign-in", unreachable: "unreachable", signed_out: "signed out" }[signIn.state];
   io.out(`Sign-in: ${signInText}${signIn.authMode ? ` (${signIn.authMode})` : ""}${signIn.state === "connected" && !signIn.checkedByService ? " (stored; not checked live)" : ""}`);
-  io.out(printable(`This folder: ${decision.state === "on" ? `on${decision.space_uid ? ` · ${decision.space_uid}` : ""}` : decision.state}`));
+  io.out(printable(folderLine(folder)));
   for (const entry of hooks) {
     const label = entry.harness === "codex" ? "Codex" : "Claude Code";
     if (entry.error) { io.out(printable(`Session hooks (${label}): unreadable (${entry.error})`)); continue; }
@@ -1042,11 +1082,13 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     if (refusal) throw new Error(refusal);
     const status = desktopConnectionStatus(io.env, CLOUD_API);
     const presence = presenceIsPrivate() ? "published" : "held";
+    const folder = status.connected ? await folderReport(io.cwd || process.cwd(), io.env) : undefined;
     if (rest[0] === "--json") {
-      io.out(JSON.stringify({ ...status, build: BUILD_ID, ...(status.connected ? { presence } : {}) }));
+      io.out(JSON.stringify({ ...status, build: BUILD_ID, ...(status.connected ? { presence, folder } : {}) }));
     } else {
       io.out(status.connected ? `connected (${status.authMode})` : "signed_out");
       if (status.connected) io.out(presence === "held" ? PRESENCE_HELD_TEXT : "Session presence: published (private to you)");
+      if (folder) io.out(printable(folderLine(folder)));
     }
     return;
   }
