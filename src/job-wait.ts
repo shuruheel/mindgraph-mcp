@@ -38,6 +38,10 @@ export interface ToolRuntime {
   consent?: OnDecision;
   /** Where the server's credential came from; picks the remedy a refusal names. */
   credential?: CredentialSource;
+  /** Set by the coding server for a call at organization level: the session
+   * started outside every repository and the call named no repository
+   * folder. No repository Space; repository-scoped actions ask for the folder. */
+  organization?: boolean;
 }
 
 export interface JobWaitResult {

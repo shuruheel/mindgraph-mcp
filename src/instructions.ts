@@ -133,6 +133,11 @@ export function renderInstructions(
 export const CONSENT_OFF_INSTRUCTION =
   "MindGraph is off in this directory: do not call its tools unless the user asks; the user can turn it on with npx -y mindgraph-mcp@latest on in a terminal.";
 
+/** Appended by the coding server instead when its session directory is
+ * outside every git repository (the home folder, say). */
+export const ORGANIZATION_LEVEL_INSTRUCTION =
+  "This session is not in a repository, so MindGraph works here at organization level, with no repository Space. For repository work, set invocation_context.cwd to the repository's folder; that call then works as it would in a session started there.";
+
 export function buildInstructions(profile: string, harness: string): string {
   return renderInstructions(profile, harness).text;
 }

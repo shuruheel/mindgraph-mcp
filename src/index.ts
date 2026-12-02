@@ -1,4 +1,4 @@
-import { resolveRuntimeConsent } from "./checkout-recognition.js";
+import { resolveRuntimeConsent, worksAtOrganizationLevel } from "./checkout-recognition.js";
 import { installBoundAgentFetch } from "./agent-identity.js";
 import { createDesktopSessionAuth, withinBudget } from "./desktop-session-auth.js";
 import { queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
@@ -19,7 +19,7 @@ import {
 } from "./hook-env.js";
 import { buildMindGraphServer } from "./server.js";
 import type { CredentialSource } from "./governance.js";
-import { buildInstructions, CONSENT_OFF_INSTRUCTION } from "./instructions.js";
+import { buildInstructions, CONSENT_OFF_INSTRUCTION, ORGANIZATION_LEVEL_INSTRUCTION } from "./instructions.js";
 import { resolveRepositoryScope, type ScopeClient } from "./workspace-scope.js";
 import path from "node:path";
 import {
@@ -31,7 +31,7 @@ import {
   runnerRefreshScopes,
   versionSkewNote,
 } from "./hook-installer.js";
-import { type ConsentDecision } from "./consent.js";
+import { type ConsentDecision, type OnDecision } from "./consent.js";
 import { otherRoot, refusalFor, type ConsentCheck } from "./consent-refusal.js";
 import { evalBaseUrlRefusal, evalHomeRefusal, evalMode, isLoopbackUrl } from "./eval-guard.js";
 
@@ -123,8 +123,29 @@ let INSTRUCTIONS = buildInstructions(PROFILE, HARNESS);
 const sessionDecision = (): ConsentDecision => sessionConsent(process.cwd());
 const sessionDecisionAsync = (): Promise<ConsentDecision> => resolveRuntimeConsent(process.cwd());
 const START_DECISION = GATED ? sessionDecision() : undefined;
-if (GATED && START_DECISION?.state !== "on") {
+// A session that starts outside every git repository (the home folder, say)
+// is not off: it works at organization level, and a call that names a
+// repository folder is decided for that repository.
+const ORGANIZATION_SESSION =
+  GATED && START_DECISION !== undefined && worksAtOrganizationLevel(START_DECISION, process.cwd());
+if (ORGANIZATION_SESSION) {
+  INSTRUCTIONS += `\n\n${ORGANIZATION_LEVEL_INSTRUCTION}`;
+} else if (GATED && START_DECISION?.state !== "on") {
   INSTRUCTIONS += `\n\n${CONSENT_OFF_INSTRUCTION}`;
+}
+
+/** The gate for a session that started outside every repository. A call
+ * that names a folder is decided for that folder exactly as a session
+ * started there would be (recognition, opt-outs, the recognition file);
+ * a call that names none, or names another folder outside every
+ * repository, works at organization level. */
+async function organizationGate(callCwd: unknown): Promise<ConsentCheck> {
+  if (callCwd === undefined) return { allowed: true, organization: true };
+  const call = await resolveRuntimeConsent(callCwd);
+  if (call.state === "on") return { allowed: true, decision: call };
+  if (worksAtOrganizationLevel(call, callCwd)) return { allowed: true, organization: true };
+  // A call's directory that did not resolve is never echoed back.
+  return { allowed: false, payload: refusalFor(call) };
 }
 
 /** Asked on every request: `on` and `off` can run mid-session, or a desktop
@@ -135,6 +156,7 @@ const consentGate = GATED
   ? async (callCwd?: unknown): Promise<ConsentCheck> => {
       const session = await sessionDecisionAsync();
       if (session.state !== "on") {
+        if (worksAtOrganizationLevel(session, process.cwd())) return organizationGate(callCwd);
         return { allowed: false, payload: refusalFor(session, process.cwd()) };
       }
       if (callCwd === undefined) return { allowed: true, decision: session };
@@ -259,8 +281,11 @@ const MEMORY_RUNTIME_CONFIG = {
   // profile has none.
   ...(GATED
     ? {
-        resolveWorkspaceScope: async (agentId: string) => {
-          const decision = await sessionDecisionAsync();
+        resolveWorkspaceScope: async (agentId: string, callDecision?: OnDecision) => {
+          // A session started outside every repository uses the decision of
+          // the repository folder the call named.
+          const session = await sessionDecisionAsync();
+          const decision = session.state === "on" ? session : (callDecision ?? session);
           if (decision.state !== "on") {
             return { uids: [], names: {}, failures: ["MindGraph is off here"] };
           }

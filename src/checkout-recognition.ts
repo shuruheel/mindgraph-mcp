@@ -1061,3 +1061,34 @@ export async function resolveRuntimeConsent(
   }
   return syncDecision;
 }
+
+/**
+ * Whether a directory whose decision is off works at organization level: it
+ * resolves to a real directory outside every git repository (no `.git` at
+ * or above it), is not excluded, and is off only because nothing turned it
+ * on (`not_consented` or `store_missing`). Any other off answer (paused,
+ * an unsafe or unreadable store, a workspace root, an unresolvable path)
+ * stays off. Local reads only: nothing is sent and nothing is written.
+ */
+export function worksAtOrganizationLevel(
+  decision: ConsentDecision,
+  cwd: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (decision.state !== "off") return false;
+  if (decision.reason !== "not_consented" && decision.reason !== "store_missing") return false;
+  if (env.MINDGRAPH_HOOKS === "off") return false;
+  if (typeof cwd !== "string" || !cwd || !path.isAbsolute(cwd)) return false;
+  const real = decision.directory ?? realpathOrUndefined(cwd);
+  if (!real || decision.inRepository === true) return false;
+  if (findGitRoot(real) !== undefined) return false;
+  try {
+    const loaded = loadConsentStore(env);
+    if (isDirectoryExcluded(real, loaded.store?.reconnectExcluded, loadDesktopExclusions(env).excludedDirectories)) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}

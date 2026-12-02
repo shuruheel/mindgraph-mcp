@@ -1,4 +1,4 @@
-import { forgetRecognitionsAt, originProjectSpace } from "./checkout-recognition.js";
+import { forgetRecognitionsAt, originProjectSpace, worksAtOrganizationLevel } from "./checkout-recognition.js";
 import { loadDeviceAuth } from "./device-auth.js";
 import { sessionConsent } from "./session-consent.js";
 import crypto from "node:crypto";
@@ -744,6 +744,10 @@ export function consentStatusLines(cwd: string, env: NodeJS.ProcessEnv = process
     const root = decision.root ?? cwd;
     lines.push(
       `MindGraph is paused in ${displayPath(root)}: .mindgraph/workspace.json ${decision.reason === "workspace_missing" ? "is missing" : "changed"} since you turned it on. Review: ${COMMAND} on ${commandPath(root)}`,
+    );
+  } else if (worksAtOrganizationLevel(decision, cwd, env)) {
+    lines.push(
+      "This directory is not in a repository. Hooks here do nothing and send nothing; a coding setup's tools work here at organization level, with no repository Space, and a call that names a repository folder is decided for that repository.",
     );
   } else {
     lines.push(

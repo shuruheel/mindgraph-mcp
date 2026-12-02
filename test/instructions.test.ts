@@ -16,7 +16,7 @@ import { hostedInstructions } from "../src/hosted-tools.js";
 import { ALWAYS_LOAD_META_KEY } from "../src/memory-tool.js";
 import { buildMindGraphServer } from "../src/server.js";
 import { formatVersionSkewNote } from "../src/hook-installer.js";
-import { CONSENT_OFF_INSTRUCTION } from "../src/instructions.js";
+import { CONSENT_OFF_INSTRUCTION, ORGANIZATION_LEVEL_INSTRUCTION } from "../src/instructions.js";
 import { handleCodeTool } from "../src/code-tool.js";
 import type { CodegraphAdapter } from "../src/codegraph.js";
 
@@ -57,6 +57,11 @@ describe("server instructions fit the host's cut", () => {
         // not on; with both, nothing is cut.
         expect(
           `${rendered.text}\n\n${CONSENT_OFF_INSTRUCTION}\n\n${LONGEST_SKEW_NOTE}`.length,
+        ).toBeLessThanOrEqual(CLAUDE_CODE_CUT);
+        // Or, in a session started outside every repository, the
+        // organization-level line instead.
+        expect(
+          `${rendered.text}\n\n${ORGANIZATION_LEVEL_INSTRUCTION}\n\n${LONGEST_SKEW_NOTE}`.length,
         ).toBeLessThanOrEqual(CLAUDE_CODE_CUT);
       });
     }

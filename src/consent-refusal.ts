@@ -35,10 +35,35 @@ export interface CouldNotCheckPayload {
 export const COULD_NOT_CHECK_TEXT =
   "MindGraph could not check this repository just now (offline or slow); try again.";
 
-/** What the coding server's gate returns for one request. */
+/** What the coding server's gate returns for one request. `organization`
+ * marks a call in a session that started outside every repository and named
+ * no repository folder: it runs with no repository Space, and
+ * repository-scoped actions ask for the folder instead. */
 export type ConsentCheck =
-  | { allowed: true; decision: OnDecision }
+  | { allowed: true; decision: OnDecision; organization?: undefined }
+  | { allowed: true; decision?: undefined; organization: true }
   | { allowed: false; payload: NotOptedInPayload | CouldNotCheckPayload };
+
+/** A repository-scoped action asked for at organization level. */
+export interface RepositoryFolderNeededPayload {
+  [key: string]: unknown;
+  error: string;
+  code: "repository_folder_needed";
+  retriable: false;
+  reason: "organization_level";
+}
+
+export const ORGANIZATION_LEVEL_TEXT =
+  "This session did not start in a repository, so MindGraph works here at organization level, with no repository Space.";
+
+export function repositoryFolderNeeded(what: string): RepositoryFolderNeededPayload {
+  return {
+    error: `${ORGANIZATION_LEVEL_TEXT} ${what} needs a repository: call it again with invocation_context.cwd set to the repository's folder. Nothing was sent.`,
+    code: "repository_folder_needed",
+    retriable: false,
+    reason: "organization_level",
+  };
+}
 
 /** The gate's answer for a decision that is not on: "could not check" for
  * a failed lookup, which is never allowed and never read as off; otherwise
@@ -168,7 +193,7 @@ export function noConsentDecision(): NotOptedInPayload {
   };
 }
 
-export function refusalResult(payload: NotOptedInPayload | CouldNotCheckPayload) {
+export function refusalResult(payload: NotOptedInPayload | CouldNotCheckPayload | RepositoryFolderNeededPayload) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(payload) }],
     structuredContent: payload as Record<string, unknown>,

@@ -16,7 +16,7 @@ import {
   type RemoteResolver,
 } from "../src/checkout-recognition.js";
 import { runOff, type ConsentIo } from "../src/consent-cli.js";
-import { runDesktop, ensureShellService, SHELL_SERVICE_MASKED_TEXT } from "../src/desktop.js";
+import { runDesktop, ensureShellService, ORGANIZATION_FOLDER_TEXT, SHELL_SERVICE_MASKED_TEXT } from "../src/desktop.js";
 import { connectionFrom, type DesktopIo } from "../src/desktop-setup.js";
 import { installHooksWith } from "../src/desktop-agent.js";
 import { resolveDesktopCredentialsSync } from "../src/desktop-credentials.js";
@@ -641,7 +641,7 @@ describe("the shell service and presence", () => {
     saveDeviceAuth(device(), env);
     const shown: string[] = [];
     await runDesktop(["status"], desktopIo(tmp, shown));
-    expect(shown).toEqual(["connected (device_grant)", PRESENCE_HELD_TEXT]);
+    expect(shown).toEqual(["connected (device_grant)", PRESENCE_HELD_TEXT, `This folder: ${ORGANIZATION_FOLDER_TEXT}`]);
   });
 
   it("the daemon sends no presence while it is held, and everything else works", async () => {

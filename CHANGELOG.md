@@ -1,7 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.38.1 (unreleased)
 
+Makes MindGraph work in coding sessions that an app starts in the home folder, or in any other folder outside a git repository.
+
+### Fixed
+
+- **A session started outside every git repository is no longer off.** Before, the coding server refused every call in such a session, so no repository was ever recognised there, nothing was recorded for the hooks, and the hooks treated everything as off. Now:
+  - A call that names a repository folder (`invocation_context.cwd`) is decided for that repository exactly as a session started there would be: the same recognition and opt-outs (`off`, desktop exclusions, `MINDGRAPH_HOOKS=off`, automatic recognition off, "could not check"), the same repository Space, and the same entry in `recognition.json` for the hooks. Calls in one session may name different repositories.
+  - A call that names no folder works at organization level, with no repository Space: reads and Space-less writes work; `mindgraph_code`, `mindgraph_sync`, `code_refs`, `repo`, `repo_space_uid`, `mindgraph_memory` `open`/`index` and `scope: "workspace"` answer `repository_folder_needed` and ask for the repository folder, before anything is sent.
+  - The server instructions say MindGraph works at organization level here, and per repository when a call names the repository folder, instead of "MindGraph is off in this directory".
+  - A home folder itself sends nothing; an origin is sent to MindGraph Cloud under the same conditions as before.
+- **Sessions started inside a repository are unchanged,** including the refusal of a call from another repository.
+- **`status`, `desktop doctor` and `desktop status`** describe a folder outside every repository as working at organization level. `desktop doctor`'s "This folder" line also counts the hooks' recognition entry, and `desktop status` adds the line (and `folder` in `--json`) when connected.
 - **`mindgraph_remember` no longer says a memory is vector-searchable the moment the call returns.** MindGraph Cloud now answers `remember` once the text is stored and embeds in the background, so a memory is searchable by text at once and by meaning shortly after. The tool description and README say so. No behaviour change in this package.
 
 ## 0.38.0 (2026-12-01)

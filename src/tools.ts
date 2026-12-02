@@ -21,7 +21,7 @@ import {
   type CodeClient,
 } from "./code-tool.js";
 import { adapterFor, CodegraphAdapter, NotOptedInRepositoryError } from "./codegraph.js";
-import { refusalResult } from "./consent-refusal.js";
+import { refusalResult, repositoryFolderNeeded } from "./consent-refusal.js";
 import {
   anchorSpaceFor,
   ensureSpaceForAnchor,
@@ -1465,6 +1465,22 @@ export function localCodingToolRefusal(
   };
 }
 
+/** What a call at organization level asks for that needs a repository, or
+ * undefined when it needs none: the code and sync tools, code refs, a named
+ * repository or repository Space, and memory over a repository's own Space
+ * (`open`, `index`, `scope: "workspace"`). */
+export function repositoryScopedAction(name: string, args: Record<string, unknown>): string | undefined {
+  if (name === "mindgraph_code" || name === "mindgraph_sync") return name;
+  if (Array.isArray(args.code_refs) && args.code_refs.length > 0) return "A call with code_refs";
+  if (typeof args.repo === "string" && args.repo) return "A call that names repo";
+  if (typeof args.repo_space_uid === "string" && args.repo_space_uid) return "A call that names repo_space_uid";
+  if (name === "mindgraph_memory") {
+    if (args.action === "open" || args.action === "index") return `mindgraph_memory action '${args.action}'`;
+    if (args.scope === "workspace") return "mindgraph_memory scope 'workspace'";
+  }
+  return undefined;
+}
+
 /** Outside the local coding profile no code refs resolve: resolving them
  * reads the filesystem and runs git and codegraph. The write itself stands;
  * the caveat says why no anchor was attached (same shape as
@@ -1597,6 +1613,8 @@ export async function handleTool(
   // handleTool must say it is the local coding profile to run them.
   const refusal = localCodingToolRefusal(name, runtime);
   if (refusal) return refusal;
+  const folderNeeded = runtime.organization && !runtime.hosted ? repositoryScopedAction(name, args) : undefined;
+  if (folderNeeded) return refusalResult(repositoryFolderNeeded(folderNeeded));
   try {
     if (
       ["mindgraph_capture", "mindgraph_reason", "mindgraph_commit"].includes(name) &&
@@ -1627,8 +1645,9 @@ export async function handleTool(
         result = await withRepositorySpace(client, runtime, (c) => handleCommit(c, args));
         break;
       case "mindgraph_plan":
+        // At organization level no repository is resolved from the call.
         result = await withRepositorySpace(client, runtime, (c) =>
-          handlePlan(c, args, !runsLocalCode(runtime), runtime),
+          handlePlan(c, args, !runsLocalCode(runtime) || runtime.organization === true, runtime),
         );
         break;
       case "mindgraph_retrieve":
