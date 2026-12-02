@@ -1062,18 +1062,43 @@ export async function resolveRuntimeConsent(
   return syncDecision;
 }
 
+/** Who may work at organization level: a person who has run `on` or `off`
+ * at least once (the consent store is acknowledged), or a desktop sign-in.
+ * Without either (an API key that never ran either command, say), a folder
+ * outside a repository stays off as it always was. */
+export interface OrganizationLevelOptions {
+  /** The session's credential is a desktop sign-in. Defaults to whether one
+   * is saved on this machine (for status lines). */
+  desktopSignIn?: boolean;
+}
+
+/** Why a folder outside every repository is off at organization level
+ * because a person said so: `off` there (`folder`) or `off --all` (`all`). */
+export function organizationLevelOff(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): "folder" | "all" | undefined {
+  const store = loadConsentStore(env).store;
+  if (!store) return undefined;
+  if (store.organizationOff?.includes(directory)) return "folder";
+  return store.organizationOffAll ? "all" : undefined;
+}
+
 /**
  * Whether a directory whose decision is off works at organization level: it
  * resolves to a real directory outside every git repository (no `.git` at
- * or above it), is not excluded, and is off only because nothing turned it
- * on (`not_consented` or `store_missing`). Any other off answer (paused,
- * an unsafe or unreadable store, a workspace root, an unresolvable path)
- * stays off. Local reads only: nothing is sent and nothing is written.
+ * or above it), is not excluded or turned off with `off`, and is off only
+ * because nothing turned it on (`not_consented` or `store_missing`), and
+ * the person has run `on` or `off` once or is signed in on the desktop. Any
+ * other off answer (paused, an unsafe or unreadable store, a workspace root,
+ * an unresolvable path) stays off. Local reads only: nothing is sent and
+ * nothing is written.
  */
 export function worksAtOrganizationLevel(
   decision: ConsentDecision,
   cwd: unknown,
   env: NodeJS.ProcessEnv = process.env,
+  options: OrganizationLevelOptions = {},
 ): boolean {
   if (decision.state !== "off") return false;
   if (decision.reason !== "not_consented" && decision.reason !== "store_missing") return false;
@@ -1084,6 +1109,10 @@ export function worksAtOrganizationLevel(
   if (findGitRoot(real) !== undefined) return false;
   try {
     const loaded = loadConsentStore(env);
+    const acknowledged = decision.reason === "not_consented" && decision.storeAcknowledged;
+    const desktopSignIn = options.desktopSignIn ?? loadDeviceAuth(env) !== undefined;
+    if (!acknowledged && !desktopSignIn) return false;
+    if (loaded.store?.organizationOffAll || loaded.store?.organizationOff?.includes(real)) return false;
     if (isDirectoryExcluded(real, loaded.store?.reconnectExcluded, loadDesktopExclusions(env).excludedDirectories)) {
       return false;
     }

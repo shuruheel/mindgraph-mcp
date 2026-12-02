@@ -471,6 +471,8 @@ export async function runOffAll(io: ConsentIo, options: ResidueOptions = {}): Pr
         store.roots = [];
         delete store.reconnectSiblings;
         delete store.reconnectExcluded;
+        // Folders outside a repository stop working at organization level too.
+        store.organizationOffAll = true;
       },
       { env: io.env, now: io.now },
     );

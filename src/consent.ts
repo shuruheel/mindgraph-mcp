@@ -51,6 +51,13 @@ export interface ConsentStore {
   /** Desktop setting: link a non-excluded repository on first use. Set only
    * from a person's terminal; see auto-link.ts. */
   autoRecognize?: boolean;
+  /** Folders outside every repository where `off` stopped the coding
+   * server's organization-level calls. Exact directories (real paths): a
+   * repository below one of them is not affected. */
+  organizationOff?: string[];
+  /** Set by `off --all`: no folder outside a repository works at
+   * organization level until `on` is run in one. */
+  organizationOffAll?: boolean;
   roots: ConsentRoot[];
 }
 
@@ -244,6 +251,15 @@ function validStoredPath(p: unknown, homes: readonly string[]): p is string {
   return true;
 }
 
+/** An exact directory: unlike a stored root it may be the home folder,
+ * because it never covers anything below it. */
+function validExactPath(p: unknown): p is string {
+  if (typeof p !== "string" || p.length === 0) return false;
+  if (!path.isAbsolute(p) || path.normalize(p) !== p) return false;
+  if (p === path.parse(p).root || p.endsWith(path.sep)) return false;
+  return !p.split(path.sep).includes("..");
+}
+
 function validSpace(value: unknown): value is string | null {
   return value === null || (typeof value === "string" && SPACE_UID.test(value));
 }
@@ -390,6 +406,8 @@ export function parseConsentStore(raw: unknown): ConsentStore | undefined {
     ...(raw.reconnectSiblings === true ? { reconnectSiblings: true } : {}),
     ...(raw.autoRecognize === true ? { autoRecognize: true } : {}),
     ...(Array.isArray(raw.reconnectExcluded) ? { reconnectExcluded: raw.reconnectExcluded.filter((p): p is string => validStoredPath(p, home)) } : {}),
+    ...(Array.isArray(raw.organizationOff) ? { organizationOff: raw.organizationOff.filter(validExactPath) } : {}),
+    ...(raw.organizationOffAll === true ? { organizationOffAll: true } : {}),
   };
 }
 
