@@ -33,7 +33,7 @@ import {
 import type { MemoryRuntimeConfig } from "./memory-tool.js";
 import { getPrompt, PROMPTS } from "./prompts.js";
 import { RESOURCES, RESOURCE_TEMPLATES, readGovernedResource } from "./resources.js";
-import { handleTool, localCodingToolRefusal, repositoryScopedAction, toolsForProfile } from "./tools.js";
+import { handleTool, localCodingToolRefusal, organizationWrite, repositoryScopedAction, toolsForProfile } from "./tools.js";
 import type { ToolRuntime } from "./job-wait.js";
 import { withCallSignal } from "./call-signal.js";
 import { isLongOperation } from "./long-operations.js";
@@ -41,6 +41,7 @@ import type { OnDecision } from "./consent.js";
 import {
   noConsentDecision,
   refusalResult,
+  personalSpaceNeeded,
   repositoryFolderNeeded,
   type ConsentCheck,
 } from "./consent-refusal.js";
@@ -189,6 +190,8 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     if (organization) {
       const folderNeeded = repositoryScopedAction(name, rawArgs);
       if (folderNeeded) return refusalResult(repositoryFolderNeeded(folderNeeded));
+      const write = organizationWrite(name, rawArgs);
+      if (write) return refusalResult(personalSpaceNeeded(write));
     }
     // Inject default agent_id if not provided. Static tools declare agent_id;
     // generated ontology tools do not, and their schemas reject it — so the
