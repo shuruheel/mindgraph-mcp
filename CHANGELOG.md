@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.38.1 (unreleased)
+## 0.38.1 (2026-12-02)
 
 Makes MindGraph work in coding sessions that an app starts in the home folder, or in any other folder outside a git repository.
 
