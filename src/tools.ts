@@ -21,7 +21,7 @@ import {
   type CodeClient,
 } from "./code-tool.js";
 import { adapterFor, CodegraphAdapter, NotOptedInRepositoryError } from "./codegraph.js";
-import { refusalResult, repositoryFolderNeeded } from "./consent-refusal.js";
+import { personalSpaceNeeded, refusalResult, repositoryFolderNeeded } from "./consent-refusal.js";
 import {
   anchorSpaceFor,
   ensureSpaceForAnchor,
@@ -1481,6 +1481,27 @@ export function repositoryScopedAction(name: string, args: Record<string, unknow
   return undefined;
 }
 
+const ORGANIZATION_READ_ACTIONS: Record<string, ReadonlySet<string> | true> = {
+  mindgraph_memory: true,
+  mindgraph_retrieve: true,
+  mindgraph_navigate: true,
+  mindgraph_series_query: true,
+  mindgraph_plan: new Set(["get_plan", "resume_work", "get_executions", "get_pending", "get_decisions", "get_assessments"]),
+  mindgraph_ontology: new Set(["schemas", "schema", "query", "search", "objects", "object", "object_context", "proposals", "proposal"]),
+  mindgraph_synthesize: new Set(["signals", "job_status"]),
+};
+
+/** What a call at organization level would write, or undefined for a read.
+ * Outside a repository there is no Space that is private to the person, and
+ * a write with no Space would be visible to the whole organization, so
+ * writes wait for a personal Space (or name a repository folder). */
+export function organizationWrite(name: string, args: Record<string, unknown>): string | undefined {
+  const reads = ORGANIZATION_READ_ACTIONS[name];
+  if (reads === true) return undefined;
+  if (reads && typeof args.action === "string" && reads.has(args.action)) return undefined;
+  return typeof args.action === "string" && args.action ? `${name} action '${args.action}'` : name;
+}
+
 /** Outside the local coding profile no code refs resolve: resolving them
  * reads the filesystem and runs git and codegraph. The write itself stands;
  * the caveat says why no anchor was attached (same shape as
@@ -1615,6 +1636,8 @@ export async function handleTool(
   if (refusal) return refusal;
   const folderNeeded = runtime.organization && !runtime.hosted ? repositoryScopedAction(name, args) : undefined;
   if (folderNeeded) return refusalResult(repositoryFolderNeeded(folderNeeded));
+  const write = runtime.organization && !runtime.hosted ? organizationWrite(name, args) : undefined;
+  if (write) return refusalResult(personalSpaceNeeded(write));
   try {
     if (
       ["mindgraph_capture", "mindgraph_reason", "mindgraph_commit"].includes(name) &&
