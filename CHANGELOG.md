@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`mindgraph_remember` no longer says a memory is vector-searchable the moment the call returns.** MindGraph Cloud now answers `remember` once the text is stored and embeds in the background, so a memory is searchable by text at once and by meaning shortly after. The tool description and README say so. No behaviour change in this package.
+
 ## 0.38.0 (2026-12-01)
 
 Lets a coding session see what on a project is waiting for a person, with a link that opens each item in the dashboard.
