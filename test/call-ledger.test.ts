@@ -51,6 +51,24 @@ describe("H1 — hook fields reach the server beside the call, not inside it", (
     expect(resolvePendingCall("mindgraph_plan", input, { runtimeDir, projectDir: "/b" })).toBeUndefined();
   });
 
+  it("a single record from another project is not applied; a session that requires its own project takes only its own", () => {
+    // Failure prevented: a session outside every repository picking up the
+    // folder and session id that a hook in another repository recorded.
+    const runtimeDir = runtime();
+    const input = { action: "context", mode: "resume" };
+    recordPendingCall("mcp__mindgraph__mindgraph_memory", input, "session-b", { invocation_context: { cwd: "/b" } }, { runtimeDir, projectDir: "/b" });
+    expect(resolvePendingCall("mindgraph_memory", input, { runtimeDir, projectDir: "/home" })).toBeUndefined();
+    expect(resolvePendingCall("mindgraph_memory", input, { runtimeDir, projectDir: "/b" })).toEqual({ invocation_context: { cwd: "/b" } });
+    expect(resolvePendingCall("mindgraph_memory", input, { runtimeDir, projectDir: "/home", requireProjectDir: true })).toBeUndefined();
+    // A record with no project directory is applied only when none is required.
+    const other = { action: "status" };
+    recordPendingCall("mcp__mindgraph__mindgraph_memory", other, "session-x", { session_uid: "x" }, { runtimeDir, projectDir: "" });
+    expect(resolvePendingCall("mindgraph_memory", other, { runtimeDir, projectDir: "/home" })).toEqual({ session_uid: "x" });
+    expect(resolvePendingCall("mindgraph_memory", other, { runtimeDir, projectDir: "/home", requireProjectDir: true })).toBeUndefined();
+    recordPendingCall("mcp__mindgraph__mindgraph_memory", other, "session-h", { session_uid: "h" }, { runtimeDir, projectDir: "/home" });
+    expect(resolvePendingCall("mindgraph_memory", other, { runtimeDir, projectDir: "/home", requireProjectDir: true })).toEqual({ session_uid: "h" });
+  });
+
   it("a later hook run for the same call replaces the earlier fields", () => {
     const runtimeDir = runtime();
     const input = { action: "heartbeat" };

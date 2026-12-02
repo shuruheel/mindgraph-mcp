@@ -38,6 +38,10 @@ export interface CallLedgerOptions {
   runtimeDir?: string;
   now?: () => number;
   projectDir?: string;
+  /** Server side: apply a record only when its project directory is known
+   * and is this server's (an organization-level session, whose hooks record
+   * nothing, must never pick up another session's record). */
+  requireProjectDir?: boolean;
 }
 
 function callsDir(options: CallLedgerOptions): string {
@@ -163,11 +167,32 @@ export function resolvePendingCall(
       // Unreadable or mid-rename: not a match.
     }
   }
-  if (matches.length > 1) {
-    const projectDir = options.projectDir ?? process.env.CLAUDE_PROJECT_DIR;
+  const projectDir = options.projectDir ?? process.env.CLAUDE_PROJECT_DIR;
+  if (options.requireProjectDir) {
+    matches = projectDir
+      ? matches.filter((record) => typeof record.projectDir === "string" && record.projectDir !== "" && sameDirectory(record.projectDir, projectDir))
+      : [];
+  } else if (matches.length > 1) {
     matches = projectDir
       ? matches.filter((record) => record.projectDir === projectDir)
       : [];
+  } else if (
+    projectDir &&
+    typeof matches[0]?.projectDir === "string" &&
+    matches[0].projectDir !== "" &&
+    !sameDirectory(matches[0].projectDir, projectDir)
+  ) {
+    // A single record from a session in another project: not this call's.
+    matches = [];
   }
   return matches.length === 1 ? matches[0].fills : undefined;
+}
+
+function sameDirectory(left: string, right: string): boolean {
+  if (left === right) return true;
+  try {
+    return fs.realpathSync.native(left) === fs.realpathSync.native(right);
+  } catch {
+    return false;
+  }
 }

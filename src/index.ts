@@ -115,19 +115,25 @@ const { client, longClient } = createMindGraphClients({
 
 // ── Server Instructions ───────────────────────────────────────────────
 
-// Built from named sections in instructions.ts; test/instructions.test.ts
-// holds every profile and harness under Claude Code's 4,096-character cut.
-let INSTRUCTIONS = buildInstructions(PROFILE, HARNESS);
-
 // The session directory is where the host started this server.
 const sessionDecision = (): ConsentDecision => sessionConsent(process.cwd());
 const sessionDecisionAsync = (): Promise<ConsentDecision> => resolveRuntimeConsent(process.cwd());
 const START_DECISION = GATED ? sessionDecision() : undefined;
 // A session that starts outside every git repository (the home folder, say)
 // is not off: it works at organization level, and a call that names a
-// repository folder is decided for that repository.
+// repository folder is decided for that repository. Only for a desktop
+// sign-in, or a person who has run on or off once (worksAtOrganizationLevel).
+const ORGANIZATION_OPTIONS = { desktopSignIn: DESKTOP_AUTH };
+const organizationLevel = (decision: ConsentDecision, cwd: unknown): boolean =>
+  worksAtOrganizationLevel(decision, cwd, process.env, ORGANIZATION_OPTIONS);
 const ORGANIZATION_SESSION =
-  GATED && START_DECISION !== undefined && worksAtOrganizationLevel(START_DECISION, process.cwd());
+  GATED && START_DECISION !== undefined && organizationLevel(START_DECISION, process.cwd());
+// An organization-level session has no hook-supplied invocation_context (the
+// hooks do nothing outside a repository), so its instructions drop the line
+// that tells the model to omit it. Built from named sections in
+// instructions.ts; test/instructions.test.ts holds every profile and harness
+// under Claude Code's 4,096-character cut.
+let INSTRUCTIONS = buildInstructions(PROFILE, HARNESS, { organization: ORGANIZATION_SESSION });
 if (ORGANIZATION_SESSION) {
   INSTRUCTIONS += `\n\n${ORGANIZATION_LEVEL_INSTRUCTION}`;
 } else if (GATED && START_DECISION?.state !== "on") {
@@ -143,7 +149,7 @@ async function organizationGate(callCwd: unknown): Promise<ConsentCheck> {
   if (callCwd === undefined) return { allowed: true, organization: true };
   const call = await resolveRuntimeConsent(callCwd);
   if (call.state === "on") return { allowed: true, decision: call };
-  if (worksAtOrganizationLevel(call, callCwd)) return { allowed: true, organization: true };
+  if (organizationLevel(call, callCwd)) return { allowed: true, organization: true };
   // A call's directory that did not resolve is never echoed back.
   return { allowed: false, payload: refusalFor(call) };
 }
@@ -156,7 +162,7 @@ const consentGate = GATED
   ? async (callCwd?: unknown): Promise<ConsentCheck> => {
       const session = await sessionDecisionAsync();
       if (session.state !== "on") {
-        if (worksAtOrganizationLevel(session, process.cwd())) return organizationGate(callCwd);
+        if (organizationLevel(session, process.cwd())) return organizationGate(callCwd);
         return { allowed: false, payload: refusalFor(session, process.cwd()) };
       }
       if (callCwd === undefined) return { allowed: true, decision: session };
@@ -314,7 +320,17 @@ const buildServer = () => buildMindGraphServer({
   agentId: AGENT_ID,
   governance: GOVERNANCE_CONFIG,
   memory: MEMORY_RUNTIME_CONFIG,
-  resolveHookFields: (name, args) => resolvePendingCall(name, args),
+  // An organization-level session takes a hook record only from its own
+  // project directory: a record from a session in some repository, for the
+  // same call, would otherwise decide which repository this call runs for.
+  resolveHookFields: (name, args) =>
+    resolvePendingCall(
+      name,
+      args,
+      ORGANIZATION_SESSION
+        ? { projectDir: process.env.CLAUDE_PROJECT_DIR || process.cwd(), requireProjectDir: true }
+        : {},
+    ),
   ...(consentGate ? { consent: consentGate } : {}),
   ...(DESKTOP_SESSION ? { signInCheck: DESKTOP_SESSION.check } : {}),
 });

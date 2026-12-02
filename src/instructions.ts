@@ -40,7 +40,13 @@ const INTRO_GENERAL =
 /** Harnesses whose SessionStart hook injects the resume brief itself. */
 const SESSION_BRIEF_HARNESSES = new Set(["claude-code", "codex"]);
 
-function codingSection(harness: string): string {
+export interface InstructionOptions {
+  /** The coding server's session started outside every repository: no hook
+   * supplies invocation_context there, so the line saying it does is left out. */
+  organization?: boolean;
+}
+
+function codingSection(harness: string, options: InstructionOptions = {}): string {
   const resume = SESSION_BRIEF_HARNESSES.has(harness)
     ? 'If a "MindGraph durable work brief" is already in context, start from it. Otherwise, when resuming or asked what was in progress, call'
     : "Resuming, or asked what was in progress: call";
@@ -50,9 +56,9 @@ function codingSection(harness: string): string {
 2. Before your first change this session to existing code (a function, file or route), call \`mindgraph_code\` action \`recall\` with \`code_refs: [{path, symbol}]\`; once per symbol is enough. It finds what is attached to that code by anchor, not keyword. Add \`signature\` to the ref when a name is overloaded; an ambiguous ref returns candidates and never writes.
 3. Work that must outlive this session or be visible to other agents goes in \`mindgraph_plan\`; the harness todo list is for this session only. Never track one item in both.
 4. After a durable change, write it with \`code_refs\` so it is found from the code later. A decision made: \`mindgraph_commit\` \`open_decision\`, \`add_option\`, then \`resolve_decision\` with the reason in \`summary\`. A correction, a fix that held after failed attempts, an invariant or a blocker with evidence: \`mindgraph_capture\` \`lesson\`. A stated working preference: \`mindgraph_capture\` \`journal\`. Skip routine mechanics, command output, facts the code already shows, guesses, and completion without evidence.
-5. Repository scope: a ref's \`path\` routes it to the repository that defines the file; a bare symbol resolves in the current repository, so put \`path\` in the ref or pass \`repo\` to reach a sibling.
-
-The ${harness} adapter supplies invocation_context; omit it.`;
+5. Repository scope: a ref's \`path\` routes it to the repository that defines the file; a bare symbol resolves in the current repository, so put \`path\` in the ref or pass \`repo\` to reach a sibling.${
+    options.organization ? "" : `\n\nThe ${harness} adapter supplies invocation_context; omit it.`
+  }`;
 }
 
 const CODING_GENERAL = `## Reading and writing
@@ -98,11 +104,12 @@ const GENERAL_WRITING = `## Writing
 export function instructionSections(
   profile: string,
   harness: string,
+  options: InstructionOptions = {},
 ): InstructionSection[] {
   if (profile === "coding") {
     return [
       { id: "intro", text: INTRO_CODING },
-      { id: "coding", text: codingSection(harness) },
+      { id: "coding", text: codingSection(harness, options) },
       { id: "general", text: CODING_GENERAL },
     ];
   }
@@ -117,10 +124,11 @@ export function instructionSections(
 export function renderInstructions(
   profile: string,
   harness: string,
+  options: InstructionOptions = {},
 ): RenderedInstructions {
   let text = "";
   const sections: RenderedInstructions["sections"] = [];
-  for (const section of instructionSections(profile, harness)) {
+  for (const section of instructionSections(profile, harness, options)) {
     if (text) text += SEPARATOR;
     const start = text.length;
     text += section.text;
@@ -138,6 +146,6 @@ export const CONSENT_OFF_INSTRUCTION =
 export const ORGANIZATION_LEVEL_INSTRUCTION =
   "This session is not in a repository, so MindGraph works here at organization level, with no repository Space. For repository work, set invocation_context.cwd to the repository's folder; that call then works as it would in a session started there.";
 
-export function buildInstructions(profile: string, harness: string): string {
-  return renderInstructions(profile, harness).text;
+export function buildInstructions(profile: string, harness: string, options: InstructionOptions = {}): string {
+  return renderInstructions(profile, harness, options).text;
 }

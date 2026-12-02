@@ -1,4 +1,9 @@
-import { forgetRecognitionsAt, originProjectSpace, worksAtOrganizationLevel } from "./checkout-recognition.js";
+import {
+  forgetRecognitionsAt,
+  organizationLevelOff,
+  originProjectSpace,
+  worksAtOrganizationLevel,
+} from "./checkout-recognition.js";
 import { loadDeviceAuth } from "./device-auth.js";
 import { sessionConsent } from "./session-consent.js";
 import crypto from "node:crypto";
@@ -387,6 +392,9 @@ export async function runOn(target: string | undefined, io: ConsentIo, spaceUid?
     plan = planConsent(directory, { git });
   } catch (error) {
     if (error instanceof ConsentPlanError) {
+      // A folder outside every repository that off stopped: on lets it work
+      // at organization level again.
+      if (reopenOrganizationLevel(directory, loaded, io)) return 0;
       io.err(error.message);
       return 1;
     }
@@ -544,6 +552,49 @@ async function chooseRepositories(
   };
 }
 
+/** The real path of `directory` when it is outside every git repository, for
+ * the organization-level opt-out. */
+function outsideRepository(directory: string): string | undefined {
+  let real: string;
+  try {
+    real = fs.realpathSync.native(directory);
+    if (!fs.statSync(real).isDirectory()) return undefined;
+  } catch {
+    return undefined;
+  }
+  return checkoutRoot(real) === undefined ? real : undefined;
+}
+
+/** `on` in a folder outside every repository that `off` (or `off --all`)
+ * stopped. Returns whether it acted. */
+function reopenOrganizationLevel(directory: string, loaded: LoadedConsentStore, io: ConsentIo): boolean {
+  const real = outsideRepository(directory);
+  const store = loaded.store;
+  if (!real || !store || !(store.organizationOffAll || store.organizationOff?.includes(real))) return false;
+  try {
+    writeConsent(
+      (next) => {
+        if (next.organizationOff) {
+          next.organizationOff = next.organizationOff.filter((p) => p !== real);
+          if (next.organizationOff.length === 0) delete next.organizationOff;
+        }
+        delete next.organizationOffAll;
+      },
+      { env: io.env, now: io.now },
+    );
+  } catch (error) {
+    io.err((error as Error).message);
+    return true;
+  }
+  io.out(
+    store.organizationOffAll
+      ? "Folders outside a repository work at organization level again (off --all had stopped them), except those you turned off one by one."
+      : `${displayPath(real)} is not in a repository: a coding setup's tools work here at organization level again, with no repository Space.`,
+  );
+  io.out(`Turn off again: ${COMMAND} off`);
+  return true;
+}
+
 // ── off ───────────────────────────────────────────────────────────────
 
 const OFF_LINES = (where: string) => [
@@ -648,6 +699,17 @@ export async function runOff(target: string | undefined, io: ConsentIo): Promise
     loaded.store?.autoRecognize && decision.state === "off" && decision.reason === "not_consented" && decision.directory
       ? checkoutRoot(decision.directory)
       : undefined;
+  // A folder outside every repository: off records it, so the coding server
+  // stops working there at organization level. Exact folder only: a
+  // repository below it is not affected. Recorded even where it does not
+  // work at organization level yet, since writing the store acknowledges it.
+  const organizationFolder =
+    decision.state === "off" &&
+    (decision.reason === "not_consented" || decision.reason === "store_missing") &&
+    !decision.root
+      ? outsideRepository(directory)
+      : undefined;
+  const wasOrganizationLevel = organizationFolder !== undefined && worksAtOrganizationLevel(decision, directory, io.env);
   const refreshed = io.refreshRunner?.();
   if (refreshed) io.out(refreshed);
   try {
@@ -662,6 +724,9 @@ export async function runOff(target: string | undefined, io: ConsentIo): Promise
         }
         if (unlinked && store.autoRecognize) {
           store.reconnectExcluded = [...new Set([...(store.reconnectExcluded ?? []), unlinked])];
+        }
+        if (organizationFolder) {
+          store.organizationOff = [...new Set([...(store.organizationOff ?? []), organizationFolder])];
         }
         if (!action) return;
         if (action.unpin) {
@@ -689,6 +754,14 @@ export async function runOff(target: string | undefined, io: ConsentIo): Promise
     }
     if (unlinked) {
       io.out(`MindGraph will not link ${displayPath(unlinked)} automatically.`);
+      return 0;
+    }
+    if (wasOrganizationLevel && organizationFolder) {
+      io.out(`MindGraph is off in ${displayPath(organizationFolder)} from the next call.`);
+      io.out(
+        "This folder is not in a repository: a coding setup's tools no longer work here at organization level, and hooks here do nothing and send nothing. Repositories inside it are not affected.",
+      );
+      io.out(`Turn on again: ${COMMAND} on`);
       return 0;
     }
     io.out("MindGraph is already off here.");
@@ -748,12 +821,20 @@ export function consentStatusLines(cwd: string, env: NodeJS.ProcessEnv = process
   } else if (worksAtOrganizationLevel(decision, cwd, env)) {
     lines.push(
       "This directory is not in a repository. Hooks here do nothing and send nothing; a coding setup's tools work here at organization level, with no repository Space, and a call that names a repository folder is decided for that repository.",
+      `Turn off here: ${COMMAND} off`,
     );
   } else {
     lines.push(
       `MindGraph is off in this directory. Hooks here do nothing and send nothing; a coding setup's tools refuse here too (a general setup's tools are not affected). Turn on: ${COMMAND} on`,
     );
-    const reason = OFF_REASON[decision.reason];
+    const real = decision.state === "off" && !decision.root ? outsideRepository(cwd) : undefined;
+    const stopped = real ? organizationLevelOff(real, env) : undefined;
+    const reason =
+      stopped === "folder"
+        ? "this folder is not in a repository, and you turned it off here with off"
+        : stopped === "all"
+          ? "this folder is not in a repository, and off --all turned off every such folder"
+          : OFF_REASON[decision.reason];
     if (reason) lines.push(`Why: ${reason}.`);
   }
   const where = mindgraphConfigDir(env);
