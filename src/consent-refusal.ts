@@ -65,25 +65,6 @@ export function repositoryFolderNeeded(what: string): RepositoryFolderNeededPayl
   };
 }
 
-/** A write asked for at organization level, which has no Space private to
- * the person yet. */
-export interface PersonalSpaceNeededPayload {
-  [key: string]: unknown;
-  error: string;
-  code: "personal_space_unavailable";
-  retriable: false;
-  reason: "organization_level";
-}
-
-export function personalSpaceNeeded(what: string): PersonalSpaceNeededPayload {
-  return {
-    error: `This session did not start in a repository. Reading works here, but ${what} would write to the whole organization, and MindGraph has no personal Space for you yet. To write for a repository, call it again with invocation_context.cwd set to the repository's folder. Nothing was sent.`,
-    code: "personal_space_unavailable",
-    retriable: false,
-    reason: "organization_level",
-  };
-}
-
 /** The gate's answer for a decision that is not on: "could not check" for
  * a failed lookup, which is never allowed and never read as off; otherwise
  * the not-opted-in refusal. */
@@ -212,7 +193,7 @@ export function noConsentDecision(): NotOptedInPayload {
   };
 }
 
-export function refusalResult(payload: NotOptedInPayload | CouldNotCheckPayload | RepositoryFolderNeededPayload | PersonalSpaceNeededPayload) {
+export function refusalResult(payload: NotOptedInPayload | CouldNotCheckPayload | RepositoryFolderNeededPayload) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(payload) }],
     structuredContent: payload as Record<string, unknown>,
