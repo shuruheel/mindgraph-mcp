@@ -1,5 +1,5 @@
 pkgname=mindgraph-mcp-omarchy
-pkgver=0.38.1
+pkgver=0.38.2
 pkgrel=1
 pkgdesc="MindGraph coding tools and project memory for the Omarchy desktop"
 arch=(any)

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.38.2 (2026-12-03)
+
+Lets sessions started outside a repository write again, to the signed-in organization.
 
 ### Changed
 
