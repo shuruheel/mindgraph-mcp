@@ -163,31 +163,26 @@ describe.runIf(built(CLI))("a session started outside every repository", () => {
     expect(loadRecognitionEntries(m.env).map((e) => e.root).sort()).toEqual([m.repo, m.other].sort());
   }, 60_000);
 
-  it("a call that names no folder reads at organization level, and a write waits for a personal Space and sends nothing", async () => {
+  it("a call that names no folder reads and writes at organization level, with no repository Space", async () => {
     const m = await machine();
     const mcp = await serve(m, m.home);
     const read = await mcp.callTool({ name: "mindgraph_memory", arguments: { action: "status" } });
     expect(read.isError, JSON.stringify(body(read))).toBeFalsy();
-    for (const [name, args] of [
-      ["mindgraph_retrieve", { action: "text", query: "widgets" }],
-      ["mindgraph_plan", { action: "get_decisions" }],
-    ] as const) {
-      const result = await mcp.callTool({ name, arguments: args as Record<string, unknown> });
-      expect(body(result).code, name).not.toBe("personal_space_unavailable");
-    }
+    const retrieve = await mcp.callTool({ name: "mindgraph_retrieve", arguments: { action: "text", query: "widgets" } });
+    expect(retrieve.isError, JSON.stringify(body(retrieve))).toBeFalsy();
     m.fake.clearRequests();
     for (const [name, args] of [
       ["mindgraph_capture", { action: "journal", content: "an organization-level note" }],
-      ["mindgraph_remember", { content: "a free-form memory" }],
-      ["mindgraph_plan", { action: "create_task", label: "x" }],
-      ["mindgraph_ontology", { action: "approve", proposal_id: "p" }],
+      ["mindgraph_remember", { action: "remember", text: "a free-form memory" }],
     ] as const) {
       const result = await mcp.callTool({ name, arguments: args as Record<string, unknown> });
-      expect(result.isError, name).toBe(true);
-      expect(body(result), name).toMatchObject({ code: "personal_space_unavailable", retriable: false });
-      expect(String(body(result).error), name).toContain("invocation_context.cwd");
+      expect(result.isError, `${name}: ${JSON.stringify(body(result))}`).toBeFalsy();
+      expect(body(result).code, name).not.toBe("personal_space_unavailable");
     }
-    expect(m.fake.requests).toEqual([]);
+    // The writes were sent, to the signed-in organization, with no
+    // repository Space and no repository recognised.
+    expect(graph(m.fake.requests).length).toBeGreaterThan(0);
+    expect(graph(m.fake.requests).some((r) => r.spaceUid?.startsWith("space:project:"))).toBe(false);
     expect(resolves(m.fake.requests)).toEqual([]);
     expect(loadRecognitionEntries(m.env)).toEqual([]);
   }, 60_000);
@@ -331,10 +326,11 @@ describe.runIf(built(CLI))("another session's hook record", () => {
     recordPendingCall("mindgraph_capture", args, "s-other", { invocation_context: { cwd: m.other }, session_uid: "session:other" }, { runtimeDir, projectDir: m.other });
     const mcp = await serve(m, m.home, { CLAUDE_PROJECT_DIR: m.home });
     const result = await mcp.callTool({ name: "mindgraph_capture", arguments: args });
-    // Decided at organization level, where a write waits for a personal
-    // Space: the other session's folder is not borrowed, and nothing is sent.
-    expect(body(result)).toMatchObject({ code: "personal_space_unavailable" });
+    // Decided at organization level: the other session's folder is not
+    // borrowed, so no repository is recognised and no repository Space used.
+    expect(result.isError, JSON.stringify(body(result))).toBeFalsy();
     expect(resolves(m.fake.requests)).toEqual([]);
+    expect(graph(m.fake.requests).some((r) => r.spaceUid?.startsWith("space:project:"))).toBe(false);
     expect(JSON.stringify(graph(m.fake.requests).map((r) => r.body))).not.toContain("session:other");
 
     // A record from this session's own project directory is still applied.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Writes in a session started outside every repository are no longer refused.** A call that names no repository folder now writes at organization level, to the organization the sign-in belongs to, with no repository Space; its members can read what is written. Before, such writes were refused with `personal_space_unavailable` while waiting for a personal Space. MindGraph will not have one: to keep memories to yourself, sign in to your own account rather than a company's. The `personal_space_unavailable` code is no longer returned. The server instructions for such a session say where writes go. Actions that need a repository still answer `repository_folder_needed`.
+
 ## 0.38.1 (2026-12-02)
 
 Makes MindGraph work in coding sessions that an app starts in the home folder, or in any other folder outside a git repository.

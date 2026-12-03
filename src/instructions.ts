@@ -144,7 +144,7 @@ export const CONSENT_OFF_INSTRUCTION =
 /** Appended by the coding server instead when its session directory is
  * outside every git repository (the home folder, say). */
 export const ORGANIZATION_LEVEL_INSTRUCTION =
-  "This session is not in a repository: MindGraph reads work here across the organization, but writes wait for a personal Space and are refused. For repository work, set invocation_context.cwd to the repository's folder; that call then works as it would in a session started there.";
+  "This session is not in a repository: MindGraph reads and writes here at the level of the signed-in organization, with no repository Space; what is written is visible to that organization's members. For repository work, set invocation_context.cwd to the repository's folder; that call then works as it would in a session started there.";
 
 export function buildInstructions(profile: string, harness: string, options: InstructionOptions = {}): string {
   return renderInstructions(profile, harness, options).text;
