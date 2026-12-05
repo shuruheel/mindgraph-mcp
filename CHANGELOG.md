@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The Omarchy menu entries moved from the top of the menu to Trigger › MindGraph,** beside Omarchy's other quick actions, and the submenu has the bar widget's brain icon. Apps could not hold them: in Omarchy 4.6 choosing Apps opens the dock's app grid, so rows under it are found only by search. `desktop reconcile` moves a block that an earlier version wrote at the top of the menu; rows you added under that submenu keep their heading, and rows an earlier version placed in a submenu you made yourself stay there.
+
 ## 0.38.2 (2026-12-03)
 
 Lets sessions started outside a repository write again, to the signed-in organization.

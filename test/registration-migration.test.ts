@@ -736,7 +736,7 @@ describe("first run on an Omarchy desktop", () => {
     const desk = io({ ask: async (q: string) => { questions.push(q); return "n"; } });
     await firstRunDesktopEntries(desk, true);
     const menu = fs.readFileSync(path.join(configHome, "omarchy", "extensions", "omarchy-menu.jsonc"), "utf8");
-    expect(menu).toContain("mindgraph.dashboard");
+    expect(menu).toContain('"trigger.mindgraph.dashboard"');
     expect(questions).toEqual(["Add the MindGraph status widget to the Omarchy bar? [y/N] "]);
     expect(desk.shown).toContain("Add it later with: mindgraph-mcp desktop install-bar");
     await firstRunDesktopEntries(desk, true);
