@@ -380,9 +380,10 @@ export function checkFolder(
     }
     const text = Buffer.from(file.bytes).toString("utf8");
     if (textHasSecret(text)) return blocked("secret", file.path);
-    // A skill's instructions, and every file of an agent or command
-    // definition: text a model reads as instructions.
-    const instructions = kind === "skill" ? file.path === "SKILL.md" : kind === "agent" || kind === "command";
+    // A skill's instructions, every file of an agent or command definition,
+    // and an instruction file: text a model reads as instructions.
+    const instructions =
+      kind === "skill" ? file.path === "SKILL.md" : kind === "agent" || kind === "command" || kind === "instructions";
     if (instructions && hiddenCharacter(text) !== undefined) {
       return blocked("hidden_characters", file.path);
     }

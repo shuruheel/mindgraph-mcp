@@ -245,6 +245,11 @@ export interface SyncRecord {
   items: Record<string, ItemRecord>;
   /** Instruction files and the plugin list, by item key. */
   backups?: Record<string, BackupRecord>;
+  /** The member was told that agents, commands, instruction files and
+   * plugin names are kept too. Until then a pass reads and saves only
+   * skills: a device turned on before those were added is not widened
+   * without being asked. */
+  also?: boolean;
   /** `skills on` has asked once whether to reinstall plugins. */
   pluginsAsked?: boolean;
   pending: Pending[];
@@ -503,14 +508,57 @@ function isReal(file: string): boolean {
   return stat !== undefined && (stat.isDirectory() || stat.isFile());
 }
 
+/** Thrown when a move's destination holds something: it is never replaced. */
+export class PlaceTaken extends Error {
+  constructor(readonly place: string) {
+    super(`${place} is in use`);
+  }
+}
+
 /**
- * Move a folder or a file. A rename where both ends are on one file system; otherwise
- * a copy beside the destination, renamed into place, after which the
- * original is removed only if the copy hashes the same.
+ * Put a file or folder at `to` only if nothing is there. Renaming a file
+ * onto another replaces it without a word, so a file is linked into place,
+ * which fails when the name exists, and its old name is then removed. A pass
+ * killed between the two leaves one file under both names; `sameFile` lets
+ * the next pass see that and finish.
+ */
+function place(from: string, to: string, file: boolean): void {
+  if (!file) {
+    if (lstat(to)) throw new PlaceTaken(to);
+    fs.renameSync(from, to);
+    return;
+  }
+  try {
+    fs.linkSync(from, to);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") throw new PlaceTaken(to);
+    if (code === "EXDEV") throw error;
+    // A file system with no links: look, then rename.
+    if (lstat(to)) throw new PlaceTaken(to);
+    fs.renameSync(from, to);
+    return;
+  }
+  fs.unlinkSync(from);
+}
+
+/** Whether two names are one regular file: a file move that was not finished. */
+function sameFile(a: string, b: string): boolean {
+  const one = lstat(a);
+  const two = lstat(b);
+  return one !== undefined && two !== undefined && one.isFile() && two.isFile() && one.dev === two.dev && one.ino === two.ino;
+}
+
+/**
+ * Move a folder or a file to a place that must be free (`PlaceTaken` if it is
+ * not). A rename where both ends are on one file system; otherwise a copy
+ * beside the destination, moved into place, after which the original is
+ * removed only if the copy hashes the same.
  */
 export function moveDir(from: string, to: string): void {
+  const file = lstat(from)?.isFile() === true;
   try {
-    fs.renameSync(from, to);
+    place(from, to, file);
     return;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
@@ -524,7 +572,12 @@ export function moveDir(from: string, to: string): void {
     fs.rmSync(temp, { recursive: true, force: true });
     throw new Error(`could not move ${from}: the copy did not match`);
   }
-  fs.renameSync(temp, to);
+  try {
+    place(temp, to, file);
+  } catch (error) {
+    fs.rmSync(temp, { recursive: true, force: true });
+    throw error;
+  }
   // The original leaves in one step, so a crash never leaves half of it
   // where a pass would read it as the skill.
   const gone = path.join(path.dirname(from), `.${path.basename(from)}.${crypto.randomUUID()}.gone`);
@@ -708,7 +761,7 @@ function scan(paths: SyncPaths, record: SyncRecord, wanted: Set<string> = new Se
   for (const foreign of foreignFolders(paths.foreign)) {
     consider(foreign.name, foreign.dir, "foreign");
   }
-  for (const lane of paths.lanes ?? []) {
+  for (const lane of record.also ? (paths.lanes ?? []) : []) {
     const recorded = Object.values(record.items).some((item) => path.dirname(item.home) === lane.dir);
     if (!lstat(lane.dir) && !recorded && wanted.has(`${lane.kind}/${lane.tool}`) && isRealDir(lane.base)) {
       try {
@@ -937,10 +990,17 @@ export function parsePluginList(text: string): SavedPlugin[] {
   try {
     const parsed = JSON.parse(text) as { plugins?: unknown };
     if (!Array.isArray(parsed.plugins)) return [];
-    return (parsed.plugins as SavedPlugin[]).filter(
-      (plugin) =>
-        plugin && typeof plugin.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$/.test(plugin.id),
-    );
+    return (parsed.plugins as Array<Record<string, unknown>>)
+      .filter(
+        (plugin) =>
+          plugin && typeof plugin.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$/.test(plugin.id),
+      )
+      .map((plugin) => ({
+        id: plugin.id as string,
+        ...(typeof plugin.version === "string" ? { version: plugin.version } : {}),
+        ...(typeof plugin.commit === "string" ? { commit: plugin.commit } : {}),
+        ...(plugin.marketplace !== undefined ? { marketplace: plugin.marketplace } : {}),
+      }));
   } catch {
     return [];
   }
@@ -1103,15 +1163,23 @@ class Pass {
     for (const [key, item] of Object.entries(this.record.items)) {
       const move = item.move;
       if (!move) continue;
+      // A file move killed half way left one file under two names: finish it.
+      if (move.to && sameFile(move.from, move.to)) fs.unlinkSync(move.from);
+      if (move.staged && sameFile(move.staged, move.from)) fs.unlinkSync(move.staged);
       const from = lstat(move.from) !== undefined;
       const to = lstat(move.to) !== undefined;
       if (move.kind === "swap") {
         const staged = move.staged !== undefined && lstat(move.staged) !== undefined;
         if (!from && staged && (to || move.to === "")) {
           // The old folder is out of the way: put the download in its place.
-          moveDir(move.staged as string, move.from);
-          this.dropStaged(move.staged as string);
-          this.afterSwap(key, item, move);
+          if (this.moveInto(move.staged as string, move.from)) {
+            this.dropStaged(move.staged as string);
+            this.afterSwap(key, item, move);
+          } else {
+            // Unreachable while `from` is absent; kept so nothing is replaced.
+            this.dropStaged(move.staged as string);
+            delete item.move;
+          }
         } else if (from && !staged && (to || move.to === "")) {
           // The download is in place (and, when there was an old folder, it
           // is out of the way): only the record was not written.
@@ -1143,6 +1211,24 @@ class Pass {
       }
       this.save(`replayed:${move.kind}`);
     }
+  }
+
+  /** Move to a place that should be free. False when something is there
+   * now: the member put it there since this pass looked, and it is theirs. */
+  private moveInto(from: string, to: string): boolean {
+    try {
+      moveDir(from, to);
+      return true;
+    } catch (error) {
+      if (error instanceof PlaceTaken) return false;
+      throw error;
+    }
+  }
+
+  /** Undo a move. If the old place has been taken meanwhile, what was moved
+   * stays where it is and is kept, so it is neither lost nor put on top. */
+  private putBack(from: string, to: string, key: string, item: ItemRecord): void {
+    if (!this.moveInto(from, to)) this.keep(from, key, item.uid, item.hash ?? "");
   }
 
   private afterSwap(key: string, item: ItemRecord, move: Move): void {
@@ -1318,9 +1404,11 @@ class Pass {
    * definition arrives straight into its tool's folder. */
   private dirs(key: string): { held: string; removed: string; arrive: string } {
     const { kind, tool } = keyParts(key);
-    const lane = kind === "skill" ? undefined : laneOf(this.paths, kind, tool);
-    if (!lane) return { held: this.paths.held, removed: this.paths.removed, arrive: this.paths.own };
-    return { ...laneDirs(this.paths, lane), arrive: lane.dir };
+    if (kind === "skill") return { held: this.paths.held, removed: this.paths.removed, arrive: this.paths.own };
+    // Held and removed copies are found from the key alone, so they are
+    // still cleaned up if the tool's folder is no longer one this reads.
+    const lane = laneOf(this.paths, kind, tool);
+    return { ...laneDirs(this.paths, { kind: kind as DefinitionLane["kind"], tool }), arrive: lane ? lane.dir : this.paths.own };
   }
 
   private blocked(key: string, problem: Omit<Blocked, "name" | "kind" | "tool">): Blocked {
@@ -1575,7 +1663,12 @@ class Pass {
       if (matches) {
         item.move = { kind: "unpark", from: parkedDir, to: item.home };
         this.save("unpark_begun");
-        moveDir(parkedDir, item.home);
+        if (!this.moveInto(parkedDir, item.home)) {
+          // Something appeared there: it stays parked until the place is free.
+          delete item.move;
+          this.save("unpark_blocked");
+          return;
+        }
         this.checkpoint("unpark_moved");
         delete item.move;
         delete item.parked;
@@ -1622,14 +1715,24 @@ class Pass {
       // The folder that was moved is hashed again: if it is not what was
       // hashed before, an edit landed during the move. Undo and try later.
       if (hashNow(away, name) !== folder.hash) {
-        moveDir(away, home);
+        this.putBack(away, home, key, entry);
         this.dropStaged(staged);
         delete entry.move;
         this.save("swap_undone");
         return;
       }
     }
-    moveDir(staged, home);
+    if (!this.moveInto(staged, home)) {
+      // A file appeared at the home while the download ran or the old one
+      // was moved away. It is the member's: leave it, and let the next pass
+      // read it as their edit. The old copy, if any, is kept.
+      this.dropStaged(staged);
+      if (folder) this.keep(away, key, entry.uid, folder.hash ?? "");
+      delete entry.move;
+      if (entry.hash === undefined && entry.version === undefined) delete this.record.items[key];
+      this.save("swap_blocked");
+      return;
+    }
     this.dropStaged(staged);
     this.checkpoint("swap_new_placed");
     this.afterSwap(key, entry, entry.move);
@@ -1767,7 +1870,7 @@ class Pass {
     moveDir(folder.home, away);
     this.checkpoint("remove_moved");
     if (hashNow(away, name) !== folder.hash) {
-      moveDir(away, folder.home);
+      this.putBack(away, folder.home, key, item);
       delete item.move;
       this.save("remove_undone");
       return;
@@ -1801,7 +1904,7 @@ class Pass {
     moveDir(folder.home, parkedDir);
     this.checkpoint("park_moved");
     if (hashNow(parkedDir) !== folder.hash) {
-      moveDir(parkedDir, folder.home);
+      this.putBack(parkedDir, folder.home, key, item);
       delete item.move;
       delete item.parked;
       this.save("park_undone");
@@ -1902,7 +2005,7 @@ class Pass {
     moveDir(folder.home, to);
     this.checkpoint("relocate_moved");
     if (hashNow(to) !== folder.hash) {
-      moveDir(to, folder.home);
+      this.putBack(to, folder.home, key, item);
       delete item.move;
       this.save("relocate_undone");
       return;
@@ -1947,9 +2050,10 @@ class Pass {
    */
   private async saveBackups(): Promise<void> {
     const installation = this.record.installation;
-    if (!installation || !validName(installation)) return;
+    if (!this.record.also || !installation || !validName(installation)) return;
     const save = async (kind: string, tool: string, file: string, bytes: Buffer, description: string): Promise<void> => {
       const key = itemKey(installation, kind, tool);
+      this.knownBackup(key);
       const entry: FileEntry = { path: file, sha256: sha256Hex(bytes), size: bytes.length, executable: false };
       const hash = bundleHash([entry]);
       // Unchanged since it was saved. One the member removed in the
@@ -1969,10 +2073,23 @@ class Pass {
     }
     const plugins = enabledPlugins(this.paths.plugins);
     const key = itemKey(installation, "plugins", "claude");
-    // An empty list is saved only to replace one that was not empty.
-    if (plugins && (plugins.length > 0 || this.record.backups?.[key]?.hash)) {
+    // An empty list is saved only to replace one that was saved before.
+    if (plugins && (plugins.length > 0 || this.knownBackup(key))) {
       await save("plugins", "claude", PLUGIN_LIST_FILE, pluginListBytes(plugins), plugins.map((plugin) => plugin.id).join(", "));
     }
+  }
+
+  /** What the record holds for one of this device's saves. A record that
+   * was lost is filled from the server's list, so the next save names the
+   * version it replaces and an emptied list still counts as saved before. */
+  private knownBackup(key: string): BackupRecord | undefined {
+    const recorded = this.record.backups?.[key];
+    if (recorded) return recorded;
+    const onServer = this.backups.get(key);
+    if (!onServer) return undefined;
+    const filled: BackupRecord = { uid: onServer.uid, version: onServer.version };
+    this.record.backups = { ...this.record.backups, [key]: filled };
+    return filled;
   }
 
   // ── Reporting ───────────────────────────────────────────────────────

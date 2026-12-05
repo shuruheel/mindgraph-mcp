@@ -248,16 +248,28 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
   // Say what was found and where it will go, and ask once.
   const found = discover(s.paths);
   const pluginNames = enabledPlugins(s.paths.plugins)?.length ?? 0;
-  const kept = [
-    ...(found.folders > 0 ? [`${plural(found.folders, "skill folder")} in ${plural(found.roots, "folder")}`] : []),
+  const skillFolders = found.folders > 0 ? [`${plural(found.folders, "skill folder")} in ${plural(found.roots, "folder")}`] : [];
+  const others = [
     ...(found.agents > 0 ? [plural(found.agents, "agent")] : []),
     ...(found.commands > 0 ? [plural(found.commands, "command")] : []),
     ...(found.instructions > 0 ? [plural(found.instructions, "instruction file")] : []),
     ...(pluginNames > 0 ? [`the ${pluginNames === 1 ? "name" : "names"} of ${plural(pluginNames, "plugin")}`] : []),
   ];
-  if (kept.length > 0 && !existing.account) {
+  // A device that is new here is told everything at once. One that was
+  // turned on when only skills were kept is asked about the rest, once, and
+  // keeps syncing its skills whatever the answer.
+  const fresh = !existing.account;
+  let also = existing.also === true || fresh;
+  const kept = fresh
+    ? [...skillFolders, ...others]
+    : also
+      ? []
+      : others.length > 0
+        ? others
+        : ["Agents, commands, instruction files and plugin names"];
+  if (kept.length > 0) {
     const question =
-      `${listed(kept)} will be kept in your MindGraph account\n` +
+      `${listed(kept)} will ${fresh ? "" : "also "}be kept in your MindGraph account\n` +
       "and synced to your other devices. Continue? [Y/n] ";
     if (!flags.has("--yes")) {
       if (!io.isTTY) {
@@ -266,11 +278,17 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
       }
       const answer = (await io.ask(question)).trim().toLowerCase();
       if (answer !== "" && answer !== "y" && answer !== "yes") {
-        io.out("Nothing was changed.");
-        return 0;
+        if (fresh) {
+          io.out("Nothing was changed.");
+          return 0;
+        }
+        io.out("Only your skills are kept from this device.");
+      } else {
+        also = true;
       }
     } else {
       io.out(question.replace(" Continue? [Y/n] ", ""));
+      also = true;
     }
   }
 
@@ -309,6 +327,7 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
   writeRootMarkers(s.paths);
   const record = loadRecord(s.paths.record);
   record.account = credentials.account;
+  if (also) record.also = true;
   delete record.off;
   // A failure before this device was turned on is not a reason to wait.
   if (record.last && !record.last.ok) delete record.last;
@@ -326,14 +345,16 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
   }
   // What a device gets besides skills, agents and commands: an instruction
   // file it has none of, and an offer to reinstall plugins it lacks.
-  const all = await listAll(api);
-  const plans = all ? planInstructions(s.paths, all) : [];
+  const all = also ? await listAll(api) : undefined;
+  const restoreIo = { out: io.out, ask: io.ask, isTTY: io.isTTY && !flags.has("--yes"), run: io.run };
+  // Each file is named, with where it came from, before it is written.
+  const instructionFiles = all ? await restoreInstructions(planInstructions(s.paths, all), api, all, restoreIo) : 0;
   const skills = result.downloaded - (result.agents ?? 0) - (result.commands ?? 0);
   const restored = [
     ...(skills > 0 ? [plural(skills, "skill")] : []),
     ...(result.agents ? [plural(result.agents, "agent")] : []),
     ...(result.commands ? [plural(result.commands, "command")] : []),
-    ...(plans.length > 0 ? [plural(plans.length, "instruction file")] : []),
+    ...(instructionFiles > 0 ? [plural(instructionFiles, "instruction file")] : []),
   ];
   if (restored.length > 0) io.out(`Restored ${listed(restored)}.`);
   const counts = countFolders(s.paths);
@@ -341,13 +362,17 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
   const agents = counts.find((root) => root.id === "agents")?.count ?? 0;
   io.out(`Claude Code now has ${plural(claude, "skill")}. Codex and other apps have ${agents}.`);
   if (all) {
-    const restoreIo = { out: io.out, ask: io.ask, isTTY: io.isTTY && !flags.has("--yes"), run: io.run };
-    await restoreInstructions(plans, api, all, restoreIo);
-    const before = loadRecord(s.paths.record);
-    if (await restorePlugins(s.paths, api, all, restoreIo, before.pluginsAsked === true)) {
-      const after = loadRecord(s.paths.record);
-      after.pluginsAsked = true;
-      saveRecord(s.paths.record, after);
+    const asked = loadRecord(s.paths.record).pluginsAsked === true;
+    // The record belongs to whoever holds the pass lock. If a pass is
+    // running, the question is simply put again next time.
+    if ((await restorePlugins(s.paths, api, all, restoreIo, asked)) && acquireLock(s.paths.lock)) {
+      try {
+        const after = loadRecord(s.paths.record);
+        after.pluginsAsked = true;
+        saveRecord(s.paths.record, after);
+      } finally {
+        releaseLock(s.paths.lock);
+      }
     }
   }
   printPass(io, result);

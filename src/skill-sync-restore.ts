@@ -20,7 +20,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { type PersonalApi } from "./skill-sync-api.js";
-import { MAX_FILE_BYTES, sha256Hex } from "./skill-sync-core.js";
+import { MAX_FILE_BYTES, hiddenCharacter, sha256Hex } from "./skill-sync-core.js";
 import {
   installedPlugin,
   knownMarketplaces,
@@ -128,22 +128,26 @@ export function planInstructions(paths: SyncPaths, listed: Listed): InstructionP
 }
 
 /** Write each planned instruction file, after saying where it came from.
- * A file that appeared in the meantime is left alone. */
-export async function restoreInstructions(plans: InstructionPlan[], api: PersonalApi, listed: Listed, io: RestoreIo): Promise<void> {
+ * A file that appeared in the meantime is left alone, and one that carries
+ * hidden characters is not written. Returns how many were written. */
+export async function restoreInstructions(plans: InstructionPlan[], api: PersonalApi, listed: Listed, io: RestoreIo): Promise<number> {
+  let written = 0;
   for (const { source, item } of plans) {
     const name = path.basename(source.file);
     const bytes = await fetchOnlyFile(api, item.uid);
-    if (!bytes) {
+    if (!bytes || hiddenCharacter(bytes.toString("utf8")) !== undefined) {
       io.out(`Couldn't restore ${name}.`);
       continue;
     }
     io.out(`${name} came from ${deviceName(listed, item.name)}, saved ${shortDay(item.updated_at)}.`);
     try {
       fs.writeFileSync(source.file, bytes, { flag: "wx", mode: 0o600 });
+      written += 1;
     } catch {
       io.out(`Couldn't write ${name}. It was left as it is.`);
     }
   }
+  return written;
 }
 
 function runAttached(command: string, args: string[]): Promise<number | undefined> {
@@ -206,7 +210,7 @@ export async function restorePlugins(
   let restored = 0;
   for (const plugin of missing) {
     const market = plugin.id.slice(plugin.id.lastIndexOf("@") + 1);
-    if (!(market in knownMarketplaces(files))) {
+    if (!Object.prototype.hasOwnProperty.call(knownMarketplaces(files), market)) {
       const source = marketplaceSource(plugin.marketplace);
       io.out(
         source

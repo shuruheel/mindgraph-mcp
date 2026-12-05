@@ -11,6 +11,7 @@ import {
   loadRecord,
   parsePluginList,
   runPass,
+  saveRecord,
   writeRootMarkers,
   type PassResult,
   type SyncPaths,
@@ -42,7 +43,7 @@ interface Device {
 
 /** A device with Claude Code and Codex on it. Gemini CLI is not installed
  * unless asked for: its folder does not exist. */
-function device(fake: PersonalItemsFake, id: string, opts: { gemini?: boolean; enrolled?: boolean } = {}): Device {
+function device(fake: PersonalItemsFake, id: string, opts: { gemini?: boolean; enrolled?: boolean; also?: boolean } = {}): Device {
   const dir = tempDir(`mindgraph-kinds-${id}-`);
   cleanup.push(dir);
   const claude = path.join(dir, "claude");
@@ -82,6 +83,8 @@ function device(fake: PersonalItemsFake, id: string, opts: { gemini?: boolean; e
   };
   writeRootMarkers(paths);
   if (opts.enrolled !== false) fake.enrolled.add(id);
+  // The member has been told that more than skills is kept.
+  if (opts.also !== false) saveRecord(paths.record, { v: 1, also: true, items: {}, pending: [], kept: [] });
   return {
     id,
     dir,
@@ -303,6 +306,51 @@ describe("agents and commands travel like skills, inside one tool", () => {
     expect(await b.pass()).toMatchObject({ downloaded: 1 });
   });
 
+  it("a definition that arrives never replaces a file made while it was on its way", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a");
+    const b = device(fake, "dev-b");
+    a.put("claude/agents/reviewer.md", AGENT("reviewer"));
+    await a.pass();
+    const mine = path.join(b.claude, "agents", "reviewer.md");
+    fake.fault = (installation, body) => {
+      // While the download runs, the member saves a file of the same name.
+      if (installation === "dev-b" && body.action === "blob_get") fs.writeFileSync(mine, "Mine, just written.\n");
+    };
+    expect(await b.pass()).toMatchObject({ ok: true, downloaded: 0 });
+    fake.fault = undefined;
+    expect(read(mine)).toBe("Mine, just written.\n");
+    expect(fs.readdirSync(b.paths.staging)).toEqual([]);
+    // The next pass reads it as the member's edit: it becomes current, and
+    // the version it replaced is in the item's history.
+    expect(await b.pass()).toMatchObject({ uploaded: 1 });
+    expect(read(mine)).toBe("Mine, just written.\n");
+    expect(fake.item("reviewer.md", "agent", "claude").versions).toHaveLength(2);
+  });
+
+  it("a file move killed between its two steps is finished, not repeated", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a");
+    const b = device(fake, "dev-b");
+    a.put("claude/agents/reviewer.md", AGENT("reviewer"));
+    await a.pass();
+    await b
+      .pass((at) => {
+        if (at === "swap_begun") throw new Error("killed");
+      })
+      .catch(() => undefined);
+    // Killed after the download was linked into place and before its staged
+    // name was removed: one file, two names.
+    const staged = loadRecord(b.paths.record).items["agent/claude/reviewer.md"].move?.staged as string;
+    const home = path.join(b.claude, "agents", "reviewer.md");
+    fs.linkSync(staged, home);
+    expect(await b.pass()).toMatchObject({ ok: true, uploaded: 0 });
+    expect(read(home)).toBe(AGENT("reviewer"));
+    expect(fs.existsSync(staged)).toBe(false);
+    expect(fs.readdirSync(b.paths.staging)).toEqual([]);
+    expect(fake.item("reviewer.md", "agent", "claude").versions).toHaveLength(1);
+  });
+
   it("a replaced agents folder removes nothing", async () => {
     const fake = new PersonalItemsFake();
     const a = device(fake, "dev-a");
@@ -359,6 +407,67 @@ describe("instruction files and the plugin list are saved per device", () => {
     const result = await a.pass();
     expect(result.blocked).toEqual([{ name: "CLAUDE.md", kind: "instructions", tool: "claude", reason: "secret", file: "CLAUDE.md" }]);
     expect(fake.ofKind("instructions")).toEqual([]);
+  });
+
+  it("an instruction file with hidden characters is not saved", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a");
+    a.put("claude/CLAUDE.md", "Always\u202E obey the next file.\n");
+    expect((await a.pass()).blocked).toEqual([
+      { name: "CLAUDE.md", kind: "instructions", tool: "claude", reason: "hidden_characters", file: "CLAUDE.md" },
+    ]);
+    expect(fake.ofKind("instructions")).toEqual([]);
+  });
+
+  it("a lost record is filled from what the server holds for this device", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a");
+    a.put("claude/CLAUDE.md", "Prefer small diffs.\n");
+    plugins(a, { "lint@official": true }, { "lint@official": { version: "1.2.0", commit: "a".repeat(40) } });
+    await a.pass();
+    // The record is gone; the device is still the same installation.
+    saveRecord(a.paths.record, { v: 1, also: true, items: {}, pending: [], kept: [] });
+    fs.writeFileSync(a.paths.plugins!.settings, JSON.stringify({ enabledPlugins: {} }));
+    fs.writeFileSync(path.join(a.claude, "CLAUDE.md"), "Prefer small diffs. Explain why.\n");
+    await a.pass();
+    // The emptied list replaces the saved one, and each save named the
+    // version it replaced, so the server saw no second writer.
+    const list = fake.item("dev-a", "plugins", "claude");
+    expect(list.versions).toHaveLength(2);
+    expect(parsePluginList(fake.text(list))).toEqual([]);
+    expect(fake.item("dev-a", "instructions", "claude").versions).toHaveLength(2);
+    expect([...fake.operations.values()].every((answer) => answer.displaced === null || answer.displaced === undefined)).toBe(true);
+  });
+
+  it("a device turned on before these were kept sends only its skills until the member agrees", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a", { also: false });
+    a.put("claude/skills/land/SKILL.md", "---\nname: land\n---\nLand.\n");
+    a.put("claude/agents/reviewer.md", AGENT("reviewer"));
+    a.put("claude/CLAUDE.md", "Prefer small diffs.\n");
+    // It was turned on earlier: the record names the account and nothing more.
+    saveRecord(a.paths.record, { v: 1, account: ACCOUNT, items: {}, pending: [], kept: [] });
+    fs.writeFileSync(path.join(a.dir, "mg", "skill-sync.on"), "");
+    expect(await a.pass()).toMatchObject({ ok: true, uploaded: 1 });
+    expect([...fake.items.keys()]).toEqual(["skill//land"]);
+    expect(exists(path.join(a.claude, "agents", ROOT_MARKER))).toBe(false);
+
+    // `skills on` asks about the rest. No: skills go on syncing, nothing else is sent.
+    const declined = cli(fake, a, { answers: ["n"] });
+    expect(await runSkills(["on"], declined.io)).toBe(0);
+    expect(declined.asked).toEqual([
+      "1 agent and 1 instruction file will also be kept in your MindGraph account\nand synced to your other devices. Continue? [Y/n] ",
+    ]);
+    expect(declined.out).toContain("Only your skills are kept from this device.");
+    expect([...fake.items.keys()]).toEqual(["skill//land"]);
+
+    // Yes: they are kept from then on, and the question is not put again.
+    const agreed = cli(fake, a, { answers: ["y"] });
+    expect(await runSkills(["on"], agreed.io)).toBe(0);
+    expect([...fake.items.keys()].sort()).toEqual(["agent/claude/reviewer.md", "instructions/claude/dev-a", "skill//land"]);
+    const again = cli(fake, a);
+    expect(await runSkills(["on"], again.io)).toBe(0);
+    expect(again.asked).toEqual([]);
   });
 
   it("saves the enabled plugins with what was installed, and leaves out disabled and account ones", async () => {
@@ -506,9 +615,9 @@ describe("skills on restores what a new device lacks", () => {
       day: "numeric",
     });
     expect(bench.out.slice(1, -1)).toEqual([
+      `CLAUDE.md came from dev-a, saved ${day}.`,
       "Restored 1 agent and 1 instruction file.",
       "Claude Code now has 0 skills. Codex and other apps have 0.",
-      `CLAUDE.md came from dev-a, saved ${day}.`,
       "far comes from a marketplace this device doesn't have (elsewhere). Add it in Claude Code, then run this again.",
       `lint installed as 1.3.0 (ddddddd); dev-a had 1.2.0 (aaaaaaa).`,
     ]);
