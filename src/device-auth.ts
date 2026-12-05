@@ -303,7 +303,7 @@ export function tokenLockPath(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(mindgraphConfigDir(env).dir, "runtime", TOKEN_LOCK_FILENAME);
 }
 
-function isValidDeviceAuthRecord(value: unknown): value is DeviceAuthRecord {
+export function isValidDeviceAuthRecord(value: unknown): value is DeviceAuthRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
   return (
@@ -775,7 +775,10 @@ function mayHaveBeenSent(error: unknown): boolean {
   return false;
 }
 
-async function defaultRefreshGrant(
+/** One refresh-token exchange for `current`, with one retry when the answer
+ * may have been lost. Callers serialise it themselves: two exchanges of one
+ * refresh token at once revoke the sign-in. */
+export async function defaultRefreshGrant(
   current: DeviceAuthRecord,
   env: NodeJS.ProcessEnv,
   fetchFn: typeof fetch = fetch,
