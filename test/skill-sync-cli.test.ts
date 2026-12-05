@@ -25,6 +25,8 @@ interface Bench {
   err: string[];
   opened: string[];
   asked: string[];
+  /** For each read of the sign-in: whether it was allowed to refresh. */
+  refreshes: boolean[];
   io: SkillsIo;
   write(root: "claude" | "agents", name: string, body?: string): string;
 }
@@ -57,6 +59,7 @@ function bench(
   const opened: string[] = [];
   const asked: string[] = [];
   const answers = [...(opts.answers ?? [])];
+  const refreshes: boolean[] = [];
   let signedIn = opts.signedIn !== false;
   let clock = Date.parse("2026-12-05T12:00:00Z");
   const credentials: SyncCredentials = {
@@ -78,7 +81,10 @@ function bench(
     now: () => clock,
     paths,
     onFile: path.join(dir, "mg", "skill-sync.on"),
-    credentials: async () => (signedIn ? credentials : undefined),
+    credentials: async (refresh) => {
+      refreshes.push(refresh);
+      return signedIn ? credentials : undefined;
+    },
     signIn: async () => {
       signedIn = true;
     },
@@ -97,6 +103,7 @@ function bench(
     err,
     opened,
     asked,
+    refreshes,
     io,
     write(root, name, body) {
       const folder = path.join(paths.roots.find((entry) => entry.id === root)!.dir, name);
@@ -292,6 +299,25 @@ describe("skills, skills off, skills sync", () => {
     expect(fake.calls).toEqual([]);
     expect(await runSkills(["sync"], a.io)).toBe(0);
     expect(fake.calls.length).toBeGreaterThan(0);
+  });
+
+  it("refreshes the sign-in only while it holds the pass lock", async () => {
+    const fake = new PersonalItemsFake();
+    const a = await on(fake, "dev-a");
+    a.refreshes.length = 0;
+    expect(await runSkills(["off", "land"], a.io)).toBe(0);
+    expect(a.refreshes).toEqual([true]);
+    expect(fs.existsSync(a.paths.lock)).toBe(false);
+    // While another pass holds the lock, the sign-in is read as it is.
+    a.refreshes.length = 0;
+    expect(acquireLock(a.paths.lock)).toBe(true);
+    expect(await runSkills(["on", "land"], a.io)).toBe(0);
+    expect(a.refreshes).toEqual([false]);
+    releaseLock(a.paths.lock);
+    // A pass itself refreshes under the lock it already holds.
+    a.refreshes.length = 0;
+    expect(await runSkills(["sync"], a.io)).toBe(0);
+    expect(a.refreshes).toEqual([true]);
   });
 
   it("turning everything off turns sync off too", async () => {

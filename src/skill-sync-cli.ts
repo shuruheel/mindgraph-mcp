@@ -177,13 +177,24 @@ function printPass(io: SkillsIo, result: PassResult): void {
   for (const note of result.notes) io.out(note);
 }
 
-async function signedIn(io: SkillsIo): Promise<SyncCredentials | undefined> {
+/**
+ * This device's sign-in for skills, if it has one the server still accepts.
+ *
+ * Only the holder of the pass lock may refresh the sign-in: two exchanges of
+ * one refresh token at once end it. With `held` the caller has the lock.
+ * Otherwise the lock is taken for the refresh; when a pass is running, the
+ * sign-in is read as it is, and that pass keeps it fresh.
+ */
+async function signedIn(io: SkillsIo, held = false): Promise<SyncCredentials | undefined> {
   const s = seams(io);
+  const mine = !held && acquireLock(s.paths.lock);
   try {
-    return await s.credentials(true);
+    return await s.credentials(held || mine);
   } catch (error) {
     if (error instanceof SyncSignInError) return undefined;
     throw error;
+  } finally {
+    if (mine) releaseLock(s.paths.lock);
   }
 }
 
@@ -388,7 +399,7 @@ async function syncNow(io: SkillsIo, background: boolean): Promise<number> {
   }
   let credentials: SyncCredentials | undefined;
   try {
-    credentials = await signedIn(io);
+    credentials = await signedIn(io, true);
   } catch (error) {
     releaseLock(s.paths.lock);
     if (!background) io.err(`MindGraph couldn't be reached: ${error instanceof Error ? error.message : String(error)}`);
