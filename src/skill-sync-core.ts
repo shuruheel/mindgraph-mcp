@@ -133,6 +133,8 @@ export type BlockReason =
 export interface Blocked {
   name: string;
   kind: string;
+  /** The tool an agent, command or instruction file belongs to. */
+  tool?: string;
   reason: BlockReason;
   /** The file the check stopped at, when one file is the cause. */
   file?: string;
@@ -378,7 +380,11 @@ export function checkFolder(
     }
     const text = Buffer.from(file.bytes).toString("utf8");
     if (textHasSecret(text)) return blocked("secret", file.path);
-    if (file.path === "SKILL.md" && hiddenCharacter(text) !== undefined) {
+    // A skill's instructions, every file of an agent or command definition,
+    // and an instruction file: text a model reads as instructions.
+    const instructions =
+      kind === "skill" ? file.path === "SKILL.md" : kind === "agent" || kind === "command" || kind === "instructions";
+    if (instructions && hiddenCharacter(text) !== undefined) {
       return blocked("hidden_characters", file.path);
     }
   }

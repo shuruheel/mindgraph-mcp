@@ -418,7 +418,7 @@ describe("what is never uploaded", () => {
     expect(pass.blocked).toEqual([
       { name: "deploy-helper", kind: "skill", reason: "secret", file: "scripts/deploy.sh" },
     ]);
-    expect(fake.items.has("skill/deploy-helper")).toBe(false);
+    expect(fake.items.has("skill//deploy-helper")).toBe(false);
     expect(fake.blobs.size).toBe(1);
     expect(fake.reports.get("dev-a")?.blocked).toEqual([
       { name: "deploy-helper", kind: "skill", reason: "secret", file: "scripts/deploy.sh" },
@@ -476,7 +476,7 @@ describe("what is never uploaded", () => {
       }),
     );
     expect(await a.pass()).toMatchObject({ uploaded: 1 });
-    expect([...fake.items.keys()]).toEqual(["skill/from-claude-ai"]);
+    expect([...fake.items.keys()]).toEqual(["skill//from-claude-ai"]);
     // Present for the other tools through a link; Claude Code already has it.
     expect(fs.realpathSync(path.join(a.agents, "from-claude-ai"))).toBe(mine);
     expect(exists(path.join(a.claude, "from-claude-ai"))).toBe(false);
@@ -896,7 +896,7 @@ describe("who may sync", () => {
     a.write("agents", "land", { "SKILL.md": SKILL("land") });
     a.write("agents", "fmt", { "SKILL.md": SKILL("fmt") });
     fs.mkdirSync(path.join(a.claude, "not-a-skill"));
-    expect(discover(a.paths)).toEqual({ folders: 2, roots: 2 });
+    expect(discover(a.paths)).toEqual({ folders: 2, roots: 2, agents: 0, commands: 0, instructions: 0 });
   });
 });
 

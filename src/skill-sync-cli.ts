@@ -31,11 +31,13 @@ import {
   type SyncCredentials,
 } from "./skill-sync-api.js";
 import { blockedSentence } from "./skill-sync-core.js";
+import { listAll, planInstructions, restoreInstructions, restorePlugins } from "./skill-sync-restore.js";
 import { syncOnPath } from "./skill-sync-start.js";
 import {
   acquireLock,
   countFolders,
   discover,
+  enabledPlugins,
   loadRecord,
   releaseLock,
   runPass,
@@ -67,6 +69,8 @@ export interface SkillsIo {
   api?: (credentials: SyncCredentials) => PersonalApi;
   openUrl?: (url: string) => void;
   sleep?: (ms: number) => Promise<void>;
+  /** Run a program with the terminal attached (Claude Code's plugin install). */
+  run?: (command: string, args: string[]) => Promise<number | undefined>;
 }
 
 function seams(io: SkillsIo) {
@@ -84,6 +88,12 @@ function seams(io: SkillsIo) {
 
 function plural(count: number, one: string, many = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`;
+}
+
+/** "a, b and c". */
+function listed(parts: string[]): string {
+  if (parts.length <= 1) return parts.join("");
+  return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 }
 
 function ago(ms: number): string {
@@ -237,9 +247,29 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
 
   // Say what was found and where it will go, and ask once.
   const found = discover(s.paths);
-  if (found.folders > 0 && !existing.account) {
+  const pluginNames = enabledPlugins(s.paths.plugins)?.length ?? 0;
+  const skillFolders = found.folders > 0 ? [`${plural(found.folders, "skill folder")} in ${plural(found.roots, "folder")}`] : [];
+  const others = [
+    ...(found.agents > 0 ? [plural(found.agents, "agent")] : []),
+    ...(found.commands > 0 ? [plural(found.commands, "command")] : []),
+    ...(found.instructions > 0 ? [plural(found.instructions, "instruction file")] : []),
+    ...(pluginNames > 0 ? [`the ${pluginNames === 1 ? "name" : "names"} of ${plural(pluginNames, "plugin")}`] : []),
+  ];
+  // A device that is new here is told everything at once. One that was
+  // turned on when only skills were kept is asked about the rest, once, and
+  // keeps syncing its skills whatever the answer.
+  const fresh = !existing.account;
+  let also = existing.also === true || fresh;
+  const kept = fresh
+    ? [...skillFolders, ...others]
+    : also
+      ? []
+      : others.length > 0
+        ? others
+        : ["Agents, commands, instruction files and plugin names"];
+  if (kept.length > 0) {
     const question =
-      `${plural(found.folders, "skill folder")} in ${plural(found.roots, "folder")} will be kept in your MindGraph account\n` +
+      `${listed(kept)} will ${fresh ? "" : "also "}be kept in your MindGraph account\n` +
       "and synced to your other devices. Continue? [Y/n] ";
     if (!flags.has("--yes")) {
       if (!io.isTTY) {
@@ -248,11 +278,17 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
       }
       const answer = (await io.ask(question)).trim().toLowerCase();
       if (answer !== "" && answer !== "y" && answer !== "yes") {
-        io.out("Nothing was changed.");
-        return 0;
+        if (fresh) {
+          io.out("Nothing was changed.");
+          return 0;
+        }
+        io.out("Only your skills are kept from this device.");
+      } else {
+        also = true;
       }
     } else {
       io.out(question.replace(" Continue? [Y/n] ", ""));
+      also = true;
     }
   }
 
@@ -291,6 +327,7 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
   writeRootMarkers(s.paths);
   const record = loadRecord(s.paths.record);
   record.account = credentials.account;
+  if (also) record.also = true;
   delete record.off;
   // A failure before this device was turned on is not a reason to wait.
   if (record.last && !record.last.ok) delete record.last;
@@ -306,11 +343,38 @@ async function turnOn(io: SkillsIo, flags: Set<string>): Promise<number> {
     io.err(`Sync is on, but the first sync didn't finish: ${result.reason ?? "unknown reason"}. It will try again by itself.`);
     return 1;
   }
-  if (result.downloaded > 0) io.out(`Restored ${plural(result.downloaded, "skill")}.`);
+  // What a device gets besides skills, agents and commands: an instruction
+  // file it has none of, and an offer to reinstall plugins it lacks.
+  const all = also ? await listAll(api) : undefined;
+  const restoreIo = { out: io.out, ask: io.ask, isTTY: io.isTTY && !flags.has("--yes"), run: io.run };
+  // Each file is named, with where it came from, before it is written.
+  const instructionFiles = all ? await restoreInstructions(planInstructions(s.paths, all), api, all, restoreIo) : 0;
+  const skills = result.downloaded - (result.agents ?? 0) - (result.commands ?? 0);
+  const restored = [
+    ...(skills > 0 ? [plural(skills, "skill")] : []),
+    ...(result.agents ? [plural(result.agents, "agent")] : []),
+    ...(result.commands ? [plural(result.commands, "command")] : []),
+    ...(instructionFiles > 0 ? [plural(instructionFiles, "instruction file")] : []),
+  ];
+  if (restored.length > 0) io.out(`Restored ${listed(restored)}.`);
   const counts = countFolders(s.paths);
   const claude = counts.find((root) => root.id === "claude")?.count ?? 0;
   const agents = counts.find((root) => root.id === "agents")?.count ?? 0;
   io.out(`Claude Code now has ${plural(claude, "skill")}. Codex and other apps have ${agents}.`);
+  if (all) {
+    const asked = loadRecord(s.paths.record).pluginsAsked === true;
+    // The record belongs to whoever holds the pass lock. If a pass is
+    // running, the question is simply put again next time.
+    if ((await restorePlugins(s.paths, api, all, restoreIo, asked)) && acquireLock(s.paths.lock)) {
+      try {
+        const after = loadRecord(s.paths.record);
+        after.pluginsAsked = true;
+        saveRecord(s.paths.record, after);
+      } finally {
+        releaseLock(s.paths.lock);
+      }
+    }
+  }
   printPass(io, result);
   const waiting = loadRecord(s.paths.record).last?.waiting ?? [];
   for (const name of waiting) io.out(`${name} is waiting for you. Review: ${skillsPage(credentials)}`);
@@ -349,7 +413,7 @@ async function setHere(io: SkillsIo, name: string, off: boolean): Promise<number
   const api = s.api(credentials);
   const list = await api.call({ action: "list", kind: "skill", limit: 2000 });
   const items = (Array.isArray(list.body.items) ? list.body.items : []) as Array<Record<string, unknown>>;
-  const item = items.find((entry) => entry.name === name && entry.state !== "removed");
+  const item = items.find((entry) => entry.kind === "skill" && entry.name === name && entry.state !== "removed");
   if (list.status !== 200 || !item) {
     io.err(`No skill named ${name} in your MindGraph account.`);
     return 1;
