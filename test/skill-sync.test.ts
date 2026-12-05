@@ -749,6 +749,25 @@ describe("a pass that is killed converges", () => {
     }, (target, fake) => ({ ...view(target, fake), kept: fs.readdirSync(target.paths.removed).length }));
   });
 
+  it("while a confirmed version arrives beside one that is waiting", async () => {
+    await survives(async (fake) => {
+      const a = device(fake, "dev-a");
+      const b = device(fake, "dev-b");
+      const onA = a.write("claude", "deploy", { "SKILL.md": SKILL("deploy", "v1\n") });
+      await a.pass();
+      // A's next version grants tools, so it waits; B should hold version 1.
+      fs.writeFileSync(path.join(onA, "SKILL.md"), "---\nname: deploy\nallowed-tools: Bash\n---\nv2\n");
+      await a.pass();
+      return { target: b, fake };
+    }, (target, fake) => ({
+      ...view(target, fake),
+      // B never uploads the confirmed version back over the waiting one.
+      current: fake.item("deploy").version,
+      held: fake.item("deploy").held,
+      text: fs.readFileSync(path.join(target.paths.own, "deploy", "SKILL.md"), "utf8"),
+    }));
+  });
+
   it("while a home is being relocated", async () => {
     await survives(async (fake) => {
       const a = device(fake, "dev-a");
@@ -757,6 +776,79 @@ describe("a pass that is killed converges", () => {
       fake.offForFolder("land", "claude");
       return { target: a, fake };
     }, view);
+  });
+});
+
+describe("which folder is a skill's home", () => {
+  it("stays where the record says, even when another folder of that name sorts first", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a");
+    fs.mkdirSync(a.paths.roots[2].dir, { recursive: true });
+    a.write("claude", "land", { "SKILL.md": SKILL("land", "mine\n") });
+    const other = a.write("codex", "land", { "SKILL.md": SKILL("land", "a different one\n") });
+    await a.pass();
+    // Off for Claude Code: the home moves to MindGraph's own folder.
+    fake.offForFolder("land", "claude");
+    await a.pass();
+    const home = path.join(a.paths.own, "land");
+    expect(fs.readFileSync(path.join(home, "SKILL.md"), "utf8")).toContain("mine");
+    await a.pass();
+    await a.pass();
+    expect(loadRecord(a.paths.record).items[itemKey("land")].home).toBe(home);
+    expect(fake.currentVersions("land")).toEqual([1]);
+    expect(fs.readFileSync(path.join(other, "SKILL.md"), "utf8")).toContain("a different one");
+  });
+
+  it("follows a folder the member moved to another tool folder", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a");
+    const first = a.write("claude", "land", { "SKILL.md": SKILL("land") });
+    await a.pass();
+    fs.rmSync(path.join(a.agents, "land"));
+    fs.renameSync(first, path.join(a.agents, "land"));
+    expect(await a.pass()).toMatchObject({ ok: true, uploaded: 0, removed: 0 });
+    expect(loadRecord(a.paths.record).items[itemKey("land")].home).toBe(path.join(a.agents, "land"));
+    expect(fs.realpathSync(path.join(a.claude, "land"))).toBe(path.join(a.agents, "land"));
+    expect(fake.item("land").state).toBe("on");
+  });
+});
+
+describe("links stay while a skill is on", () => {
+  it("keeps a skill in the tool folders when an edit to it can't sync", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a");
+    const b = device(fake, "dev-b");
+    a.write("claude", "land", { "SKILL.md": SKILL("land") });
+    await a.pass();
+    await b.pass();
+    const home = path.join(b.paths.own, "land");
+    fs.mkdirSync(path.join(home, "scripts"));
+    fs.writeFileSync(path.join(home, "scripts", "deploy.sh"), TOKEN_SHAPED_LINE);
+    const pass = await b.pass();
+    expect(pass.blocked).toHaveLength(1);
+    for (const root of [b.claude, b.agents]) expect(isLink(path.join(root, "land"))).toBe(true);
+    expect(fake.currentVersions("land")).toEqual([1]);
+  });
+});
+
+describe("a name the server sends", () => {
+  it("is never used when it is not one safe folder name", async () => {
+    const fake = new PersonalItemsFake();
+    const a = device(fake, "dev-a");
+    const b = device(fake, "dev-b");
+    a.write("claude", "land", { "SKILL.md": SKILL("land") });
+    await a.pass();
+    const real = fake.item("land");
+    for (const name of ["../evil", "a/b", ".git", "-rf"]) {
+      fake.items.set(`skill/${name}`, { ...real, uid: `uid-${name}`, name });
+    }
+    const pass = await b.pass();
+    expect(pass).toMatchObject({ ok: true, downloaded: 1 });
+    expect(fs.readdirSync(b.paths.own).sort()).toEqual([ROOT_MARKER, "land"]);
+    expect(exists(path.join(b.dir, "mg", "evil"))).toBe(false);
+    await b.pass();
+    expect(actions(fake, "dev-b")).not.toContain("remove");
+    expect(actions(fake, "dev-b")).not.toContain("put");
   });
 });
 
@@ -819,7 +911,15 @@ describe("the lock and the folder reader", () => {
     expect(exists(lock)).toBe(false);
     fs.writeFileSync(lock, "2147483646");
     expect(acquireLock(lock)).toBe(true);
+    // The lock is never empty, and nothing is left beside it.
+    expect(fs.readFileSync(lock, "utf8")).toBe(String(process.pid));
+    expect(fs.readdirSync(dir)).toEqual(["skill-sync.lock"]);
     releaseLock(lock);
+    // A lock that cannot be read is stale too.
+    fs.writeFileSync(lock, "");
+    expect(acquireLock(lock)).toBe(true);
+    releaseLock(lock);
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 
   it("skips hashing a file whose size, mode and times are unchanged", () => {

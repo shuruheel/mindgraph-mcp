@@ -208,29 +208,60 @@ function alive(pid: number): boolean {
   }
 }
 
-/** Take the pass lock: a file holding this process's id. A lock whose
- * process is gone is stale. Returns false when another pass is running. */
+function lockOwner(file: string): number | undefined {
+  try {
+    const owner = Number(fs.readFileSync(file, "utf8").trim());
+    return Number.isInteger(owner) && owner > 0 ? owner : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Take the pass lock: a file holding this process's id. A lock whose process
+ * is gone is stale. Returns false when another pass is running.
+ *
+ * The lock is made by linking a file that already holds the id, so it never
+ * exists empty. A stale lock is moved aside before it is removed, and what
+ * was moved is checked: if another starter replaced the stale lock in
+ * between, its lock is put back and this one gives way.
+ */
 export function acquireLock(file: string): boolean {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = fs.openSync(file, "wx", 0o600);
-      fs.writeFileSync(fd, String(process.pid));
-      fs.closeSync(fd);
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let owner = Number.NaN;
+  const mine = `${file}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(mine, String(process.pid), { mode: 0o600 });
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        owner = Number(fs.readFileSync(file, "utf8").trim());
+        fs.linkSync(mine, file);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      const owner = lockOwner(file);
+      if (owner !== undefined && alive(owner)) return false;
+      const aside = `${file}.${crypto.randomUUID()}.stale`;
+      try {
+        fs.renameSync(file, aside);
       } catch {
         continue;
       }
-      if (Number.isInteger(owner) && owner > 0 && alive(owner)) return false;
-      fs.rmSync(file, { force: true });
+      const moved = lockOwner(aside);
+      if (moved !== undefined && alive(moved)) {
+        try {
+          fs.linkSync(aside, file);
+        } catch {
+          // Someone else holds it now.
+        }
+        fs.rmSync(aside, { force: true });
+        return false;
+      }
+      fs.rmSync(aside, { force: true });
     }
+    return false;
+  } finally {
+    fs.rmSync(mine, { force: true });
   }
-  return false;
 }
 
 export function releaseLock(file: string): void {
@@ -369,7 +400,8 @@ export function moveDir(from: string, to: string): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
   }
-  const temp = `${to}.${crypto.randomUUID()}.tmp`;
+  // Dot-prefixed, so a copy left by a crash is never read as a skill.
+  const temp = path.join(path.dirname(to), `.${path.basename(to)}.${crypto.randomUUID()}.tmp`);
   fs.cpSync(from, temp, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
   const before = readFolder(from);
   const after = readFolder(temp);
@@ -378,7 +410,11 @@ export function moveDir(from: string, to: string): void {
     throw new Error(`could not move ${from}: the copy did not match`);
   }
   fs.renameSync(temp, to);
-  fs.rmSync(from, { recursive: true, force: true });
+  // The original leaves in one step, so a crash never leaves half of it
+  // where a pass would read it as the skill.
+  const gone = path.join(path.dirname(from), `.${path.basename(from)}.${crypto.randomUUID()}.gone`);
+  fs.renameSync(from, gone);
+  fs.rmSync(gone, { recursive: true, force: true });
 }
 
 function isProblem(read: FolderRead | FolderProblem): read is FolderProblem {
@@ -482,6 +518,7 @@ function scan(paths: SyncPaths, record: SyncRecord): Scan {
 
   const consider = (name: string, dir: string, root: LocalFolder["root"]): void => {
     const key = itemKey(name);
+    if (folders.get(key)?.home === dir) return;
     if (folders.has(key)) {
       others.set(key, [...(others.get(key) ?? []), dir]);
       return;
@@ -510,9 +547,20 @@ function scan(paths: SyncPaths, record: SyncRecord): Scan {
     folders.set(key, folder);
   };
 
+  for (const root of paths.roots) if (usable(root.dir)) available.add(root.dir);
+  if (usable(paths.own)) available.add(paths.own);
+  // A skill's home stays where the record says while that folder exists, so
+  // another real folder of the same name never takes its place.
+  for (const [key, item] of Object.entries(record.items)) {
+    const name = key.split("/").pop() ?? "";
+    if (item.foreign || item.parked || !available.has(path.dirname(item.home))) continue;
+    if (path.basename(item.home) !== name) continue;
+    if (isRealDir(item.home) && lstat(path.join(item.home, "SKILL.md"))?.isFile()) {
+      consider(name, item.home, rootOf(paths, item.home));
+    }
+  }
   for (const root of paths.roots) {
-    if (!usable(root.dir)) continue;
-    available.add(root.dir);
+    if (!available.has(root.dir)) continue;
     let names: string[];
     try {
       names = fs.readdirSync(root.dir).sort();
@@ -529,8 +577,7 @@ function scan(paths: SyncPaths, record: SyncRecord): Scan {
       if (stat.isDirectory() && lstat(path.join(full, "SKILL.md"))?.isFile()) consider(name, full, root.id);
     }
   }
-  if (usable(paths.own)) {
-    available.add(paths.own);
+  if (available.has(paths.own)) {
     for (const name of fs.readdirSync(paths.own).sort()) {
       const full = path.join(paths.own, name);
       if (!name.startsWith(".") && isRealDir(full) && lstat(path.join(full, "SKILL.md"))?.isFile()) {
@@ -742,11 +789,15 @@ class Pass {
           // The old folder is out of the way: put the download in its place.
           moveDir(move.staged as string, move.from);
           this.afterSwap(key, item, move);
-        } else if (from && !staged && to) {
+        } else if (from && !staged && (to || move.to === "")) {
+          // The download is in place (and, when there was an old folder, it
+          // is out of the way): only the record was not written.
           this.afterSwap(key, item, move);
         } else {
           // Nothing moved yet (or nothing to finish): drop the download.
-          if (move.staged) fs.rmSync(move.staged, { recursive: true, force: true });
+          if (move.staged && inside(this.paths.staging, move.staged)) {
+            fs.rmSync(move.staged, { recursive: true, force: true });
+          }
           delete item.move;
         }
       } else if (move.kind === "park") {
@@ -825,7 +876,7 @@ class Pass {
   // ── The server's list ───────────────────────────────────────────────
 
   private async fetchList(): Promise<boolean> {
-    this.server.clear();
+    const server = new Map<string, ServerItem>();
     let offset = 0;
     for (;;) {
       const answer = await this.api.call({ action: "list", kind: "skill", offset, limit: 2000 });
@@ -840,9 +891,11 @@ class Pass {
       const items = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : [];
       for (const raw of items) {
         if (raw.kind !== "skill" || typeof raw.name !== "string" || typeof raw.uid !== "string") continue;
+        // A name that is not one safe folder name is never written here.
+        if (!validName(raw.name)) continue;
         const off = (raw.off ?? {}) as { installations?: unknown; folders?: unknown };
         const offInstallations = Array.isArray(off.installations) ? (off.installations as unknown[]) : [];
-        this.server.set(itemKey(raw.name), {
+        server.set(itemKey(raw.name), {
           uid: raw.uid,
           name: raw.name,
           state: raw.state === "paused" ? "paused" : raw.state === "removed" ? "removed" : "on",
@@ -863,7 +916,10 @@ class Pass {
       }
       const total = Number(body.total) || 0;
       offset += items.length;
-      if (items.length === 0 || offset >= total) return true;
+      if (items.length === 0 || offset >= total) {
+        this.server = server;
+        return true;
+      }
     }
   }
 
@@ -1134,8 +1190,8 @@ class Pass {
     }
     if (refusalCode(answer) === "moved") {
       // An edit arrived first, and an edit beats a removal: fetch the list
-      // entry again so rule 8 sees what is current now.
-      await this.fetchList();
+      // again so rule 8 sees what is current now.
+      if (!(await this.fetchList())) throw new Error("this device is no longer turned on for skill sync");
       return true;
     }
     this.result.notes.push(`Couldn't remove ${item.uid ?? key} (${refusalCode(answer)}).`);
@@ -1234,6 +1290,7 @@ class Pass {
   }
 
   private removedPath(name: string): string {
+    fs.mkdirSync(this.paths.removed, { recursive: true, mode: 0o700 });
     const day = this.stamp().slice(0, 10);
     for (let n = 0; ; n += 1) {
       const candidate = path.join(this.paths.removed, n === 0 ? `${name}-${day}` : `${name}-${day}-${n}`);
@@ -1348,8 +1405,15 @@ class Pass {
     const folder = this.local.folders.get(key) as LocalFolder;
     const item = this.record.items[key];
     const parkedDir = path.join(this.paths.held, name);
-    if (lstat(parkedDir)) return;
     fs.mkdirSync(this.paths.held, { recursive: true, mode: 0o700 });
+    if (lstat(parkedDir)) {
+      // An older parked copy the record lost track of: keep it, out of the way.
+      fs.mkdirSync(this.paths.removed, { recursive: true, mode: 0o700 });
+      const away = this.removedPath(name);
+      moveDir(parkedDir, away);
+      this.keep(away, key, item.uid, "");
+      this.save("old_parked_copy_kept");
+    }
     item.parked = "parking";
     item.move = { kind: "park", from: folder.home, to: parkedDir, hash: folder.hash };
     this.save("park_begun");
@@ -1387,8 +1451,10 @@ class Pass {
       const folder = this.local.folders.get(key);
       const server = this.server.get(key);
       if (!folder || folder.skip || !server || item.parked || item.move) continue;
-      const inSync = server.state === "on" && !server.offHere && folder.hash === server.effectiveHash;
-      // Links whose target is gone or wrong are ours to fix or remove.
+      const onHere = server.state === "on" && !server.offHere;
+      const inSync = onHere && folder.hash === server.effectiveHash;
+      // Links whose target is gone or wrong are ours to fix or remove. A link
+      // to a skill that is on stays while an edit waits to sync or cannot.
       item.placed = item.placed.filter((link) => {
         const stat = lstat(link);
         if (!stat) return false;
@@ -1399,7 +1465,7 @@ class Pass {
         } catch {
           return false;
         }
-        if (target === item.home && inSync) return true;
+        if (target === item.home && onHere) return true;
         fs.rmSync(link, { force: true });
         return false;
       });
