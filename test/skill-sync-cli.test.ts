@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,7 +7,9 @@ import type { SyncCredentials } from "../src/skill-sync-api.js";
 import { runSkills, statusLines, turnSyncOff, type SkillsIo } from "../src/skill-sync-cli.js";
 import { startSkillSync } from "../src/skill-sync-start.js";
 import { acquireLock, loadRecord, releaseLock, saveRecord, writeRootMarkers, type SyncPaths } from "../src/skill-sync.js";
+import { parseArgs } from "../src/cli-args.js";
 import { tempDir } from "./fixtures/consent.js";
+import { childEnv } from "./support/child-env.js";
 import { PersonalItemsFake, TOKEN_SHAPED_LINE } from "./support/personal-items-fake.js";
 
 const cleanup: string[] = [];
@@ -426,6 +429,48 @@ describe("the starter", () => {
     } finally {
       fs.rmSync(onFile, { force: true });
     }
+  });
+});
+
+describe("through the real command line", () => {
+  const CLI = path.join(__dirname, "..", "dist", "cli.js");
+
+  function cli(args: string[], env: Record<string, string> = {}) {
+    const home = tempDir("mindgraph-skillscli-home-");
+    cleanup.push(home);
+    return spawnSync(process.execPath, [CLI, ...args], {
+      encoding: "utf8",
+      env: childEnv({
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        MINDGRAPH_HOME: process.env.MINDGRAPH_HOME as string,
+        ...env,
+      }),
+    });
+  }
+
+  it("accepts the flags the starter and the docs use", () => {
+    // The parser is shared by every command and refuses flags it does not
+    // know, so each flag sync uses has to be on its list.
+    expect(parseArgs(["node", "cli", "skills", "sync", "--background"]).positionals).toEqual(["sync"]);
+    expect(parseArgs(["node", "cli", "skills", "on", "--yes"]).positionals).toEqual(["on"]);
+    expect(() => parseArgs(["node", "cli", "skills", "sync", "--backgruond"])).toThrow(/Unknown option/);
+  });
+
+  it.runIf(fs.existsSync(CLI))("runs the background pass the starter starts: silent, exit 0, when sync is not on", () => {
+    const result = cli(["skills", "sync", "--background"]);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe("");
+    expect(result.status).toBe(0);
+  });
+
+  it.runIf(fs.existsSync(CLI))("prints the status line and refuses to turn on outside the preview", () => {
+    const status = cli(["skills"]);
+    expect(status.stdout.trim()).toBe("Skills aren't syncing on this device. Turn on: mindgraph-mcp skills on");
+    expect(status.status).toBe(0);
+    const on = cli(["skills", "on", "--yes"]);
+    expect(on.stderr.trim()).toBe("Skill sync isn't available yet.");
+    expect(on.status).toBe(1);
   });
 });
 

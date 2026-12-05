@@ -115,6 +115,64 @@ describe("checks before upload", () => {
     expect(textHasSecret("see https://docs.example.test/path?x=1 for more")).toBe(false);
   });
 
+  it("does not stop on code that computes or looks a credential up", () => {
+    // Each line stopped a real skill folder before the check told a
+    // written-out secret from an expression.
+    for (const line of [
+      'COINBASE_API_KEY_SECRET = os.environ.get("COINBASE_API_KEY_SECRET", "")',
+      'AUTH_PRIVATE_KEY = os.environ.get("AUTH_PRIVATE_KEY", "")',
+      "token = column_token(suffix)",
+      "const password = process.env.CHECK_LOGIN_PASSWORD   // a throwaway password, never committed",
+      "clientToken: options.clientToken ?? randomUUID(), // pass a stable token to make a retry count once",
+      "timestamp: new Date(), clientToken: randomUUID(),",
+      ["DB_PASSWORD: arn:aws:", "secretsmanager:us-east-1:111122223333:", "secret:myapp/db"].join(""),
+      'API_KEY: "/myapp/api-key"',
+      "- Follow the path to the first token: routing/admission, queueing, preprocessing",
+      'client_secret = response.get("clientSecret")',
+      "client_secret=client_secret,",
+      "clientSecret=credentials.client_secret,",
+      'apiKey: process.env["LLAMA_CLOUD_API_KEY"], // This is the default and can be omitted',
+      "async fn cancellable_task(token: CancellationToken) {",
+      "let token = CancellationToken::new();",
+      "let task_token = token.clone();",
+      "let token = strtok_r(s.as_mut_ptr(), delim, &mut saveptr);",
+      "const accessToken = await getAccessTokenV2(session);",
+      "refresh_token = refresh_token_v2",
+      "apiKey: apiKeyV2,",
+      'token_type: "bearer_v2"',
+      'api_key: "my-api-key-v2"',
+      'password_file: "config.v2.json"',
+      ["Authorization: Bea", "rer authorization_header_value"].join(""),
+      "def mg_some_function_name_here(x):",
+      "see sk-learn-model-selection-guide for details",
+      ["postgres://user:", "password", "@localhost:5432/app"].join(""),
+      // A cursor for the next page of results is not a credential.
+      ['"nextToken": "', "eyJvZmZz", "ZXQiOjEwMH0=", '"'].join(""),
+      ["page_token=", "CiAKGjBpNDd2", "Nmp2Zml2cXRwYjBpOXA"].join(""),
+    ]) {
+      expect(textHasSecret(line), line).toBe(false);
+    }
+  });
+
+  it("stops on a credential that is written out", () => {
+    const join = (...parts: string[]) => parts.join("");
+    for (const line of [
+      join("MINDGRAPH_TOKEN=", "f3a9c0d1", "e2f3a4b5", "c6d7"),
+      join("DB_PASSWORD=", "Tr0ub4dor", "&3xyz"),
+      join('password: "', "hunter22x", '"'),
+      join("api_key = '", "aB3dE5fG7h", "J9kL1m", "'"),
+      join("export API_KEY=", "9f8e7d6c5b4a", "3f2e1d0c"),
+      join("client_secret: ", "Zx9Qw8Er7Ty6", "Ui5Op4"),
+      join("Authorization: Bea", "rer ", "q7Zr2LmX9vTn", "4KpW8sYd3HcB"),
+      join("postgres://admin:", "Sup3rS3cretPw", "@db.internal.test:5432/app"),
+      join("mg", "_", "0123456789abcdef", "0123"),
+      join("GOC", "SPX-", "a1B2c3D4e5F6g7H8"),
+      join("-----BEGIN OPENSSH PRIV", "ATE KEY-----"),
+    ]) {
+      expect(textHasSecret(line), line).toBe(true);
+    }
+  });
+
   it("does not stop on a documentation placeholder", () => {
     for (const line of [
       "export API_KEY=your-api-key-here",
