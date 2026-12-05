@@ -204,6 +204,9 @@ it("installs the submenu under Trigger with the bar widget's icon", () => {
   const parsed = parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true });
   expect(parsed["trigger.mindgraph"]).toEqual({ icon: "\u{F09D1}", label: "MindGraph" });
   expect(parsed["trigger.mindgraph.dashboard"].action).toBe("mindgraph-mcp desktop dashboard");
+  for (const action of ["dashboard", "remember", "recall", "resume", "private", "setup"]) {
+    expect(parsed[`trigger.mindgraph.${action}`].icon, action).toMatch(/^[\u{F0000}-\u{FFFFD}]$/u);
+  }
   expect(parsed.mindgraph).toEqual({ label: "Mine" });
   expect(parsed["mindgraph.dashboard"]).toBeUndefined();
   updateMenu(false, tmp);
@@ -260,7 +263,9 @@ it("keeps a root heading for rows the person added under the old submenu", () =>
   expect(parsed.mindgraph).toEqual({ label: "MindGraph" });
   expect(parsed["mindgraph.mine"].action).toBe("my-tool");
   expect(parsed["mindgraph.connect"]).toBeUndefined();
-  expect(parsed["trigger.mindgraph.connect"].label).toBe("Connect");
+  expect(parsed["trigger.mindgraph.connect"]).toEqual({
+    icon: "\u{F0342}", label: "Connect", action: tui("setup"),
+  });
 });
 
 it("leaves rows in a personal root submenu where an earlier version put them", () => {

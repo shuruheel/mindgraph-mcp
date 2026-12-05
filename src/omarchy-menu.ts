@@ -13,6 +13,16 @@ const PARENT = "trigger.mindgraph";
 const ROOT_PARENT = "mindgraph";
 // The bar widget's glyph (nf-md-brain), so the menu and the bar match.
 const ICON = "\u{F09D1}";
+// Nerd Font Material Design glyphs, one per action, as Omarchy's own rows have.
+const ACTION_ICONS: Record<string, string> = {
+  dashboard: "\u{F056E}", // md-view_dashboard
+  remember: "\u{F039C}", // md-note_plus
+  recall: "\u{F0349}", // md-magnify
+  resume: "\u{F040C}", // md-play_circle
+  private: "\u{F0250}", // md-folder_lock
+  setup: "\u{F0493}", // md-cog
+  connect: "\u{F0342}", // md-login
+};
 
 const defaultRows: Record<string, MenuRow> = {
   mindgraph: { label: "MindGraph" },
@@ -51,11 +61,15 @@ const previousConnectedRows: Record<string, MenuRow> = {
   "mindgraph.disconnect": { label: "Disconnect", action: "omarchy-launch-tui mindgraph-mcp desktop disconnect --from-menu" },
 };
 
-/** The same rows under the Trigger submenu, its heading with the icon. */
+/** The same rows under the Trigger submenu, each with its icon. The root
+ * rows stay as earlier versions wrote them, so those blocks are still found. */
 function underTrigger(rows: Record<string, MenuRow>): Record<string, MenuRow> {
-  return Object.fromEntries(Object.entries(rows).map(([id, row]) => id === ROOT_PARENT
-    ? [PARENT, { icon: ICON, ...row }]
-    : [PARENT + id.slice(ROOT_PARENT.length), row]));
+  return Object.fromEntries(Object.entries(rows).map(([id, row]) => {
+    if (id === ROOT_PARENT) return [PARENT, { icon: ICON, ...row }];
+    const action = id.slice(ROOT_PARENT.length + 1);
+    const icon = ACTION_ICONS[action];
+    return [`${PARENT}.${action}`, icon ? { icon, ...row } : row];
+  }));
 }
 
 const ALL_OWNED_IDS = new Set(
