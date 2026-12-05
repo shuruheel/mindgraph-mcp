@@ -23,7 +23,11 @@ interface Version {
 interface Item {
   uid: string;
   kind: string;
+  tool: string;
   name: string;
+  description: string;
+  /** Seconds, as the server reports them. */
+  updatedAt: number;
   state: "on" | "paused" | "removed";
   version: number;
   hash: string;
@@ -58,6 +62,8 @@ export class PersonalItemsFake {
   fault: ((installation: string, body: Record<string, unknown>) => "after" | void) | undefined;
   /** Replaces the answer to `get`, for tests of a hostile file list. */
   fileListOverride: ((files: FileEntry[]) => unknown[]) | undefined;
+  /** The clock for `updated_at`, in seconds: each save is one later. */
+  clock = 1_800_000_000;
 
   device(installation: string): PersonalApi {
     return {
@@ -75,8 +81,8 @@ export class PersonalItemsFake {
     return { status, body: { error: code, code } };
   }
 
-  private key(kind: string, name: string): string {
-    return `${kind}/${name}`;
+  private key(kind: string, name: string, tool = ""): string {
+    return `${kind}/${tool}/${name}`;
   }
 
   private effective(item: Item, viewer: string): { version: number; hash: string } | undefined {
@@ -89,8 +95,10 @@ export class PersonalItemsFake {
     return {
       uid: item.uid,
       kind: item.kind,
-      tool: "",
+      tool: item.tool,
       name: item.name,
+      description: item.description,
+      updated_at: item.updatedAt,
       state: item.state,
       version: item.version,
       bundle_hash: item.hash,
@@ -113,10 +121,16 @@ export class PersonalItemsFake {
     const action = String(body.action);
     if (action === "list") {
       if (!device) return { status: 200, body: { total: 0, items: [] } };
-      const items = [...this.items.values()].map((item) => this.json(item, installation));
+      const items = [...this.items.values()]
+        .filter((item) => typeof body.kind !== "string" || item.kind === body.kind)
+        .map((item) => this.json(item, installation));
+      const installations = [...this.reports].map(([id, report]) => ({
+        installation: id,
+        name: String(report.installation_name ?? ""),
+      }));
       return {
         status: 200,
-        body: { total: items.length, items, suggestions: [], installations: [], installation },
+        body: { total: items.length, items, suggestions: [], installations, installation },
       };
     }
     if (!device) return this.refuse(403, "not_allowed");
@@ -186,15 +200,22 @@ export class PersonalItemsFake {
     if (stored) return { status: 200, body: { ...stored, replayed: true } };
     const files = body.files as FileEntry[];
     const name = String(body.name);
-    if (!files.some((file) => file.path === "SKILL.md")) return this.refuse(400, "invalid");
+    const kind = String(body.kind);
+    const tool = String(body.tool ?? "");
+    if (kind === "skill" ? tool !== "" : !/^[a-z0-9-]{1,32}$/.test(tool)) return this.refuse(400, "invalid");
+    if (kind === "skill" && !files.some((file) => file.path === "SKILL.md")) return this.refuse(400, "invalid");
     for (const file of files) if (!this.blobs.has(file.sha256)) return this.refuse(409, "missing_blobs");
     const hash = bundleHash(files);
-    const key = this.key(String(body.kind), name);
+    const key = this.key(kind, name, tool);
     let item = this.items.get(key);
     const historyOnly = body.history_only === true;
     if (!item && historyOnly) return this.refuse(404, "not_found");
-    const skillMd = (this.blobs.get(files.find((file) => file.path === "SKILL.md")?.sha256 ?? "") as Buffer).toString();
-    const held = /^allowed-tools:/m.test(skillMd);
+    // A stand-in for the server's rule: a skill's `SKILL.md`, or any file of
+    // an agent or command, that carries a setting which grants something.
+    const texts = files
+      .filter((file) => (kind === "skill" ? file.path === "SKILL.md" : kind === "agent" || kind === "command"))
+      .map((file) => (this.blobs.get(file.sha256) as Buffer).toString());
+    const held = texts.some((text) => /^(allowed-tools|permissionMode):/m.test(text) || /^sandbox_mode\s*=/m.test(text));
     const firstSeen = !item;
     if (item && !historyOnly && item.hash === hash && item.state !== "removed") {
       const answer = { uid: item.uid, version: item.version, bundle_hash: hash, created: false, held: item.held, history_only: false, unchanged: true, hold: "", first_seen: false };
@@ -204,8 +225,11 @@ export class PersonalItemsFake {
     if (!item) {
       item = {
         uid: randomUUID(),
-        kind: String(body.kind),
+        kind,
+        tool,
         name,
+        description: "",
+        updatedAt: 0,
         state: "on",
         version: 0,
         hash: "",
@@ -223,6 +247,9 @@ export class PersonalItemsFake {
       !historyOnly && !firstSeen && item.version !== (body.base_version ?? null) ? item.version : null;
     item.versions.push({ version, hash, files, installation, held: held && !historyOnly, historyOnly });
     if (!historyOnly) {
+      this.clock += 1;
+      item.updatedAt = this.clock;
+      if (typeof body.description === "string") item.description = body.description;
       item.version = version;
       item.hash = hash;
       item.held = held;
@@ -241,7 +268,7 @@ export class PersonalItemsFake {
       displaced,
       held: held && !historyOnly,
       history_only: historyOnly,
-      hold: held && !historyOnly ? "grants_tools:allowed-tools" : "",
+      hold: held && !historyOnly ? "grants_tools" : "",
       first_seen: firstSeen,
     };
     this.operations.set(operation, answer);
@@ -250,18 +277,29 @@ export class PersonalItemsFake {
 
   // ── What the member does elsewhere ──────────────────────────────────
 
-  item(name: string): Item {
-    const item = this.items.get(this.key("skill", name));
-    if (!item) throw new Error(`no item ${name}`);
+  item(name: string, kind = "skill", tool = ""): Item {
+    const item = this.items.get(this.key(kind, name, tool));
+    if (!item) throw new Error(`no item ${kind}/${tool}/${name}`);
     return item;
   }
 
-  setState(name: string, state: Item["state"]): void {
-    this.item(name).state = state;
+  /** Every item of a kind, for tests of what was saved. */
+  ofKind(kind: string): Item[] {
+    return [...this.items.values()].filter((item) => item.kind === kind);
   }
 
-  confirm(name: string): void {
-    const item = this.item(name);
+  /** The text of an item's one file, as last saved. */
+  text(item: Item): string {
+    const version = item.versions.find((entry) => entry.version === item.version) as Version;
+    return (this.blobs.get(version.files[0].sha256) as Buffer).toString();
+  }
+
+  setState(name: string, state: Item["state"], kind = "skill", tool = ""): void {
+    this.item(name, kind, tool).state = state;
+  }
+
+  confirm(name: string, kind = "skill", tool = ""): void {
+    const item = this.item(name, kind, tool);
     item.held = false;
     item.confirmedVersion = item.version;
     item.confirmedHash = item.hash;

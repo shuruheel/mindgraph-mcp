@@ -154,7 +154,7 @@ describe("skills on", () => {
       "MindGraph keeps these in sync from now on. Turn off: mindgraph-mcp skills off",
     ]);
     expect(fs.existsSync(here.onFile)).toBe(true);
-    expect([...fake.items.keys()].sort()).toEqual(["skill/fmt", "skill/land", "skill/ship"]);
+    expect([...fake.items.keys()].sort()).toEqual(["skill//fmt", "skill//land", "skill//ship"]);
     expect(loadRecord(here.paths.record).account).toEqual(ACCOUNT);
   });
 
