@@ -11,8 +11,6 @@
 
 import { createHash } from "node:crypto";
 
-import { looksLikeSecret } from "./import-notes.js";
-
 // ── Limits (the server enforces the same numbers) ─────────────────────
 
 export const MAX_FILES = 500;
@@ -176,22 +174,92 @@ const PLACEHOLDER =
   /(example|placeholder|changeme|change[-_]me|redacted|your[-_]?(api[-_]?)?(key|token|secret|password)|xxxx|\*\*\*\*|<[^>]+>|\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|dummy|not[-_]real|fake|sample|test[-_]?(key|token))/i;
 
 const URL_CREDENTIALS = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@"'`]+:([^\s/@"'`]+)@[^\s/"'`]+/gi;
+/** Passwords that documentation writes into a URL to show its shape. */
+const URL_PASSWORD_WORDS = new Set(["password", "passwd", "pass", "pwd", "secret", "pw"]);
 
-const VENDOR_KEYS: RegExp[] = [
+/** Token shapes that are secrets wherever they appear. */
+const TOKEN_SHAPES: RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/,
   /\bsk-ant-[A-Za-z0-9_-]{20,}/,
-  /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/,
   /\bAIza[0-9A-Za-z_-]{35}\b/,
   /\bhf_[A-Za-z0-9]{30,}\b/,
-  /\b(?:sk|rk|pk)_live_[A-Za-z0-9]{20,}\b/,
   /\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/,
   /\bdop_v1_[a-f0-9]{40,}\b/,
   /\bsbp_[a-f0-9]{40}\b/,
   /\bsb_secret_[A-Za-z0-9_-]{20,}/,
+  /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})/,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
+  /\bnpm_[A-Za-z0-9]{36}\b/,
+  /\bglpat-[A-Za-z0-9_-]{20,}/,
+  /\bGOCSPX-[A-Za-z0-9_-]{16,}/,
+  /\bFlyV1 fm\d/,
 ];
 
+/** Shapes that are a secret only when the token has both letters and digits:
+ * without that, `mg_some_function_name` and `Bearer authorization_header`
+ * would count. */
+const MIXED_TOKEN_SHAPES: RegExp[] = [
+  /\b(?:mg|sk|pk|rk)[_-](?:(?:live|test|ant|proj)[_-])?([A-Za-z0-9_-]{16,})/g,
+  /\bBearer\s+([A-Za-z0-9._~+/=-]{16,})/gi,
+];
+
+/** A name that says its value is a credential, then `=` or `:`. */
+const CREDENTIAL_ASSIGNMENT =
+  /[A-Za-z0-9_-]*(?:secret|token|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)["'`]?\s*[:=]\s*/gi;
+
+/** Tokens that page through results. They are not credentials. */
+const PAGING_TOKEN = /(?:next|page|paging|pagination|continuation|cursor|resume|sync)[_-]?token["'`]?\s*[:=]\s*$/i;
+
+function mixed(value: string): boolean {
+  return /[0-9]/.test(value) && /[A-Za-z]/.test(value);
+}
+
+/** Whether a value is a name a program would use, not a secret: snake_case,
+ * camelCase, CONSTANT_CASE, kebab-case words, or a dotted name or file. */
+function looksLikeName(value: string): boolean {
+  // A name carries a version or a size (`apiKeyV2`, `sha256Hash`), not a
+  // digit in every part.
+  if ((value.match(/[0-9]+/g) ?? []).length > 2) return false;
+  if (/^[a-z][a-z0-9]*(_[a-z0-9]+)+$/.test(value)) return true;
+  if (/^[A-Za-z][a-z]*\d*([A-Z][a-z]*\d*)+$/.test(value)) return true;
+  if (/^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$/.test(value)) return true;
+  if (/^[a-z]+[0-9]*(-[a-z]+[0-9]*)+$/.test(value)) return true;
+  if (/^[\w-]+(\.[\w-]+)+$/.test(value) && value.split(".").every((part) => part.length < 20)) return true;
+  return false;
+}
+
 /**
- * Whether a file's text holds a secret. The notes import's patterns, plus a
- * password inside a URL and vendor key prefixes. A line whose only match is a
+ * Whether what follows `password =` (and the like) is a secret written out,
+ * as opposed to code that computes or looks one up. A written-out secret is
+ * one token with letters and digits and no code punctuation: not a call, an
+ * index, a member access, a type, a path, a URL or a sentence.
+ */
+function literalSecret(rest: string): boolean {
+  const quote = rest[0] === '"' || rest[0] === "'" || rest[0] === "`" ? rest[0] : "";
+  let value: string;
+  if (quote) {
+    const close = rest.indexOf(quote, 1);
+    if (close < 0) return false;
+    value = rest.slice(1, close);
+  } else {
+    value = (/^[^\s,;]+/.exec(rest) ?? [""])[0];
+  }
+  if (value.length < (quote ? 8 : 12)) return false;
+  if (!/^[A-Za-z0-9+/=_.~!@#%^&*-]+$/.test(value)) return false;
+  if (!mixed(value)) return false;
+  if (value.startsWith("/") || value.startsWith("./") || value.startsWith("~")) return false;
+  if (value.includes("/") && value.length < 20) return false;
+  return !looksLikeName(value);
+}
+
+/**
+ * Whether a file's text holds a secret. Known token shapes, a password
+ * inside a URL, and a credential written out after its name. Code that
+ * computes or looks a credential up (`token = makeToken()`,
+ * `apiKey: process.env.KEY`) is not one. A line whose only match is a
  * documentation placeholder does not count.
  */
 export function textHasSecret(text: string): boolean {
@@ -205,16 +273,25 @@ export function textHasSecret(text: string): boolean {
     if (PLACEHOLDER.test(line)) continue;
     return true;
   }
-  // A private key block spans lines.
-  return /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text);
+  return false;
 }
 
 function lineHasSecret(line: string): boolean {
-  if (looksLikeSecret(line)) return true;
-  if (VENDOR_KEYS.some((pattern) => pattern.test(line))) return true;
+  if (TOKEN_SHAPES.some((pattern) => pattern.test(line))) return true;
+  for (const pattern of MIXED_TOKEN_SHAPES) {
+    pattern.lastIndex = 0;
+    for (let match = pattern.exec(line); match; match = pattern.exec(line)) {
+      if (mixed(match[1])) return true;
+    }
+  }
   URL_CREDENTIALS.lastIndex = 0;
   for (let match = URL_CREDENTIALS.exec(line); match; match = URL_CREDENTIALS.exec(line)) {
-    if (match[1].length >= 3) return true;
+    if (match[1].length >= 3 && !URL_PASSWORD_WORDS.has(match[1].toLowerCase())) return true;
+  }
+  CREDENTIAL_ASSIGNMENT.lastIndex = 0;
+  for (let match = CREDENTIAL_ASSIGNMENT.exec(line); match; match = CREDENTIAL_ASSIGNMENT.exec(line)) {
+    if (PAGING_TOKEN.test(match[0])) continue;
+    if (literalSecret(line.slice(match.index + match[0].length))) return true;
   }
   return false;
 }

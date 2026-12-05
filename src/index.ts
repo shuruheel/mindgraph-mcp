@@ -34,6 +34,7 @@ import {
 import { type ConsentDecision, type OnDecision } from "./consent.js";
 import { otherRoot, refusalFor, type ConsentCheck } from "./consent-refusal.js";
 import { evalBaseUrlRefusal, evalHomeRefusal, evalMode, isLoopbackUrl } from "./eval-guard.js";
+import { startSkillSync } from "./skill-sync-start.js";
 
 declare const __PACKAGE_VERSION__: string;
 
@@ -359,6 +360,9 @@ async function startupDecision(): Promise<ConsentDecision | undefined> {
   }
 }
 
+/** How long after the server starts the first skill sync pass is started. */
+const SKILL_SYNC_START_DELAY_MS = 2_000;
+
 async function main() {
   if (GATED) {
     const resolved = START_DECISION?.state === "on" ? START_DECISION : await startupDecision();
@@ -396,6 +400,15 @@ async function main() {
   }
   serveStdio(buildServer, {
     onerror: (error) => console.error("MindGraph MCP transport error:", error.message),
+  });
+  // Personal skill sync: one detached pass shortly after the server starts
+  // and one as this process exits. Each is a single spawn; nothing here
+  // waits for it or reads it. The first is held back so that neither the
+  // spawn nor the new process's start-up sits in front of the app's first
+  // requests (measured: about 3 ms on the first answer when it was not).
+  setTimeout(() => startSkillSync(), SKILL_SYNC_START_DELAY_MS).unref();
+  process.once("exit", () => {
+    startSkillSync();
   });
   console.error(
     `MindGraph MCP server v${__PACKAGE_VERSION__} running on stdio (${BASE_URL})`

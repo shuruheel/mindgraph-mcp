@@ -8,7 +8,17 @@ export const PASS_THROUGH_COMMANDS: ReadonlySet<string> = new Set(["desktop", "d
 
 /** Flags some command reads itself from `process.argv`, on top of the ones
  * parsed here. Any other dash flag is refused, so a typo is never ignored. */
-const COMMAND_FLAGS: ReadonlySet<string> = new Set(["--all", "--dry-run", "--include-user", "--allow-downgrade", "--clear-org"]);
+const COMMAND_FLAGS: ReadonlySet<string> = new Set([
+  "--all",
+  "--dry-run",
+  "--include-user",
+  "--allow-downgrade",
+  "--clear-org",
+  // `skills on --yes`, and `skills sync --background` (what the MCP server's
+  // detached starter runs: refusing it would stop every background pass).
+  "--yes",
+  "--background",
+]);
 
 /**
  * argv parsing for the mindgraph-mcp CLI. Lives in its own module so tests
