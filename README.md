@@ -96,7 +96,7 @@ Use **Set up MindGraph** to link another checkout, check or replace the connecti
 
 For example, save the reason for pinning a display driver and its config path. In a MindGraph-enabled Claude Code session, record a task to verify the external monitor after suspend, scoped to the repository. Select Codex as your Omarchy default agent, open **Resume project**, and choose **Continue in default agent** to have Codex read the same task.
 
-The integration targets the Omarchy Quickshell menu that reads `~/.config/omarchy/extensions/omarchy-menu.jsonc`. Omarchy watches this file. Remove the entries with `mindgraph-mcp desktop uninstall-menu`. You can also run `mindgraph-mcp desktop remember`, `recall`, or `resume` in a terminal. For a shortcut, put a binding with an unused key combination in `~/.config/hypr/bindings.lua`, for example:
+The integration targets the Omarchy Quickshell menu that reads `~/.config/omarchy/extensions/omarchy-menu.jsonc`. Omarchy watches this file. The actions are under **Trigger › MindGraph**, beside Omarchy's other quick actions; MindGraph also appears in Apps, which opens setup. Remove the entries with `mindgraph-mcp desktop uninstall-menu`. You can also run `mindgraph-mcp desktop remember`, `recall`, or `resume` in a terminal. For a shortcut, put a binding with an unused key combination in `~/.config/hypr/bindings.lua`, for example:
 
 ```lua
 o.bind("SUPER + ALT + SHIFT + R", "Resume MindGraph project", "omarchy-launch-tui mindgraph-mcp desktop resume --from-menu")
