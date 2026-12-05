@@ -1,6 +1,7 @@
 import { resolveRuntimeConsent } from "./checkout-recognition.js";
 import { installBoundAgentFetch } from "./agent-identity.js";
 import { resolveDesktopCredentials, resolveDesktopCredentialsSync } from "./desktop-credentials.js";
+import { runSkills, statusSummary, turnSyncOff } from "./skill-sync-cli.js";
 import { sessionConsent } from "./session-consent.js";
 import { browserSignIn } from "./browser-connect.js";
 import * as fs from "fs";
@@ -328,6 +329,8 @@ function printStatus(): void {
   // This directory's consent state comes first: it decides whether anything
   // below does work here.
   for (const line of consentStatusLines(process.cwd())) console.log(line);
+  const skills = statusSummary();
+  if (skills) console.log(skills);
   const gateWarning = (() => {
     try {
       return gateFloorWarning();
@@ -779,6 +782,26 @@ async function main(): Promise<void> {
       break;
     }
     case "skills": {
+      // Personal skill sync: everything but the organization verbs.
+      if (positionals[0] === undefined || ["status", "on", "off", "sync"].includes(positionals[0])) {
+        const io = nodeConsentIo(__PACKAGE_VERSION__, __filename);
+        let code: number;
+        try {
+          code = await runSkills(process.argv.slice(3), {
+            env: io.env,
+            out: io.out,
+            err: io.err,
+            ask: io.ask,
+            isTTY: Boolean(io.stdin.isTTY),
+          });
+        } catch (error) {
+          console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+          code = 1;
+        } finally {
+          io.close();
+        }
+        process.exit(code);
+      }
       if (!apiKey) {
         console.error(
           "API key required. Use --api-key or set MINDGRAPH_API_KEY."
@@ -1309,6 +1332,10 @@ async function main(): Promise<void> {
             : all
               ? await runOffAll(io, { dryRun })
               : await runOff(positionals[0], io);
+        // Off everywhere includes skill sync on this device.
+        if (all && !dryRun && code === 0 && turnSyncOff(io.env)) {
+          io.out("Skills are no longer syncing on this device. Your skill folders stay as they are.");
+        }
       } catch (error) {
         code = hookConfigFailure(error, console.error);
       } finally {
