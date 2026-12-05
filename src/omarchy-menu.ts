@@ -4,7 +4,25 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { findNodeAtLocation, parseTree, type ParseError } from "jsonc-parser";
 
-type MenuRow = { label: string; action?: string };
+type MenuRow = { icon?: string; label: string; action?: string };
+
+// The rows live in Go › Trigger, beside Omarchy's other quick actions. Apps
+// cannot hold them: choosing Apps opens the dock's app grid, so rows under it
+// are only found by search. 0.38.2 and earlier put the submenu at the root.
+const PARENT = "trigger.mindgraph";
+const ROOT_PARENT = "mindgraph";
+// The bar widget's glyph (nf-md-brain), so the menu and the bar match.
+const ICON = "\u{F09D1}";
+// Nerd Font Material Design glyphs, one per action, as Omarchy's own rows have.
+const ACTION_ICONS: Record<string, string> = {
+  dashboard: "\u{F056E}", // md-view_dashboard
+  remember: "\u{F039C}", // md-note_plus
+  recall: "\u{F0349}", // md-magnify
+  resume: "\u{F040C}", // md-play_circle
+  private: "\u{F0250}", // md-folder_lock
+  setup: "\u{F0493}", // md-cog
+  connect: "\u{F0342}", // md-login
+};
 
 const defaultRows: Record<string, MenuRow> = {
   mindgraph: { label: "MindGraph" },
@@ -43,19 +61,28 @@ const previousConnectedRows: Record<string, MenuRow> = {
   "mindgraph.disconnect": { label: "Disconnect", action: "omarchy-launch-tui mindgraph-mcp desktop disconnect --from-menu" },
 };
 
-const ALL_OWNED_IDS = new Set([
-  ...Object.keys(defaultRows),
-  ...Object.keys(signedOutRows),
-  ...Object.keys(connectedRows),
-  ...Object.keys(previousConnectedRows),
-]);
+/** The same rows under the Trigger submenu, each with its icon. The root
+ * rows stay as earlier versions wrote them, so those blocks are still found. */
+function underTrigger(rows: Record<string, MenuRow>): Record<string, MenuRow> {
+  return Object.fromEntries(Object.entries(rows).map(([id, row]) => {
+    if (id === ROOT_PARENT) return [PARENT, { icon: ICON, ...row }];
+    const action = id.slice(ROOT_PARENT.length + 1);
+    const icon = ACTION_ICONS[action];
+    return [`${PARENT}.${action}`, icon ? { icon, ...row } : row];
+  }));
+}
+
+const ALL_OWNED_IDS = new Set(
+  [defaultRows, signedOutRows, connectedRows, previousConnectedRows]
+    .flatMap(rows => [...Object.keys(rows), ...Object.keys(underTrigger(rows))]),
+);
 
 // Omarchy strips whole-line comments and accepts trailing commas. Keeping a
 // recognizable block lets uninstall preserve every byte of neighboring entries.
 const marker = "// MindGraph desktop menu";
 
-function formatBlock(rows: Record<string, MenuRow>, includeParent: boolean): string {
-  const entries = Object.entries(rows).filter(([id]) => includeParent || id !== "mindgraph");
+function formatBlock(rows: Record<string, MenuRow>, includeParent: boolean, parent: string): string {
+  const entries = Object.entries(rows).filter(([id]) => includeParent || id !== parent);
   return [
     "", "  " + marker,
     ...entries.map(([id, row]) => `  "${id}": ${JSON.stringify(row)},`),
@@ -67,6 +94,7 @@ function legacyDefaultRows(): Record<string, MenuRow> {
   return Object.fromEntries(Object.entries(defaultRows).filter(([id]) => id !== "mindgraph.setup"));
 }
 
+/** The rows to install, still keyed under the root submenu. */
 function targetRowsFor(options?: { connected?: boolean }): Record<string, MenuRow> {
   if (options?.connected === true) return connectedRows;
   if (options?.connected === false) return signedOutRows;
@@ -78,19 +106,31 @@ function legacyConnectedRows(): Record<string, MenuRow> {
   return legacy;
 }
 
-function knownBlocks(): Array<{ text: string; includeParent: boolean; ids: string[] }> {
+type KnownBlock = { text: string; includeParent: boolean; parent: string; ids: string[] };
+
+function knownBlocks(): KnownBlock[] {
   const rowSets = [defaultRows, legacyDefaultRows(), connectedRows, previousConnectedRows, legacyConnectedRows(), signedOutRows];
-  const blocks: Array<{ text: string; includeParent: boolean; ids: string[] }> = [];
-  for (const rows of rowSets) {
-    for (const includeParent of [true, false]) {
-      blocks.push({
-        text: formatBlock(rows, includeParent),
-        includeParent,
-        ids: Object.keys(rows).filter(id => includeParent || id !== "mindgraph"),
-      });
+  const blocks: KnownBlock[] = [];
+  for (const [parent, place] of [[PARENT, underTrigger], [ROOT_PARENT, (rows: Record<string, MenuRow>) => rows]] as const) {
+    for (const base of rowSets) {
+      const rows = place(base);
+      for (const includeParent of [true, false]) {
+        blocks.push({
+          text: formatBlock(rows, includeParent, parent),
+          includeParent,
+          parent,
+          ids: Object.keys(rows).filter(id => includeParent || id !== parent),
+        });
+      }
     }
   }
   return blocks;
+}
+
+/** A heading kept so the person's own rows under it still have a submenu. */
+function keptParent(parent: string): string {
+  const row = parent === PARENT ? { icon: ICON, label: "MindGraph" } : { label: "MindGraph" };
+  return `\n  "${parent}": ${JSON.stringify(row)},\n`;
 }
 
 export function menuFile(configHome = path.join(os.homedir(), ".config")): string {
@@ -127,34 +167,42 @@ export function updateMenu(
   const items = findNodeAtLocation(tree, ["items"]);
   const parent = items?.type === "object" ? items : tree;
   const ids = (parent.children ?? []).map(property => String(property.children?.[0].value));
-  const targetRows = targetRowsFor(options);
+  const baseRows = targetRowsFor(options);
   let next = original;
   const matched = knownBlocks().find(candidate => original.includes(candidate.text));
   if (matched) {
+    // The person's own rows under the submenu (not ones MindGraph wrote).
+    const customChild = ids.some(id => id.startsWith(matched.parent + ".") && !ALL_OWNED_IDS.has(id));
     if (install) {
-      const desired = formatBlock(targetRows, matched.includeParent);
+      // A root submenu MindGraph wrote moves to Trigger. Rows placed in a
+      // submenu the person made themselves stay in it.
+      const parentId = matched.includeParent ? PARENT : matched.parent;
+      const targetRows = parentId === PARENT ? underTrigger(baseRows) : baseRows;
+      const desired = formatBlock(targetRows, matched.includeParent, parentId);
       if (matched.text !== desired) {
         const previousOwned = new Set(matched.ids);
-        const newIds = Object.keys(targetRows).filter(id => (matched.includeParent || id !== "mindgraph") && !previousOwned.has(id));
+        const newIds = Object.keys(targetRows).filter(id => (matched.includeParent || id !== parentId) && !previousOwned.has(id));
         const collision = newIds.find(id => ids.includes(id));
         if (collision) throw new Error(`Menu entry ${collision} already exists.`);
-        next = original.replace(matched.text, desired);
+        // Rows the person added under the old root submenu keep a heading.
+        const kept = matched.parent !== parentId && customChild ? keptParent(matched.parent) : "";
+        next = original.replace(matched.text, desired + kept);
       }
     } else {
       // A custom child still needs its submenu after our actions are removed.
-      const keepParent = matched.includeParent && ids.some(id => id.startsWith("mindgraph.") && !ALL_OWNED_IDS.has(id));
-      next = original.replace(matched.text, keepParent ? '\n  "mindgraph": {"label":"MindGraph"},\n' : "");
+      next = original.replace(matched.text, matched.includeParent && customChild ? keptParent(matched.parent) : "");
     }
   } else if (original.includes(marker)) {
     throw new Error(`The MindGraph menu block in ${menu} was edited. Review or remove that block manually.`);
   } else if (install) {
-    const submenu = findNodeAtLocation(parent, ["mindgraph"]);
+    const targetRows = underTrigger(baseRows);
+    const submenu = findNodeAtLocation(parent, [PARENT]);
     const useExistingParent = submenu?.type === "object" &&
       !["action", "target", "provider"].some(field => findNodeAtLocation(submenu, [field]));
-    const collision = ids.find(id => Object.hasOwn(targetRows, id) && !(id === "mindgraph" && useExistingParent));
+    const collision = ids.find(id => Object.hasOwn(targetRows, id) && !(id === PARENT && useExistingParent));
     if (collision) throw new Error(`Menu entry ${collision} already exists in ${menu}.`);
     const afterBrace = parent.offset + 1;
-    next = original.slice(0, afterBrace) + formatBlock(targetRows, !useExistingParent) + original.slice(afterBrace);
+    next = original.slice(0, afterBrace) + formatBlock(targetRows, !useExistingParent, PARENT) + original.slice(afterBrace);
   }
   if (next === original) return install ? "Menu already installed." : "Menu already removed.";
   if (options?.dryRun) return `Would ${install ? "update" : "remove"} MindGraph entries in ${menu}.`;
