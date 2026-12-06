@@ -380,6 +380,21 @@ function inside(parent: string, child: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+/** A file changed this recently is read again by the next pass. */
+const RECENT_CHANGE_MS = 2_000;
+
+/**
+ * What to remember about a file so the next pass need not read it. A file
+ * system records times more coarsely than two writes can follow each other,
+ * so a file changed moments ago could change again, to the same size, and
+ * keep the same times. Such a file is remembered with a time no file has, and
+ * the next pass reads it.
+ */
+function cacheEntry(stat: fs.Stats, sha: string, now: number): StatCache[string] {
+  const settled = now - Math.max(stat.mtimeMs, stat.ctimeMs) > RECENT_CHANGE_MS;
+  return [stat.size, stat.mode, settled ? stat.mtimeMs : -1, stat.ctimeMs, sha];
+}
+
 export interface FolderRead {
   files: FileEntry[];
   hash: string;
@@ -390,10 +405,10 @@ export type FolderProblem = Pick<Blocked, "reason" | "file">;
 
 /**
  * List and hash one folder. A file whose size, mode and times match `cache`
- * is not read again. A link that leaves the folder, an unreadable file or a
+ * is not read again, unless it had changed moments before `cache` was made. A link that leaves the folder, an unreadable file or a
  * folder too large to walk is a problem: the folder cannot sync.
  */
-export function readFolder(dir: string, cache: StatCache = {}): FolderRead | FolderProblem {
+export function readFolder(dir: string, cache: StatCache = {}, now: number = Date.now()): FolderRead | FolderProblem {
   const files: FileEntry[] = [];
   const next: StatCache = {};
   let realRoot: string;
@@ -468,7 +483,7 @@ export function readFolder(dir: string, cache: StatCache = {}): FolderRead | Fol
           return;
         }
       }
-      next[logical] = [stat.size, stat.mode, stat.mtimeMs, stat.ctimeMs, sha];
+      next[logical] = cacheEntry(stat, sha, now);
       files.push({ path: logical, sha256: sha, size: stat.size, executable });
     }
   };
@@ -482,9 +497,14 @@ export function readFolder(dir: string, cache: StatCache = {}): FolderRead | Fol
  * named `as`. The name is given when the file has been moved somewhere it
  * carries another name, so that its hash stays the item's.
  */
-export function readItem(target: string, cache: StatCache = {}, as?: string): FolderRead | FolderProblem {
+export function readItem(
+  target: string,
+  cache: StatCache = {},
+  as?: string,
+  now: number = Date.now(),
+): FolderRead | FolderProblem {
   const stat = lstat(target);
-  if (!stat?.isFile()) return readFolder(target, cache);
+  if (!stat?.isFile()) return readFolder(target, cache, now);
   const name = as ?? path.basename(target);
   const known = cache[name];
   let sha: string;
@@ -499,7 +519,7 @@ export function readItem(target: string, cache: StatCache = {}, as?: string): Fo
   }
   const executable = process.platform !== "win32" && (stat.mode & 0o111) !== 0;
   const files: FileEntry[] = [{ path: name, sha256: sha, size: stat.size, executable }];
-  return { files, hash: bundleHash(files), cache: { [name]: [stat.size, stat.mode, stat.mtimeMs, stat.ctimeMs, sha] } };
+  return { files, hash: bundleHash(files), cache: { [name]: cacheEntry(stat, sha, now) } };
 }
 
 /** A real folder or file: not a link, and not absent. */

@@ -10,6 +10,7 @@ import {
   itemKey,
   loadRecord,
   readFolder,
+  readItem,
   releaseLock,
   runPass,
   writeRootMarkers,
@@ -926,7 +927,8 @@ describe("the lock and the folder reader", () => {
     const dir = tempDir("mindgraph-skillsync-read-");
     cleanup.push(dir);
     fs.writeFileSync(path.join(dir, "SKILL.md"), "one");
-    const first = readFolder(dir);
+    // Read as if a minute later: the file has had time to settle.
+    const first = readFolder(dir, {}, Date.now() + 60_000);
     if ("reason" in first) throw new Error("unreadable");
     const cached = { ...first.cache, "SKILL.md": [...first.cache["SKILL.md"]] as (typeof first.cache)[string] };
     cached["SKILL.md"][4] = "0".repeat(64);
@@ -935,5 +937,29 @@ describe("the lock and the folder reader", () => {
     // The cached hash was used: the file was not read again.
     expect(second.files[0].sha256).toBe("0".repeat(64));
     expect(itemKey("land")).toBe("skill//land");
+  });
+
+  it("reads again a file that had changed moments before the last read", () => {
+    // Two writes can share one recorded time, so a same-size edit right
+    // after a read would otherwise go unseen for good.
+    const dir = tempDir("mindgraph-skillsync-read-");
+    cleanup.push(dir);
+    fs.writeFileSync(path.join(dir, "SKILL.md"), "one");
+    const first = readFolder(dir);
+    if ("reason" in first) throw new Error("unreadable");
+    const cached = { ...first.cache, "SKILL.md": [...first.cache["SKILL.md"]] as (typeof first.cache)[string] };
+    cached["SKILL.md"][4] = "0".repeat(64);
+    const second = readFolder(dir, cached);
+    if ("reason" in second) throw new Error("unreadable");
+    expect(second.files[0].sha256).toBe(first.files[0].sha256);
+    // The same holds for an item that is one file.
+    const file = path.join(dir, "SKILL.md");
+    const one = readItem(file);
+    if ("reason" in one) throw new Error("unreadable");
+    const stale = { "SKILL.md": [...one.cache["SKILL.md"]] as (typeof one.cache)[string] };
+    stale["SKILL.md"][4] = "0".repeat(64);
+    const again = readItem(file, stale);
+    if ("reason" in again) throw new Error("unreadable");
+    expect(again.files[0].sha256).toBe(one.files[0].sha256);
   });
 });
