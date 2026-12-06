@@ -4,6 +4,7 @@ import type { MindGraph } from "mindgraph";
 import type { OnDecision } from "./consent.js";
 import { nodeGit } from "./consent-plan.js";
 import { renderContext, renderResumeContext } from "./render.js";
+import { skillBriefLine } from "./skill-tool.js";
 import {
   CHANGED_MARK,
   cleanTitle,
@@ -481,6 +482,8 @@ async function conversationBrief(
   args: Rec,
   agentId: string | undefined,
   budget: number,
+  /** Reads the one line naming the member's skills (hosted only). */
+  skillLine?: () => Promise<string | undefined>,
 ): Promise<{ raw: Rec; rendered: string; candidates: Rec[]; unavailable: string[] } | undefined> {
   const scopeUids = Array.from(
     new Set([
@@ -488,6 +491,11 @@ async function conversationBrief(
       ...(text(args.project_uid) ? [text(args.project_uid)!] : []),
     ]),
   );
+  // Started with the others and never waited for: the line is used only if
+  // it has answered by the time they have, give or take one turn of the
+  // event loop, so the brief is no slower with it than without.
+  const NOT_YET = Symbol("not yet");
+  const skillsRead: Promise<string | undefined> = skillLine ? skillLine().catch(() => undefined) : Promise.resolve(undefined);
   const [work, goals, decisions, preferences] = await Promise.allSettled([
     client.plan(
       defined({
@@ -558,12 +566,20 @@ async function conversationBrief(
     if (section.text) sections.push(section.text);
     candidates.push(...section.items);
   }
+  const answered = await Promise.race([
+    skillsRead,
+    new Promise<typeof NOT_YET>((resolve) => setImmediate(() => resolve(NOT_YET))),
+  ]);
+  // One line, kept whole: the rest of the brief is cut to make room for it.
+  const skills = typeof answered === "string" ? `\n\n${answered}` : "";
+  const room = Math.max(0, budget - skills.length);
   const body =
     sections.length > 0
       ? sections.join("\n\n")
       : "Nothing to orient on yet: no work in progress, active goals, open decisions or stored preferences.";
   const rendered =
-    body.length > budget ? `${body.slice(0, Math.max(0, budget - 40)).trimEnd()}\n…[brief truncated to the output budget]` : body;
+    (body.length > room ? `${body.slice(0, Math.max(0, room - 40)).trimEnd()}\n…[brief truncated to the output budget]` : body) +
+    skills;
   return {
     raw: defined({
       work: workRaw,
@@ -788,7 +804,15 @@ export async function handleMemoryTool(
   let briefUnavailable: string[] = [];
 
   if (mode === "brief") {
-    const brief = await conversationBrief(client, args, agentId, budget);
+    const brief = await conversationBrief(
+      client,
+      args,
+      agentId,
+      budget,
+      config.harness === "hosted"
+        ? () => skillBriefLine(client as unknown as MindGraph, config.orgId ?? config.baseUrl ?? "")
+        : undefined,
+    );
     if (!brief) {
       return error("The brief could not be read: every section failed. Try mode='resume' or mode='topic'.");
     }

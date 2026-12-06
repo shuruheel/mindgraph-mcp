@@ -30,6 +30,7 @@ import {
   withRepositorySpace,
 } from "./repository-space.js";
 import { handleSyncTool, SYNC_TOOL } from "./sync-tool.js";
+import { proposeSkill } from "./skill-tool.js";
 import {
   handleNavigateTool,
   NAVIGATE_TOOL,
@@ -1635,9 +1636,15 @@ export async function handleTool(
     }
     let result: ToolResult;
     switch (name) {
-      case "mindgraph_capture":
-        result = await withRepositorySpace(client, runtime, (c) => handleCapture(c, args));
+      case "mindgraph_capture": {
+        // In a chat app a skill is saved as a suggestion for the member,
+        // where their organization has personal skills. Anywhere else, and
+        // where it does not, it is a candidate for the organization as before.
+        const proposed =
+          runtime.hosted && args.action === "skill" ? await proposeSkill(client, args) : undefined;
+        result = proposed ?? (await withRepositorySpace(client, runtime, (c) => handleCapture(c, args)));
         break;
+      }
       case "mindgraph_reason":
         result = await handleReason(client, args);
         break;

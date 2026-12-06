@@ -31,6 +31,7 @@ const READ_TOOLS = new Set([
   "mindgraph_memory",
   "mindgraph_navigate",
   "mindgraph_series_query",
+  "mindgraph_skill",
   "search",
   "fetch",
   "whoami",
