@@ -33,6 +33,7 @@ import {
 import type { MemoryRuntimeConfig } from "./memory-tool.js";
 import { getPrompt, PROMPTS } from "./prompts.js";
 import { RESOURCES, RESOURCE_TEMPLATES, readGovernedResource } from "./resources.js";
+import { SKILL_TOOL, describeCaptureForSuggestions, handleSkillTool, skillsAvailable } from "./skill-tool.js";
 import { handleTool, localCodingToolRefusal, repositoryScopedAction, toolsForProfile } from "./tools.js";
 import type { ToolRuntime } from "./job-wait.js";
 import { withCallSignal } from "./call-signal.js";
@@ -120,13 +121,21 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     if (gate && !(await gate()).allowed) return { tools: toolsForProfile(wiring.profile) };
     // Static tools + per-object-type read tools generated from the active
     // ontology (never throws — empty set if the manifest endpoint is absent).
-    const generated = await getGeneratedTools(client, wiring.generatedTools);
+    // A chat app is offered the member's skills only where the organization
+    // has them: asked alongside the ontology's tools and remembered.
+    const [generated, skills] = await Promise.all([
+      getGeneratedTools(client, wiring.generatedTools),
+      hosted ? skillsAvailable(client, hosted.orgId) : Promise.resolve(false),
+    ]);
     const tools = [...toolsForProfile(wiring.profile), ...generated.tools];
     if (!hosted) return { tools };
     return {
       tools: [
-        ...tools.map((tool) => decorateHostedTool(tool, generated.byName.has(tool.name))),
+        ...tools.map((tool) =>
+          decorateHostedTool(skills ? describeCaptureForSuggestions(tool) : tool, generated.byName.has(tool.name)),
+        ),
         ...HOSTED_TOOLS.map((tool) => decorateHostedTool(tool)),
+        ...(skills ? [decorateHostedTool(SKILL_TOOL)] : []),
       ],
     };
   });
@@ -245,6 +254,7 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
       if (hosted && HOSTED_TOOL_NAMES.has(name)) {
         return handleHostedTool(name, toolArgs, client, hosted);
       }
+      if (hosted && name === SKILL_TOOL.name) return handleSkillTool(toolArgs, client);
       const callClient = wiring.longClient && isLongOperation(name, toolArgs) ? wiring.longClient : client;
       return handleTool(callClient, name, toolArgs, wiring.memory, runtime);
     });
