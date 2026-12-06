@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.39.0 (2026-12-06, `next`)
+
+Adds personal skill sync as a preview, and lets a chat app connected to MindGraph read your skills. Nothing changes for an installation that has not turned skill sync on.
+
+### Added
+
+- **Personal skill sync (preview).** The skills in `~/.claude/skills`, `~/.agents/skills` and `~/.codex/skills` are saved to your MindGraph account and placed on your other devices, where Claude Code and the tools that read `~/.agents/skills` find them. It is off until you run `mindgraph-mcp skills on`, which signs the device in through the browser, lists what it found and asks once. During the preview `skills on` also needs `MINDGRAPH_SKILL_SYNC=preview`, and MindGraph Cloud answers only for organizations that have the preview.
+  - `mindgraph-mcp skills` shows what is synced on this device; `skills sync` runs one pass now; `skills off` stops syncing here; `skills off <name>` and `skills on <name>` keep one skill off this device or bring it back.
+  - Once on, the server syncs in the background shortly after it starts and when it exits. It never waits on a sync, and a sync that fails leaves the session as it was.
+  - A skill that grants tools, or runs shell lines while it loads, waits for you to allow that version in the dashboard before it reaches another device.
+  - Nothing on a device is deleted: a skill replaced or removed elsewhere is moved to a kept copy for 30 days. A file that looks like it holds a credential, or hides characters, is not uploaded, and the command says which.
+  - Never runs with an API key, and never under `MINDGRAPH_EVAL=1`. `MINDGRAPH_SKILL_SYNC=off` turns the background sync off for one process.
+- **Agents, commands, instruction files and the plugin list.** Sync also keeps agent and command definitions (Claude Code, Codex, Gemini CLI), your user-level instruction files (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`) and the names of your enabled Claude Code plugins. `skills on` counts them with your skills before you agree, and a device turned on earlier is asked once before it sends more than skills. A new device with no instruction file is offered the saved one, and plugins are reinstalled by Claude Code itself after you agree.
+- **`mindgraph_skill` on the hosted connector.** A chat app connected to `https://mindgraph.cloud/mcp` can list your skills, load one's instructions and read its supporting files. Read-only, and offered only to an organization that has personal skills. The start-of-conversation brief gains one line naming up to twelve skills; it is left out when it is not ready with the rest, so the brief is no slower.
+
+### Changed
+
+- **Saving a skill from a chat app suggests it to you.** On the hosted connector, `mindgraph_capture` `action=skill` for an organization with personal skills becomes a suggestion in the dashboard's Skills page, and reaches your apps only after you choose Add skill. Other organizations, and the local server, are unchanged.
+
 ## 0.38.2 (2026-12-03)
 
 Lets sessions started outside a repository write again, to the signed-in organization.
