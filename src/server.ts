@@ -33,7 +33,7 @@ import {
 import type { MemoryRuntimeConfig } from "./memory-tool.js";
 import { getPrompt, PROMPTS } from "./prompts.js";
 import { RESOURCES, RESOURCE_TEMPLATES, readGovernedResource } from "./resources.js";
-import { SKILL_TOOL, handleSkillTool, skillsAvailable } from "./skill-tool.js";
+import { SKILL_TOOL, describeCaptureForSuggestions, handleSkillTool, skillsAvailable } from "./skill-tool.js";
 import { handleTool, localCodingToolRefusal, repositoryScopedAction, toolsForProfile } from "./tools.js";
 import type { ToolRuntime } from "./job-wait.js";
 import { withCallSignal } from "./call-signal.js";
@@ -131,7 +131,9 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     if (!hosted) return { tools };
     return {
       tools: [
-        ...tools.map((tool) => decorateHostedTool(tool, generated.byName.has(tool.name))),
+        ...tools.map((tool) =>
+          decorateHostedTool(skills ? describeCaptureForSuggestions(tool) : tool, generated.byName.has(tool.name)),
+        ),
         ...HOSTED_TOOLS.map((tool) => decorateHostedTool(tool)),
         ...(skills ? [decorateHostedTool(SKILL_TOOL)] : []),
       ],

@@ -244,6 +244,8 @@ export function toolMutability(
   // scope:"workspace" resolves the declared repositories and may anchor
   // their identities, so it is not a pure read.
   if (toolName === "mindgraph_memory") return detail.scope === "workspace" ? "write" : "read";
+  // Every action of the hosted skill tool reads the member's own skills.
+  if (toolName === "mindgraph_skill") return "read";
   if (toolName === "mindgraph_retrieve") return "read";
   // Every navigation move is a read (recursive-navigation D8).
   if (toolName === "mindgraph_navigate") return "read";

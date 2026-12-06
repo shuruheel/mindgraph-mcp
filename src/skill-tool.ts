@@ -18,7 +18,7 @@
  */
 
 import type { Tool } from "@modelcontextprotocol/server";
-import { MindGraphError, type MindGraph } from "mindgraph";
+import type { MindGraph } from "mindgraph";
 
 const PATH = "/personal/items";
 /** Text is returned in pages of this many bytes of UTF-8. */
@@ -27,7 +27,24 @@ const LIST_PAGE = 200;
 /** How many names the start-of-conversation brief shows. */
 export const BRIEF_SKILL_NAMES = 12;
 const AVAILABILITY_TTL_MS = 10 * 60 * 1000;
+/** How long a listing waits to learn whether skills are available. */
+const PROBE_BUDGET_MS = 3_000;
+/** How long a probe that failed or ran out of time is not repeated. */
+const PROBE_RETRY_MS = 60 * 1000;
 export const SKILLS_URL = "https://mindgraph.cloud/dashboard/skills";
+
+/** What `mindgraph_capture` says a skill becomes, and what it becomes in a
+ * chat app whose organization has personal skills. */
+const CANDIDATE_SENTENCE = "Skill capture always creates a candidate requiring admin review; it never publishes.";
+const SUGGESTION_SENTENCE =
+  "A skill is suggested to the member, who adds it in MindGraph before it reaches their apps; it never publishes on its own.";
+
+/** The capture tool as a chat app should read it where a skill becomes a
+ * suggestion. Any other tool is returned as it is. */
+export function describeCaptureForSuggestions<T extends { name: string; description?: string }>(tool: T): T {
+  if (tool.name !== "mindgraph_capture" || !tool.description?.includes(CANDIDATE_SENTENCE)) return tool;
+  return { ...tool, description: tool.description.replace(CANDIDATE_SENTENCE, SUGGESTION_SENTENCE) };
+}
 
 type Rec = Record<string, unknown>;
 
@@ -89,10 +106,15 @@ export async function personalCall(client: MindGraph, body: Rec): Promise<Rec> {
   return response && typeof response === "object" && !Array.isArray(response) ? (response as Rec) : {};
 }
 
+/** An HTTP refusal, read by its shape and not by its class: the host may
+ * build the client from its own copy of the SDK, whose error class is not
+ * this module's. */
 function refusal(e: unknown): { status: number; code: string } | undefined {
-  if (!(e instanceof MindGraphError)) return undefined;
-  const body = e.body && typeof e.body === "object" && !Array.isArray(e.body) ? (e.body as Rec) : {};
-  return { status: e.status, code: str(body.code) || str(e.code) };
+  if (!(e instanceof Error)) return undefined;
+  const error = e as Error & { status?: unknown; body?: unknown; code?: unknown };
+  if (typeof error.status !== "number") return undefined;
+  const body = error.body && typeof error.body === "object" && !Array.isArray(error.body) ? (error.body as Rec) : {};
+  return { status: error.status, code: str(body.code) || str(error.code) };
 }
 
 /** Refusals that mean "skills are not for this caller here", as opposed to a
@@ -106,32 +128,52 @@ export function skillsUnavailable(e: unknown): boolean {
 
 // ── Whether to offer the tool ─────────────────────────────────────────
 
-const availability = new Map<string, { available: boolean; at: number }>();
+/** What is known about one organization: a fact about the organization,
+ * never anything about a member. */
+const availability = new Map<string, { available: boolean; until: number }>();
 
 /** Forget what was learned about every organization (tests). */
 export function resetSkillAvailability(): void {
   availability.clear();
 }
 
-function remember(key: string, available: boolean, now: number): void {
-  availability.set(key, { available, at: now });
+function remember(key: string, available: boolean, now: number, ttl = AVAILABILITY_TTL_MS): void {
+  availability.set(key, { available, until: now + ttl });
+}
+
+/** Whether a refusal says the organization itself has no skills here. A
+ * refusal about one caller (`no_member`, `not_allowed`) is not remembered
+ * for the organization. */
+function organizationHasNone(e: unknown): boolean {
+  const refused = refusal(e);
+  if (!refused) return false;
+  return (refused.status === 403 && refused.code === "not_available") || (refused.status === 404 && refused.code === "");
+}
+
+function withinBudget<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("skills probe ran out of time")), ms);
+    timer.unref?.();
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 /**
  * Whether skills are available to this organization: asked once, then
- * remembered for ten minutes. A request that fails for another reason is not
- * remembered and counts as "no" this once, so a listing never waits on a
- * retry.
+ * remembered for ten minutes. The question has three seconds; one that
+ * fails or runs out of time counts as "no" and is not asked again for a
+ * minute, so listing tools never waits on a slow endpoint twice.
  */
 export async function skillsAvailable(client: MindGraph, key: string, now = Date.now()): Promise<boolean> {
   const known = availability.get(key);
-  if (known && now - known.at < AVAILABILITY_TTL_MS) return known.available;
+  if (known && now < known.until) return known.available;
   try {
-    await personalCall(client, { action: "list", limit: 1 });
+    await withinBudget(personalCall(client, { action: "list", limit: 1 }), PROBE_BUDGET_MS);
     remember(key, true, now);
     return true;
   } catch (e) {
-    if (skillsUnavailable(e)) remember(key, false, now);
+    remember(key, false, now, organizationHasNone(e) ? AVAILABILITY_TTL_MS : PROBE_RETRY_MS);
     return false;
   }
 }
@@ -234,23 +276,30 @@ export async function handleSkillTool(args: Rec, client: MindGraph): Promise<Too
 
 // ── The brief's one line ──────────────────────────────────────────────
 
-/** A name that can sit in a line of names without breaking it. */
-const LISTABLE = /^[\p{L}\p{N}][\p{L}\p{N} ._@+-]{0,63}$/u;
+/** A name that can sit in a line of names and say nothing else: the shape a
+ * skill name has by convention, with no spaces to make a sentence of. */
+const LISTABLE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 /**
  * The line the start-of-conversation brief carries: up to twelve skill
  * names, newest first, and how to see the rest. Undefined when the member
  * has no skills or they could not be read.
  */
-export async function skillBriefLine(client: MindGraph, key: string, now = Date.now()): Promise<string | undefined> {
+export async function skillBriefLine(
+  client: MindGraph,
+  key: string,
+  /** The most characters the line may take; names are dropped to fit. */
+  maxChars = Number.POSITIVE_INFINITY,
+  now = Date.now(),
+): Promise<string | undefined> {
   const known = availability.get(key);
-  if (known && !known.available && now - known.at < AVAILABILITY_TTL_MS) return undefined;
+  if (known && !known.available && now < known.until) return undefined;
   let answer: Rec;
   try {
     answer = await personalCall(client, { action: "list", limit: BRIEF_SKILL_NAMES });
     remember(key, true, now);
   } catch (e) {
-    if (skillsUnavailable(e)) remember(key, false, now);
+    if (organizationHasNone(e)) remember(key, false, now);
     return undefined;
   }
   const items = Array.isArray(answer.items) ? (answer.items as Rec[]) : [];
@@ -258,16 +307,26 @@ export async function skillBriefLine(client: MindGraph, key: string, now = Date.
     .map((item) => str(item.name))
     .filter((name) => LISTABLE.test(name))
     .slice(0, BRIEF_SKILL_NAMES);
-  if (names.length === 0) return undefined;
   const total = typeof answer.total === "number" ? answer.total : names.length;
-  const more = total - names.length;
-  return (
-    `Skills (mindgraph_skill action=load): ${names.join(", ")}` +
-    (more > 0 ? `. ${more} more: mindgraph_skill list` : "")
-  );
+  const line = (shown: string[]): string => {
+    const more = total - shown.length;
+    return (
+      `Skills (mindgraph_skill action=load): ${shown.join(", ")}` + (more > 0 ? `. ${more} more: mindgraph_skill list` : "")
+    );
+  };
+  while (names.length > 0 && line(names).length > maxChars) names.pop();
+  return names.length > 0 ? line(names) : undefined;
 }
 
 // ── Saving a skill from a chat ────────────────────────────────────────
+
+/** Whether a fenced block is settings: every line a `key: value`, a list
+ * item or an indented continuation. Prose between two rules is not. */
+export function looksLikeSettings(block: string): boolean {
+  const lines = block.split(/\r?\n/).filter((line) => line.trim() !== "");
+  if (lines.length === 0) return true;
+  return lines.every((line) => /^[A-Za-z][\w-]*:(\s|$)/.test(line) || /^\s+\S/.test(line) || /^- /.test(line) || line.startsWith("#"));
+}
 
 /**
  * Save a skill written in a chat as a suggestion for the member. It becomes
@@ -282,14 +341,19 @@ export async function proposeSkill(client: MindGraph, args: Rec): Promise<ToolRe
   const description = str(args.description).trim();
   const content = typeof args.content === "string" ? args.content : "";
   if (!name || !description || content.trim() === "") return undefined;
-  // The server writes the frontmatter itself: only the instructions are sent.
-  const { body } = splitFrontmatter(content);
+  // The server writes the frontmatter itself: only the instructions are
+  // sent. A block is taken off only when it reads as settings; text that
+  // merely opens with a `---` rule goes as it is, and the server says why if
+  // it cannot take it.
+  const split = splitFrontmatter(content);
+  const body = looksLikeSettings(split.frontmatter) ? split.body : content;
   try {
     const saved = await personalCall(client, { action: "propose", name, description, content: body });
     return twin({
       saved_as: "suggestion",
       name: str(saved.name) || name,
-      message: `Saved as a suggested skill. It becomes a skill when the member adds it: ${SKILLS_URL}`,
+      // The model often quotes this to the member: it uses the dashboard's words.
+      message: `Suggested to the member. It reaches their apps only after they choose Add skill in Skills: ${SKILLS_URL}`,
     });
   } catch (e) {
     if (skillsUnavailable(e)) return undefined;

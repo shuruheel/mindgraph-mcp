@@ -482,8 +482,9 @@ async function conversationBrief(
   args: Rec,
   agentId: string | undefined,
   budget: number,
-  /** Reads the one line naming the member's skills (hosted only). */
-  skillLine?: () => Promise<string | undefined>,
+  /** Reads the one line naming the member's skills (hosted only), in at
+   * most this many characters. */
+  skillLine?: (maxChars: number) => Promise<string | undefined>,
 ): Promise<{ raw: Rec; rendered: string; candidates: Rec[]; unavailable: string[] } | undefined> {
   const scopeUids = Array.from(
     new Set([
@@ -495,7 +496,10 @@ async function conversationBrief(
   // it has answered by the time they have, give or take one turn of the
   // event loop, so the brief is no slower with it than without.
   const NOT_YET = Symbol("not yet");
-  const skillsRead: Promise<string | undefined> = skillLine ? skillLine().catch(() => undefined) : Promise.resolve(undefined);
+  // The line may take at most half the budget; the rest belongs to the brief.
+  const skillsRead: Promise<string | undefined> = skillLine
+    ? skillLine(Math.floor(budget / 2)).catch(() => undefined)
+    : Promise.resolve(undefined);
   const [work, goals, decisions, preferences] = await Promise.allSettled([
     client.plan(
       defined({
@@ -810,7 +814,7 @@ export async function handleMemoryTool(
       agentId,
       budget,
       config.harness === "hosted"
-        ? () => skillBriefLine(client as unknown as MindGraph, config.orgId ?? config.baseUrl ?? "")
+        ? (maxChars) => skillBriefLine(client as unknown as MindGraph, config.orgId ?? config.baseUrl ?? "", maxChars)
         : undefined,
     );
     if (!brief) {
