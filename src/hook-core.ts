@@ -20,6 +20,13 @@ import { conflictState } from "./error-detail.js";
 import { evalMode } from "./eval-guard.js";
 import { mindgraphRuntimeDir, stableAgentId, type CuratorMode } from "./hook-env.js";
 import {
+  appendCuratorReceipts,
+  curatorReceiptTurnId,
+  safeErrorCode,
+  type CuratorReceipt,
+  type CuratorReceiptFailure,
+} from "./curator-receipts.js";
+import {
   buildCaptureRequest,
   buildCuratorTurnRequests,
   promptRecallQuery,
@@ -1916,6 +1923,24 @@ const DEFAULT_CURATOR_TIMEOUT_MS = 3_000;
 const STOP_CURATOR_TIMEOUT_MS = 2_500;
 const STOP_CURATOR_MAX_TURNS = 2;
 
+interface CuratorSendOutcome {
+  latencyMs: number;
+  httpStatus: number | null;
+  parsedOk: boolean;
+  accepted: number;
+  refused: number;
+  shadowRoute: boolean;
+  failure: CuratorReceiptFailure | null;
+  errorCode: string | null;
+}
+
+/** HTTP status of a failed request (the SDK's `MindGraphError.status`), or
+ * null for a timeout or network failure. */
+function httpStatusOf(err: unknown): number | null {
+  const status = (err as { status?: unknown })?.status;
+  return typeof status === "number" && status >= 100 && status <= 599 ? status : null;
+}
+
 function curatorPosterOf(
   client: HookClient,
 ): ((body: Record<string, unknown>) => Promise<unknown>) | undefined {
@@ -1935,7 +1960,10 @@ function curatorPosterOf(
  * or "live" -> dry_run=false). Project settings may only disable it
  * (`MINDGRAPH_HOOK_CURATOR=off`). Enforces a total dispatch deadline and
  * commits byte offsets per succeeded turn so retries never double-bill shadow
- * turns or stall on tool-only transcript appends. */
+ * turns or stall on tool-only transcript appends. Shadow requests carry
+ * `shadow_only: true`, skip the write-rate throttle, treat a 403 refusal as a
+ * recorded outcome rather than a retryable error, and append one content-free
+ * receipt per evaluated turn (`curator-receipts.ts`). */
 async function curateTurns(
   input: HookInput,
   client: HookClient,
@@ -1954,6 +1982,10 @@ async function curateTurns(
   const postCurator = curatorPosterOf(client);
   if (!postCurator) return;
 
+  const shadow = mode === "shadow";
+  // Resolved outside the try below so a refused home stops the hook instead
+  // of being swallowed as a fail-open curator error.
+  const receiptDir = shadow ? runtimeDir(options) : undefined;
   const isStop = input.hook_event_name === "Stop";
   const totalBudgetMs =
     options.curatorTimeoutMs ?? (isStop ? STOP_CURATOR_TIMEOUT_MS : DEFAULT_CURATOR_TIMEOUT_MS);
@@ -1978,7 +2010,8 @@ async function curateTurns(
       {
         spaceUid,
         sessionUid: ledger.sessionUid,
-        dryRun: mode === "shadow",
+        dryRun: shadow,
+        shadow,
         startSeq: ledger.curatorTurnSeq ?? 0,
         prevTurn: ledger.curatorLastTurn,
         throttleState: {
@@ -2006,6 +2039,7 @@ async function curateTurns(
     let errors = 0;
     let lastSucceeded: (typeof prepared.requests)[number] | undefined;
     let abortedEarly = false;
+    const outcomes = new Map<number, CuratorSendOutcome>();
 
     for (const req of prepared.requests) {
       const remainingMs = deadlineAt - Date.now();
@@ -2013,16 +2047,63 @@ async function curateTurns(
         abortedEarly = true;
         break;
       }
+      const startedAt = Date.now();
       try {
         const res = await withDeadline(postCurator(req.body), remainingMs);
         sent += 1;
         lastSucceeded = req;
         const obj = object(res);
-        if (Array.isArray(obj?.accepted_ops)) accepted += obj.accepted_ops.length;
-        if (Array.isArray(obj?.refused_ops)) refused += obj.refused_ops.length;
+        const parsedOk = Array.isArray(obj?.accepted_ops) && Array.isArray(obj?.refused_ops);
+        const acceptedHere = Array.isArray(obj?.accepted_ops) ? obj.accepted_ops.length : 0;
+        const refusedHere = Array.isArray(obj?.refused_ops) ? obj.refused_ops.length : 0;
+        accepted += acceptedHere;
+        refused += refusedHere;
+        outcomes.set(req.seq, {
+          latencyMs: Date.now() - startedAt,
+          httpStatus: 200,
+          parsedOk,
+          accepted: acceptedHere,
+          refused: refusedHere,
+          shadowRoute: obj?.shadow_route === true,
+          failure: parsedOk ? null : "invalid_response",
+          errorCode: null,
+        });
       } catch (err) {
+        const status = httpStatusOf(err);
+        if (shadow && status === 403) {
+          // The server refuses shadow requests from organizations it does not
+          // serve in shadow, before any model call. That is a normal outcome:
+          // record it and move on, never retry the turn.
+          lastSucceeded = req;
+          outcomes.set(req.seq, {
+            latencyMs: Date.now() - startedAt,
+            httpStatus: status,
+            parsedOk: false,
+            accepted: 0,
+            refused: 0,
+            shadowRoute: false,
+            failure: "rejected",
+            errorCode: safeErrorCode((err as { code?: unknown })?.code),
+          });
+          continue;
+        }
         errors += 1;
         abortedEarly = true;
+        outcomes.set(req.seq, {
+          latencyMs: Date.now() - startedAt,
+          httpStatus: status,
+          parsedOk: false,
+          accepted: 0,
+          refused: 0,
+          shadowRoute: false,
+          failure:
+            status !== null
+              ? "http_error"
+              : (err as Error)?.message === "deadline"
+                ? "timeout"
+                : "network",
+          errorCode: safeErrorCode((err as { code?: unknown })?.code),
+        });
         recordFailOpen(
           input.session_id,
           input.hook_event_name,
@@ -2031,6 +2112,39 @@ async function curateTurns(
         );
         break;
       }
+    }
+
+    if (receiptDir) {
+      // Turns at or before the committed offset get a receipt (skips and
+      // sends alike), plus the failed attempt; turns that will be evaluated
+      // again at the next boundary get none, so no turn is receipted twice
+      // unless its send is retried.
+      const committedOffset = !abortedEarly
+        ? prepared.nextOffset
+        : (lastSucceeded?.endOffset ?? prevOffset);
+      const ts = new Date(options.now ? options.now() : Date.now()).toISOString();
+      const receipts: CuratorReceipt[] = [];
+      for (const d of prepared.decisions) {
+        const outcome = outcomes.get(d.seq);
+        if (d.skipReason === null && !outcome) continue;
+        if (d.skipReason !== null && d.endOffset > committedOffset) continue;
+        receipts.push({
+          v: 1,
+          ts,
+          event: input.hook_event_name,
+          turn_id: curatorReceiptTurnId(d.idempotencyKey),
+          skip_reason: d.skipReason,
+          latency_ms: outcome?.latencyMs ?? null,
+          http_status: outcome?.httpStatus ?? null,
+          parsed_ok: outcome?.parsedOk ?? null,
+          accepted_ops: outcome?.accepted ?? null,
+          refused_ops: outcome?.refused ?? null,
+          shadow_route: outcome?.shadowRoute ?? null,
+          failure: outcome?.failure ?? null,
+          error_code: outcome?.errorCode ?? null,
+        });
+      }
+      appendCuratorReceipts(receiptDir, receipts);
     }
 
     withLedger(input.session_id, options, (current) => {

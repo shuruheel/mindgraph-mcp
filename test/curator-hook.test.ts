@@ -17,6 +17,13 @@ import {
   pairTranscriptTurns,
   shouldCurateTurn,
 } from "../src/hook-memory.js";
+import {
+  appendCuratorReceipts,
+  CURATOR_RECEIPT_MAX_BYTES,
+  curatorReceiptPath,
+  CURATOR_RECEIPT_ROTATED_FILE,
+  type CuratorReceipt,
+} from "../src/curator-receipts.js";
 
 function tmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "mg-curator-hook-"));
@@ -457,5 +464,304 @@ describe("curator per-turn clip keeps head and tail", () => {
     expect(pair?.user.endsWith("</task-notification>")).toBe(true);
     expect(pair?.user).toContain("Deferred: re-run the sweep");
     expect(pair?.user).toContain(MARKER);
+  });
+});
+
+describe("curator shadow mode: request shape, throttle and receipts", () => {
+  let dir: string;
+  let origEnv: string | undefined;
+  const onConsent = (dirPath: string) => ({
+    state: "on" as const,
+    root: dirPath,
+    space_uid: "space-shadow-1",
+    inRepository: true,
+    storeAcknowledged: true,
+  });
+
+  beforeEach(() => {
+    dir = tmpDir();
+    origEnv = process.env.MINDGRAPH_HOOK_CURATOR;
+    delete process.env.MINDGRAPH_HOOK_CURATOR;
+  });
+
+  afterEach(() => {
+    if (origEnv === undefined) delete process.env.MINDGRAPH_HOOK_CURATOR;
+    else process.env.MINDGRAPH_HOOK_CURATOR = origEnv;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function routineTranscript(file: string, turns: number, marker = "routine"): void {
+    const lines: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < turns; i++) {
+      lines.push({ type: "user", message: { content: `Check ${marker} output in file_${i}.rs line ${i + 10}` } });
+      lines.push({ type: "assistant", message: { content: `Ran ${marker} check ${i}.` } });
+    }
+    writeTranscript(file, lines);
+  }
+
+  function readReceipts(runtimeDir: string): CuratorReceipt[] {
+    return fs
+      .readFileSync(curatorReceiptPath(runtimeDir), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as CuratorReceipt);
+  }
+
+  it("shadow bodies carry shadow_only and dry_run and no prompt_version; live bodies are unchanged", () => {
+    const transcript = path.join(dir, "t.jsonl");
+    routineTranscript(transcript, 1);
+
+    const shadow = buildCuratorTurnRequests(transcript, "s-shape", 0, {
+      spaceUid: "space-1",
+      dryRun: false,
+      shadow: true,
+      nowIso: "2026-12-07T06:00:00Z",
+    });
+    const shadowBody = shadow.requests[0].body;
+    expect(shadowBody.shadow_only).toBe(true);
+    expect(shadowBody.dry_run).toBe(true);
+    expect("prompt_version" in shadowBody).toBe(false);
+
+    const live = buildCuratorTurnRequests(transcript, "s-shape", 0, {
+      spaceUid: "space-1",
+      dryRun: false,
+      nowIso: "2026-12-07T06:00:00Z",
+    });
+    const liveBody = live.requests[0].body;
+    expect(liveBody.prompt_version).toBe("v3");
+    expect(liveBody.dry_run).toBe(false);
+    expect("shadow_only" in liveBody).toBe(false);
+    expect(Object.keys(liveBody).sort()).toEqual(
+      ["dry_run", "idempotency_key", "occurred_at", "prompt_version", "session_uid", "space_uid", "turn"].sort(),
+    );
+  });
+
+  it("turns the write-rate throttle off in shadow and keeps it in live", () => {
+    const routine = { user: "Check compiler output in file_3.rs line 13", assistant: "Ran check." };
+    const dense = { turnsEvaluated: 20, acceptedOps: 20 };
+    expect(shouldCurateTurn(routine, dense).reason).toBe("write_rate_throttle");
+    expect(shouldCurateTurn(routine, dense, { throttle: false })).toEqual({ send: true, reason: "eligible" });
+    // The acknowledgement skip stays in both modes for now.
+    expect(shouldCurateTurn({ user: "ok", assistant: "" }, dense, { throttle: false }).reason).toBe("trivial_ack");
+
+    const transcript = path.join(dir, "dense.jsonl");
+    routineTranscript(transcript, 3);
+    const opts = { spaceUid: "space-1", throttleState: dense, maxTurnsPerDispatch: 10 };
+    const live = buildCuratorTurnRequests(transcript, "s-dense", 0, { ...opts, dryRun: false });
+    expect(live.requests).toHaveLength(0);
+    expect(live.decisions.map((d) => d.skipReason)).toEqual([
+      "write_rate_throttle",
+      "write_rate_throttle",
+      "write_rate_throttle",
+    ]);
+    const shadow = buildCuratorTurnRequests(transcript, "s-dense", 0, { ...opts, dryRun: true, shadow: true });
+    expect(shadow.requests).toHaveLength(3);
+    expect(shadow.decisions.map((d) => d.skipReason)).toEqual([null, null, null]);
+  });
+
+  it("writes one 0600 receipt per evaluated shadow turn with no transcript text", async () => {
+    const MARKER = "zq7MARKERxv9";
+    const transcript = path.join(dir, "sess.jsonl");
+    const runtimeDir = path.join(dir, "runtime");
+    writeTranscript(transcript, [
+      { type: "user", message: { content: `Look at ${MARKER} in the parser` } },
+      { type: "assistant", message: { content: `Found ${MARKER} in parse.ts.` } },
+      { type: "user", message: { content: "ok" } },
+      { type: "assistant", message: { content: `Continuing with ${MARKER}.` } },
+      { type: "user", message: { content: `We decided to rename ${MARKER} everywhere.` } },
+      { type: "assistant", message: { content: `Renamed ${MARKER}.` } },
+    ]);
+    const client = mockClient({
+      curatorTurn: vi.fn(async () => ({
+        turn_id: "turn-1",
+        dry_run: true,
+        shadow_route: true,
+        accepted_ops: [{ op: "remember", kind: "decision", text: `Rename ${MARKER}` }],
+        refused_ops: [{ index: 1, reason: "duplicate", detail: `${MARKER} already stored` }],
+      })),
+    });
+    await runClaudeHook(
+      { session_id: "s-receipt", cwd: dir, hook_event_name: "PreCompact", transcript_path: transcript },
+      client,
+      { runtimeDir, consent: onConsent(dir), curatorMode: "shadow" },
+    );
+    expect(client.curatorTurn).toHaveBeenCalledTimes(2);
+    for (const call of (client.curatorTurn as ReturnType<typeof vi.fn>).mock.calls) {
+      expect(call[0].shadow_only).toBe(true);
+      expect(call[0].dry_run).toBe(true);
+      expect("prompt_version" in call[0]).toBe(false);
+    }
+
+    const file = curatorReceiptPath(runtimeDir);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    const raw = fs.readFileSync(file, "utf8");
+    expect(raw).not.toContain(MARKER);
+    expect(raw).not.toContain("parser");
+    expect(raw).not.toContain("Rename");
+    expect(raw).not.toContain("already stored");
+    const receipts = readReceipts(runtimeDir);
+    expect(receipts).toHaveLength(3);
+    expect(receipts.map((r) => r.skip_reason)).toEqual([null, "trivial_ack", null]);
+    for (const r of receipts) {
+      expect(r.turn_id).toMatch(/^[0-9a-f]{32}$/);
+      expect(r.event).toBe("PreCompact");
+      expect(Object.keys(r).sort()).toEqual(
+        [
+          "accepted_ops",
+          "error_code",
+          "event",
+          "failure",
+          "http_status",
+          "latency_ms",
+          "parsed_ok",
+          "refused_ops",
+          "shadow_route",
+          "skip_reason",
+          "ts",
+          "turn_id",
+          "v",
+        ].sort(),
+      );
+    }
+    expect(new Set(receipts.map((r) => r.turn_id)).size).toBe(3);
+    const sent = receipts[0];
+    expect(sent).toMatchObject({
+      http_status: 200,
+      parsed_ok: true,
+      accepted_ops: 1,
+      refused_ops: 1,
+      shadow_route: true,
+      failure: null,
+      error_code: null,
+    });
+    expect(typeof sent.latency_ms).toBe("number");
+    expect(receipts[1]).toMatchObject({
+      latency_ms: null,
+      http_status: null,
+      parsed_ok: null,
+      accepted_ops: null,
+      shadow_route: null,
+      failure: null,
+    });
+  });
+
+  it("writes no receipts in live mode", async () => {
+    const transcript = path.join(dir, "live.jsonl");
+    const runtimeDir = path.join(dir, "runtime");
+    routineTranscript(transcript, 1);
+    const client = mockClient();
+    await runClaudeHook(
+      { session_id: "s-live", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+      client,
+      { runtimeDir, consent: onConsent(dir), curatorMode: "live" },
+    );
+    expect(client.curatorTurn).toHaveBeenCalledTimes(1);
+    expect((client.curatorTurn as ReturnType<typeof vi.fn>).mock.calls[0][0].prompt_version).toBe("v3");
+    expect(fs.existsSync(curatorReceiptPath(runtimeDir))).toBe(false);
+  });
+
+  it("records a 403 shadow refusal as a normal outcome and does not resend the turn", async () => {
+    const transcript = path.join(dir, "refused.jsonl");
+    const runtimeDir = path.join(dir, "runtime");
+    routineTranscript(transcript, 2);
+    const refusal = Object.assign(new Error("shadow route not enabled for this organization"), {
+      status: 403,
+      code: "curator_shadow_not_allowed",
+    });
+    const client = mockClient({ curatorTurn: vi.fn(async () => Promise.reject(refusal)) });
+    const run = () =>
+      runClaudeHook(
+        { session_id: "s-refused", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+        client,
+        { runtimeDir, consent: onConsent(dir), curatorMode: "shadow" },
+      );
+    await run();
+    expect(client.curatorTurn).toHaveBeenCalledTimes(2);
+    await run();
+    expect(client.curatorTurn).toHaveBeenCalledTimes(2);
+    const receipts = readReceipts(runtimeDir);
+    expect(receipts).toHaveLength(2);
+    for (const r of receipts) {
+      expect(r).toMatchObject({
+        skip_reason: null,
+        http_status: 403,
+        parsed_ok: false,
+        failure: "rejected",
+        error_code: "curator_shadow_not_allowed",
+        shadow_route: false,
+      });
+    }
+    expect(fs.readFileSync(curatorReceiptPath(runtimeDir), "utf8")).not.toContain("organization");
+  });
+
+  it("records a timeout as a failure and keeps the turn for retry", async () => {
+    const transcript = path.join(dir, "slow.jsonl");
+    const runtimeDir = path.join(dir, "runtime");
+    routineTranscript(transcript, 1);
+    const client = mockClient({
+      curatorTurn: vi.fn(
+        () => new Promise((resolve) => setTimeout(() => resolve({ accepted_ops: [], refused_ops: [] }), 300)),
+      ),
+    });
+    await runClaudeHook(
+      { session_id: "s-slow", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+      client,
+      { runtimeDir, consent: onConsent(dir), curatorMode: "shadow", curatorTimeoutMs: 80 },
+    );
+    const receipts = readReceipts(runtimeDir);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({ failure: "timeout", http_status: null, parsed_ok: false });
+  });
+
+  it("records dispatch-capped turns as skipped", async () => {
+    const transcript = path.join(dir, "burst.jsonl");
+    const runtimeDir = path.join(dir, "runtime");
+    routineTranscript(transcript, 3);
+    const client = mockClient({
+      curatorTurn: vi.fn(async () => ({ accepted_ops: [], refused_ops: [], shadow_route: true })),
+    });
+    await runClaudeHook(
+      { session_id: "s-cap", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+      client,
+      { runtimeDir, consent: onConsent(dir), curatorMode: "shadow" },
+    );
+    // Stop sends at most two turns; the oldest is recorded as dispatch_cap.
+    expect(client.curatorTurn).toHaveBeenCalledTimes(2);
+    expect(readReceipts(runtimeDir).map((r) => r.skip_reason)).toEqual(["dispatch_cap", null, null]);
+  });
+
+  it("rotates the receipt file before it passes the cap and keeps one previous generation", () => {
+    expect(CURATOR_RECEIPT_MAX_BYTES).toBe(2 * 1024 * 1024);
+    const runtimeDir = path.join(dir, "runtime");
+    const receipt: CuratorReceipt = {
+      v: 1,
+      ts: "2026-12-07T06:00:00.000Z",
+      event: "Stop",
+      turn_id: "0".repeat(32),
+      skip_reason: null,
+      latency_ms: 12,
+      http_status: 200,
+      parsed_ok: true,
+      accepted_ops: 1,
+      refused_ops: 0,
+      shadow_route: true,
+      failure: null,
+      error_code: null,
+    };
+    const lineBytes = Buffer.byteLength(`${JSON.stringify(receipt)}\n`);
+    const maxBytes = lineBytes * 10 + 5;
+    for (let i = 0; i < 35; i++) appendCuratorReceipts(runtimeDir, [receipt], { maxBytes });
+    const current = curatorReceiptPath(runtimeDir);
+    const rotated = path.join(runtimeDir, CURATOR_RECEIPT_ROTATED_FILE);
+    expect(fs.statSync(current).size).toBeLessThanOrEqual(maxBytes);
+    expect(fs.statSync(rotated).size).toBeLessThanOrEqual(maxBytes);
+    expect(fs.statSync(current).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(rotated).mode & 0o777).toBe(0o600);
+    // 35 lines at 10 per file: two rotations kept only the newest generation.
+    expect(fs.readFileSync(current, "utf8").split("\n").filter(Boolean)).toHaveLength(5);
+    expect(fs.readFileSync(rotated, "utf8").split("\n").filter(Boolean)).toHaveLength(10);
+    expect(fs.readdirSync(runtimeDir).sort()).toEqual(
+      [CURATOR_RECEIPT_ROTATED_FILE, path.basename(current)].sort(),
+    );
   });
 });

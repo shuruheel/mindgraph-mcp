@@ -416,14 +416,25 @@ export function hasDurableIntentSignal(pair: CuratorTurnPair): boolean {
   return DURABLE_INTENT_SIGNAL.test(pair.user);
 }
 
+/** Why an evaluated turn was not sent to `POST /curator/turn`. */
+export type CuratorSkipReason = "trivial_ack" | "write_rate_throttle" | "dispatch_cap";
+
 /** Decide whether a coding-session turn should be sent to `POST /curator/turn`.
  * Always skips empty turns and trivial acknowledgements, always admits turns
  * with explicit durable/update/retraction user cues, and throttles routine
  * engineering turns once session write rate reaches `CURATOR_TARGET_WRITE_RATE`
- * (keeping coding-session writes <= 60/100 turns). */
+ * (keeping coding-session writes <= 60/100 turns). `throttle: false` (shadow
+ * mode) turns the write-rate throttle off so every eligible turn is sent.
+ *
+ * TODO(curator shadow plan, S3c): replace the blanket acknowledgement skip
+ * with the deterministic acceptance rule (an affirmative acknowledgement whose
+ * previous turn in the same transcript ends with a proposal is admitted; flow
+ * words like "continue" are not), mirrored byte for byte in the curator's
+ * dataset code. Until then shadow skips acknowledgements exactly as live does. */
 export function shouldCurateTurn(
   pair: CuratorTurnPair,
   state: CuratorThrottleState,
+  opts: { throttle?: boolean } = {},
 ): { send: boolean; reason: "trivial_ack" | "durable_signal" | "write_rate_throttle" | "eligible" } {
   if (isTrivialCodingAck(pair.user)) {
     return { send: false, reason: "trivial_ack" };
@@ -432,6 +443,7 @@ export function shouldCurateTurn(
     return { send: true, reason: "durable_signal" };
   }
   if (
+    opts.throttle !== false &&
     state.turnsEvaluated >= CURATOR_THROTTLE_WARMUP_TURNS &&
     state.acceptedOps / Math.max(1, state.turnsEvaluated) >= CURATOR_TARGET_WRITE_RATE
   ) {
@@ -451,6 +463,15 @@ export interface PreparedCuratorTurns {
     evaluatedThrough: number;
     /** Number of throttled/skipped turns covered up through `endOffset`. */
     throttledThrough: number;
+  }>;
+  /** One entry per evaluated turn, in transcript order: its sequence number,
+   * idempotency key, end offset and why it was not sent (`null` when it is
+   * in `requests`). Carries no turn text; shadow receipts are built from it. */
+  decisions: Array<{
+    seq: number;
+    idempotencyKey: string;
+    endOffset: number;
+    skipReason: CuratorSkipReason | null;
   }>;
   nextOffset: number;
   evaluated: number;
@@ -537,7 +558,12 @@ function pairOffsetTranscriptTurns(
 /** Build bounded `POST /curator/turn` payloads from transcript bytes appended
  * since `offset`, applying secret redaction, coding-session write throttling,
  * fail-closed space scoping (`spaceUid` required), and shadow (`dry_run: true`)
- * vs live (`dry_run: false`) mode. */
+ * vs live (`dry_run: false`) mode.
+ *
+ * `shadow: true` marks a shadow-mode request: the body carries
+ * `shadow_only: true` with `dry_run: true` (whatever `dryRun` says), omits
+ * `prompt_version` (the server's shadow seat pins its own), and the
+ * write-rate throttle is off so every eligible turn is sent. */
 export function buildCuratorTurnRequests(
   transcriptPath: string,
   sessionId: string,
@@ -546,6 +572,7 @@ export function buildCuratorTurnRequests(
     spaceUid: string;
     sessionUid?: string;
     dryRun: boolean;
+    shadow?: boolean;
     promptVersion?: string;
     startSeq?: number;
     prevTurn?: CuratorTurnPair;
@@ -563,6 +590,8 @@ export function buildCuratorTurnRequests(
   const maxTurns = opts.maxTurnsPerDispatch ?? CURATOR_DEFAULT_MAX_TURNS_PER_DISPATCH;
   const startSeq = opts.startSeq ?? 0;
   const nowIso = opts.nowIso ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const shadow = opts.shadow === true;
+  const dryRun = shadow || opts.dryRun;
   const promptVersion = opts.promptVersion ?? "v3";
   const throttle = {
     turnsEvaluated: opts.throttleState?.turnsEvaluated ?? 0,
@@ -574,26 +603,36 @@ export function buildCuratorTurnRequests(
   let evaluated = 0;
   let throttled = 0;
   const requests: PreparedCuratorTurns["requests"] = [];
+  const decisions: PreparedCuratorTurns["decisions"] = [];
 
   for (const { pair, endOffset } of offsetPairs) {
-    const verdict = shouldCurateTurn(pair, throttle);
+    const verdict = shouldCurateTurn(pair, throttle, { throttle: !shadow });
     throttle.turnsEvaluated += 1;
     evaluated += 1;
     seq += 1;
+    const idempotencyKey = `mcp-curator:${sessionId}:${seq}`;
     if (!verdict.send) {
       throttled += 1;
+      decisions.push({
+        seq,
+        idempotencyKey,
+        endOffset,
+        skipReason: verdict.reason === "trivial_ack" ? "trivial_ack" : "write_rate_throttle",
+      });
       prev = pair;
       continue;
     }
+    decisions.push({ seq, idempotencyKey, endOffset, skipReason: null });
     const body: Record<string, unknown> = {
       space_uid: spaceUid,
       session_uid: opts.sessionUid || `claude-code:${sessionId}`,
-      idempotency_key: `mcp-curator:${sessionId}:${seq}`,
+      idempotency_key: idempotencyKey,
       occurred_at: nowIso,
       ...(prev ? { prev_turn: { user: prev.user, assistant: prev.assistant, occurred_at: nowIso } } : {}),
       turn: { user: pair.user, assistant: pair.assistant },
-      prompt_version: promptVersion,
-      dry_run: opts.dryRun,
+      ...(shadow ? {} : { prompt_version: promptVersion }),
+      dry_run: dryRun,
+      ...(shadow ? { shadow_only: true } : {}),
     };
     requests.push({
       seq,
@@ -613,10 +652,15 @@ export function buildCuratorTurnRequests(
   if (dropped > 0) {
     for (const r of bounded) r.throttledThrough += dropped;
     throttled += dropped;
+    const droppedSeqs = new Set(requests.slice(0, dropped).map((r) => r.seq));
+    for (const d of decisions) {
+      if (droppedSeqs.has(d.seq)) d.skipReason = "dispatch_cap";
+    }
   }
 
   return {
     requests: bounded,
+    decisions,
     nextOffset,
     evaluated,
     throttled,
