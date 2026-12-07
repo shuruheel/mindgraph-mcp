@@ -9,6 +9,9 @@ import { loadHookEnv, resolvedHookFeatures, saveHookEnv } from "../src/hook-env.
 import { installClaudeHooks } from "../src/hook-installer.js";
 import {
   buildCuratorTurnRequests,
+  clipCuratorText,
+  CURATOR_CLIP_MARKER,
+  CURATOR_MAX_TURN_CHARS,
   hasDurableIntentSignal,
   isTrivialCodingAck,
   pairTranscriptTurns,
@@ -382,5 +385,77 @@ describe("Step S5 per-turn session curator hook", () => {
     );
     // Turn 1 consumes ~60ms of the 70ms total budget; turn 2 must NOT run past the shared deadline.
     expect(cDeadline.curatorTurn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("curator per-turn clip keeps head and tail", () => {
+  const MARKER = "\n...[truncated]...\n";
+
+  it("uses the agreed marker and 3,000-unit budget", () => {
+    expect(CURATOR_CLIP_MARKER).toBe(MARKER);
+    expect(CURATOR_MAX_TURN_CHARS).toBe(3_000);
+  });
+
+  it("leaves short text unchanged apart from trimming", () => {
+    expect(clipCuratorText("  hello world \n")).toBe("hello world");
+    const [pair] = pairTranscriptTurns([
+      { role: "user", text: "short question" },
+      { role: "assistant", text: "short answer" },
+    ]);
+    expect(pair).toEqual({ user: "short question", assistant: "short answer" });
+  });
+
+  it("leaves text of exactly 3,000 units unchanged", () => {
+    const text = "a".repeat(3_000);
+    expect(clipCuratorText(text)).toBe(text);
+  });
+
+  it("keeps the first and last 1,500 units joined by the marker above 3,000", () => {
+    for (const len of [3_001, 3_002, 10_000]) {
+      const text = Array.from({ length: len }, (_, i) => String.fromCharCode(97 + (i % 26))).join(
+        "",
+      );
+      const clipped = clipCuratorText(text);
+      expect(clipped).toBe(`${text.slice(0, 1_500)}${MARKER}${text.slice(len - 1_500)}`);
+      expect(clipped.length).toBe(3_000 + MARKER.length);
+    }
+    const head = "H".repeat(2_000);
+    const tail = "T".repeat(2_000);
+    const [pair] = pairTranscriptTurns([
+      { role: "user", text: "u" },
+      { role: "assistant", text: `${head}${tail}` },
+    ]);
+    expect(pair?.assistant).toBe(`${"H".repeat(1_500)}${MARKER}${"T".repeat(1_500)}`);
+  });
+
+  it("never splits a surrogate pair at either cut", () => {
+    const emoji = "\u{1F600}"; // two UTF-16 units
+    // Head: the pair occupies units 1,499-1,500, so unit 1,499 is a high surrogate.
+    const headText = `${"a".repeat(1_499)}${emoji}${"b".repeat(3_000)}`;
+    const headClip = clipCuratorText(headText);
+    expect(headClip.startsWith(`${"a".repeat(1_499)}${MARKER}`)).toBe(true);
+    expect(headClip.endsWith("b".repeat(1_500))).toBe(true);
+    expect(headClip.length).toBe(1_499 + MARKER.length + 1_500);
+
+    // Tail: the pair occupies units len-1,501 and len-1,500, so the tail would
+    // start on its low surrogate.
+    const tailText = `${"a".repeat(3_000)}${emoji}${"b".repeat(1_499)}`;
+    const tailClip = clipCuratorText(tailText);
+    expect(tailClip).toBe(`${"a".repeat(1_500)}${MARKER}${"b".repeat(1_499)}`);
+
+    // Both cuts land on pairs in one text.
+    const bothText = `${"a".repeat(1_499)}${emoji}${"c".repeat(2_000)}${emoji}${"b".repeat(1_499)}`;
+    const bothClip = clipCuratorText(bothText);
+    expect(bothClip).toBe(`${"a".repeat(1_499)}${MARKER}${"b".repeat(1_499)}`);
+    expect(bothClip).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+  });
+
+  it("keeps both tags of a notification block longer than 3,000 units", () => {
+    const block = `<task-notification>\n<task-id>abc</task-id>\n${"x".repeat(5_000)}\n<summary>Deferred: re-run the sweep</summary>\n</task-notification>`;
+    const [pair] = pairTranscriptTurns([{ role: "user", text: block }]);
+    expect(pair?.user.startsWith("<task-notification>")).toBe(true);
+    expect(pair?.user.endsWith("</task-notification>")).toBe(true);
+    expect(pair?.user).toContain("Deferred: re-run the sweep");
+    expect(pair?.user).toContain(MARKER);
   });
 });
