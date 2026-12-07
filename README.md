@@ -215,6 +215,18 @@ closed if the consented `space_uid` is absent). `install-hooks --no-curator`
 (or `MINDGRAPH_HOOK_CURATOR=off`) turns it off. Requires MindGraph Cloud or a
 `mindgraph-server` build with `/curator/turn`.
 
+In shadow mode each request also carries `shadow_only: true` and no
+`prompt_version` (the server's shadow route chooses its own), and the write-rate
+throttle is off so every eligible turn is evaluated. A server that does not
+serve the organization in shadow answers 403; the hook records that and does
+not retry the turn. Each evaluated turn gets one line in
+`~/.mindgraph/runtime/curator-shadow-receipts.jsonl` (mode 600): time, hook
+event, a hash of the turn's idempotency key, skip reason, latency, HTTP status,
+whether the reply parsed, accepted and refused operation counts, whether the
+shadow route answered, and a failure code. It holds no session or memory text.
+The file is rotated to `curator-shadow-receipts.1.jsonl` before it passes
+2 MiB, and only one previous file is kept.
+
 **Updates are hands-free.** The MCP registration floats on `npx @latest`,
 and at startup the server self-heals the pinned hook runner from its own
 bundle — upgrade-only (never a downgrade from a stale npx cache), atomic,
