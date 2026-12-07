@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The session curator no longer runs inside the hook.** On `Stop`, `PreCompact` and `SessionEnd`, the hook now only checks whether the transcript has new turns and starts a detached background process that sends them, so curator latency no longer delays the session and no turn is dropped by the per-dispatch cap. One process per session at a time (a lock file in the runtime directory), 15 s per request, at most 50 turns per run, progress saved after each turn, and it stops at the first network or server error. Shadow receipts keep their format. `MINDGRAPH_HOOK_CURATOR_DISPATCH=sync` keeps the previous in-hook behaviour, which is also used when the process cannot be started.
+
 ## 0.39.0 (2026-12-06, `next`)
 
 Adds personal skill sync as a preview, and lets a chat app connected to MindGraph read your skills. Nothing changes for an installation that has not turned skill sync on.

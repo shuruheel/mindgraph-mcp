@@ -20,6 +20,18 @@ import { conflictState } from "./error-detail.js";
 import { evalMode } from "./eval-guard.js";
 import { mindgraphRuntimeDir, stableAgentId, type CuratorMode } from "./hook-env.js";
 import {
+  acquireCuratorLock,
+  curatorLockHeld,
+  CURATOR_WORKER_MAX_PASSES,
+  CURATOR_WORKER_MAX_TURNS,
+  CURATOR_WORKER_REQUEST_TIMEOUT_MS,
+  parseCuratorDispatch,
+  releaseCuratorLock,
+  touchCuratorLock,
+  type CuratorDispatch,
+  type CuratorWorkerArgs,
+} from "./curator-worker.js";
+import {
   appendCuratorReceipts,
   curatorReceiptTurnId,
   safeErrorCode,
@@ -198,8 +210,17 @@ export interface HookRuntimeOptions {
   capture?: boolean;
   /** Per-turn session curator hook mode (default "off"; shadow-first via "shadow"). */
   curatorMode?: CuratorMode;
-  /** Per-turn curator request deadline (default 3s; fail open). */
+  /** Curator deadline: in "sync", for the whole dispatch (default 2.5 s at
+   * Stop, 3 s otherwise); in the background worker, per request (default
+   * 15 s). Fails open. */
   curatorTimeoutMs?: number;
+  /** Where curator turns are sent from: "background" (a detached worker
+   * started by `spawnCuratorWorker`) or "sync" (inside the hook). Defaults
+   * to MINDGRAPH_HOOK_CURATOR_DISPATCH, else "background"; without
+   * `spawnCuratorWorker` the hook always sends in-process. */
+  curatorDispatch?: CuratorDispatch;
+  /** Starts the detached curator worker; returns false when it could not. */
+  spawnCuratorWorker?: (args: CuratorWorkerArgs) => boolean;
   /** UserPromptSubmit recall deadline (default 4s; fail open). */
   promptRecallTimeoutMs?: number;
   /** Tokens per context for injected memory (default 2,000). */
@@ -1954,43 +1975,100 @@ function curatorPosterOf(
   return undefined;
 }
 
-/** Consented, fail-open per-turn session curator hook (Step S5).
- * Runs ONLY when repo/workspace consent is on with a resolved `space_uid`
- * AND the user's stored choice enabled `curatorMode` ("shadow" -> dry_run=true,
- * or "live" -> dry_run=false). Project settings may only disable it
- * (`MINDGRAPH_HOOK_CURATOR=off`). Enforces a total dispatch deadline and
- * commits byte offsets per succeeded turn so retries never double-bill shadow
- * turns or stall on tool-only transcript appends. Shadow requests carry
- * `shadow_only: true`, skip the write-rate throttle, treat a 403 refusal as a
- * recorded outcome rather than a retryable error, and append one content-free
- * receipt per evaluated turn (`curator-receipts.ts`). */
-async function curateTurns(
+/** Everything a curator dispatch needs once the gates have passed. */
+interface CuratorContext {
+  mode: "shadow" | "live";
+  spaceUid: string;
+  transcriptPath: string;
+  postCurator: (body: Record<string, unknown>) => Promise<unknown>;
+  /** Shadow receipts directory; undefined in live mode. */
+  receiptDir?: string;
+}
+
+/** The gates shared by the hook and the worker: the user's stored mode, the
+ * `MINDGRAPH_HOOK_CURATOR=off` kill switch, a consented space (fail closed:
+ * never ORG_SPACE_UID), a transcript and a client that can post. */
+function curatorContext(
   input: HookInput,
   client: HookClient,
   options: GatedHookRuntimeOptions,
-): Promise<void> {
-  const mode: CuratorMode =
-    options.curatorMode === "shadow" || options.curatorMode === "live"
-      ? options.curatorMode
-      : "off";
-  if (mode === "off" || process.env.MINDGRAPH_HOOK_CURATOR === "off") return;
-  // Fail closed when the consented place has no assigned space yet: never
-  // fall back to ORG_SPACE_UID.
+): CuratorContext | undefined {
+  const mode = options.curatorMode;
+  if ((mode !== "shadow" && mode !== "live") || process.env.MINDGRAPH_HOOK_CURATOR === "off") {
+    return undefined;
+  }
   const spaceUid = options.decision.space_uid?.trim();
-  if (!spaceUid) return;
-  if (!input.transcript_path) return;
+  if (!spaceUid) return undefined;
+  if (!input.transcript_path) return undefined;
   const postCurator = curatorPosterOf(client);
-  if (!postCurator) return;
+  if (!postCurator) return undefined;
+  // Resolved outside any try so a refused home stops the hook instead of
+  // being swallowed as a fail-open curator error.
+  const receiptDir = mode === "shadow" ? runtimeDir(options) : undefined;
+  return { mode, spaceUid, transcriptPath: input.transcript_path, postCurator, receiptDir };
+}
 
+/** `curatorDispatch` from the options, else MINDGRAPH_HOOK_CURATOR_DISPATCH,
+ * else "background". */
+function curatorDispatchOf(options: HookRuntimeOptions): CuratorDispatch {
+  return (
+    options.curatorDispatch ??
+    parseCuratorDispatch(process.env.MINDGRAPH_HOOK_CURATOR_DISPATCH) ??
+    "background"
+  );
+}
+
+function curatorLockPath(sessionId: string, options: HookRuntimeOptions): string {
+  return path.join(runtimeDir(options), `${ledgerKey(sessionId, options)}.curator.lock`);
+}
+
+function transcriptSize(file: string): number {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
+interface CuratorDispatchLimits {
+  /** Sync: one deadline for the whole dispatch. */
+  deadlineAt?: number;
+  /** Background: a deadline for each request. */
+  perRequestMs?: number;
+  /** Most recent eligible turns kept per dispatch; older ones are recorded as
+   * `dispatch_cap`. Undefined keeps the default of 4. */
+  maxTurnsPerDispatch?: number;
+  /** Stop after this many turns were sent or refused; the rest stay past the
+   * committed offset for the next run (background only). */
+  sendLimit?: number;
+  /** Called after each committed turn. */
+  onCommit?: () => void;
+}
+
+interface CuratorDispatchResult {
+  /** Turns sent or refused (403 in shadow). */
+  processed: number;
+  /** A request failed (network, timeout, server error) or the dispatch
+   * itself failed; the failed turn stays past the committed offset. */
+  failed: boolean;
+  /** The sync deadline or the background send limit stopped the dispatch
+   * before every eligible turn was handled. */
+  limited: boolean;
+}
+
+/** Send the session's turns past its committed curator offset, in order,
+ * committing the ledger offset (and, in shadow, the receipts) after each turn
+ * that was sent or refused. Fails open: errors are counted in the ledger and
+ * never thrown. */
+async function dispatchCuratorTurns(
+  input: HookInput,
+  options: GatedHookRuntimeOptions,
+  ctx: CuratorContext,
+  limits: CuratorDispatchLimits,
+): Promise<CuratorDispatchResult> {
+  const { mode, receiptDir } = ctx;
   const shadow = mode === "shadow";
-  // Resolved outside the try below so a refused home stops the hook instead
-  // of being swallowed as a fail-open curator error.
-  const receiptDir = shadow ? runtimeDir(options) : undefined;
-  const isStop = input.hook_event_name === "Stop";
-  const totalBudgetMs =
-    options.curatorTimeoutMs ?? (isStop ? STOP_CURATOR_TIMEOUT_MS : DEFAULT_CURATOR_TIMEOUT_MS);
-  const deadlineAt = Date.now() + totalBudgetMs;
-
+  const result: CuratorDispatchResult = { processed: 0, failed: false, limited: false };
   try {
     const ledger = readLedger(input.session_id, options);
     const prevOffset = ledger.curatorOffset ?? 0;
@@ -2004,11 +2082,11 @@ async function curateTurns(
       errors: 0,
     };
     const prepared = buildCuratorTurnRequests(
-      input.transcript_path,
+      ctx.transcriptPath,
       input.session_id,
       prevOffset,
       {
-        spaceUid,
+        spaceUid: ctx.spaceUid,
         sessionUid: ledger.sessionUid,
         dryRun: shadow,
         shadow,
@@ -2018,7 +2096,7 @@ async function curateTurns(
           turnsEvaluated: prevStats.turnsEvaluated,
           acceptedOps: prevStats.acceptedOps,
         },
-        maxTurnsPerDispatch: isStop ? STOP_CURATOR_MAX_TURNS : undefined,
+        maxTurnsPerDispatch: limits.maxTurnsPerDispatch,
         nowIso: new Date(options.now ? options.now() : Date.now()).toISOString().replace(/\.\d{3}Z$/, "Z"),
       },
     );
@@ -2030,34 +2108,106 @@ async function curateTurns(
           return undefined;
         });
       }
-      return;
+      return result;
     }
 
-    let sent = 0;
-    let accepted = 0;
-    let refused = 0;
-    let errors = 0;
-    let lastSucceeded: (typeof prepared.requests)[number] | undefined;
-    let abortedEarly = false;
+    // What has been committed so far in this dispatch.
+    let committedEvaluated = 0;
+    let committedThrottled = 0;
+    let receiptCursor = 0;
     const outcomes = new Map<number, CuratorSendOutcome>();
 
+    const receiptOf = (d: (typeof prepared.decisions)[number], ts: string): CuratorReceipt => {
+      const outcome = outcomes.get(d.seq);
+      return {
+        v: 1,
+        ts,
+        event: input.hook_event_name,
+        turn_id: curatorReceiptTurnId(d.idempotencyKey),
+        skip_reason: d.skipReason,
+        latency_ms: outcome?.latencyMs ?? null,
+        http_status: outcome?.httpStatus ?? null,
+        parsed_ok: outcome?.parsedOk ?? null,
+        accepted_ops: outcome?.accepted ?? null,
+        refused_ops: outcome?.refused ?? null,
+        shadow_route: outcome?.shadowRoute ?? null,
+        failure: outcome?.failure ?? null,
+        error_code: outcome?.errorCode ?? null,
+      };
+    };
+    const receiptTs = (): string =>
+      new Date(options.now ? options.now() : Date.now()).toISOString();
+    /** Turns at or before a committed offset get a receipt (skips and sends
+     * alike); turns that will be evaluated again later get none, so no turn
+     * is receipted twice unless its send is retried. */
+    const receiptsThrough = (offset: number): void => {
+      if (!receiptDir) return;
+      const ts = receiptTs();
+      const receipts: CuratorReceipt[] = [];
+      for (; receiptCursor < prepared.decisions.length; receiptCursor++) {
+        const d = prepared.decisions[receiptCursor];
+        if (d.endOffset > offset) break;
+        if (d.skipReason === null && !outcomes.has(d.seq)) continue;
+        receipts.push(receiptOf(d, ts));
+      }
+      appendCuratorReceipts(receiptDir, receipts);
+    };
+
+    /** Commit through one handled turn (`req`), or through the end of the
+     * transcript read (`undefined`). */
+    const commit = (
+      req: (typeof prepared.requests)[number] | undefined,
+      delta: { sent: number; accepted: number; refused: number },
+    ): void => {
+      const offset = req ? req.endOffset : prepared.nextOffset;
+      const evaluatedThrough = req ? req.evaluatedThrough : prepared.evaluated;
+      const throttledThrough = req ? req.throttledThrough : prepared.throttled;
+      receiptsThrough(offset);
+      withLedger(input.session_id, options, (current) => {
+        const s = current.curatorStats ?? { ...prevStats };
+        current.curatorOffset = Math.max(current.curatorOffset ?? 0, offset);
+        current.curatorTurnSeq = Math.max(
+          current.curatorTurnSeq ?? 0,
+          req ? req.seq : prepared.nextSeq,
+        );
+        const pair = req ? req.pair : prepared.lastPair;
+        if (pair) current.curatorLastTurn = pair;
+        current.curatorStats = {
+          mode,
+          turnsEvaluated: s.turnsEvaluated + evaluatedThrough - committedEvaluated,
+          turnsSent: s.turnsSent + delta.sent,
+          turnsThrottled: s.turnsThrottled + throttledThrough - committedThrottled,
+          acceptedOps: s.acceptedOps + delta.accepted,
+          refusedOps: s.refusedOps + delta.refused,
+          errors: s.errors,
+        };
+        return undefined;
+      });
+      committedEvaluated = evaluatedThrough;
+      committedThrottled = throttledThrough;
+      limits.onCommit?.();
+    };
+
     for (const req of prepared.requests) {
-      const remainingMs = deadlineAt - Date.now();
-      if (remainingMs < 50) {
-        abortedEarly = true;
+      if (limits.sendLimit !== undefined && result.processed >= limits.sendLimit) {
+        result.limited = true;
         break;
+      }
+      let requestMs = limits.perRequestMs ?? CURATOR_WORKER_REQUEST_TIMEOUT_MS;
+      if (limits.deadlineAt !== undefined) {
+        requestMs = limits.deadlineAt - Date.now();
+        if (requestMs < 50) {
+          result.limited = true;
+          break;
+        }
       }
       const startedAt = Date.now();
       try {
-        const res = await withDeadline(postCurator(req.body), remainingMs);
-        sent += 1;
-        lastSucceeded = req;
+        const res = await withDeadline(ctx.postCurator(req.body), requestMs);
         const obj = object(res);
         const parsedOk = Array.isArray(obj?.accepted_ops) && Array.isArray(obj?.refused_ops);
         const acceptedHere = Array.isArray(obj?.accepted_ops) ? obj.accepted_ops.length : 0;
         const refusedHere = Array.isArray(obj?.refused_ops) ? obj.refused_ops.length : 0;
-        accepted += acceptedHere;
-        refused += refusedHere;
         outcomes.set(req.seq, {
           latencyMs: Date.now() - startedAt,
           httpStatus: 200,
@@ -2068,13 +2218,14 @@ async function curateTurns(
           failure: parsedOk ? null : "invalid_response",
           errorCode: null,
         });
+        result.processed += 1;
+        commit(req, { sent: 1, accepted: acceptedHere, refused: refusedHere });
       } catch (err) {
         const status = httpStatusOf(err);
         if (shadow && status === 403) {
           // The server refuses shadow requests from organizations it does not
           // serve in shadow, before any model call. That is a normal outcome:
           // record it and move on, never retry the turn.
-          lastSucceeded = req;
           outcomes.set(req.seq, {
             latencyMs: Date.now() - startedAt,
             httpStatus: status,
@@ -2085,10 +2236,11 @@ async function curateTurns(
             failure: "rejected",
             errorCode: safeErrorCode((err as { code?: unknown })?.code),
           });
+          result.processed += 1;
+          commit(req, { sent: 0, accepted: 0, refused: 0 });
           continue;
         }
-        errors += 1;
-        abortedEarly = true;
+        result.failed = true;
         outcomes.set(req.seq, {
           latencyMs: Date.now() - startedAt,
           httpStatus: status,
@@ -2104,6 +2256,16 @@ async function curateTurns(
                 : "network",
           errorCode: safeErrorCode((err as { code?: unknown })?.code),
         });
+        if (receiptDir) {
+          // The failed attempt is receipted; the turn is sent again later.
+          const failedDecision = prepared.decisions.find((d) => d.seq === req.seq);
+          if (failedDecision) appendCuratorReceipts(receiptDir, [receiptOf(failedDecision, receiptTs())]);
+        }
+        withLedger(input.session_id, options, (current) => {
+          const s = current.curatorStats ?? { ...prevStats };
+          current.curatorStats = { ...s, mode, errors: s.errors + 1 };
+          return undefined;
+        });
         recordFailOpen(
           input.session_id,
           input.hook_event_name,
@@ -2114,83 +2276,154 @@ async function curateTurns(
       }
     }
 
-    if (receiptDir) {
-      // Turns at or before the committed offset get a receipt (skips and
-      // sends alike), plus the failed attempt; turns that will be evaluated
-      // again at the next boundary get none, so no turn is receipted twice
-      // unless its send is retried.
-      const committedOffset = !abortedEarly
-        ? prepared.nextOffset
-        : (lastSucceeded?.endOffset ?? prevOffset);
-      const ts = new Date(options.now ? options.now() : Date.now()).toISOString();
-      const receipts: CuratorReceipt[] = [];
-      for (const d of prepared.decisions) {
-        const outcome = outcomes.get(d.seq);
-        if (d.skipReason === null && !outcome) continue;
-        if (d.skipReason !== null && d.endOffset > committedOffset) continue;
-        receipts.push({
-          v: 1,
-          ts,
-          event: input.hook_event_name,
-          turn_id: curatorReceiptTurnId(d.idempotencyKey),
-          skip_reason: d.skipReason,
-          latency_ms: outcome?.latencyMs ?? null,
-          http_status: outcome?.httpStatus ?? null,
-          parsed_ok: outcome?.parsedOk ?? null,
-          accepted_ops: outcome?.accepted ?? null,
-          refused_ops: outcome?.refused ?? null,
-          shadow_route: outcome?.shadowRoute ?? null,
-          failure: outcome?.failure ?? null,
-          error_code: outcome?.errorCode ?? null,
-        });
-      }
-      appendCuratorReceipts(receiptDir, receipts);
-    }
-
-    withLedger(input.session_id, options, (current) => {
-      const s = current.curatorStats ?? { ...prevStats };
-      if (!abortedEarly) {
-        current.curatorOffset = Math.max(current.curatorOffset ?? 0, prepared.nextOffset);
-        current.curatorTurnSeq = Math.max(current.curatorTurnSeq ?? 0, prepared.nextSeq);
-        if (prepared.lastPair) current.curatorLastTurn = prepared.lastPair;
-        current.curatorStats = {
-          mode,
-          turnsEvaluated: s.turnsEvaluated + prepared.evaluated,
-          turnsSent: s.turnsSent + sent,
-          turnsThrottled: s.turnsThrottled + prepared.throttled,
-          acceptedOps: s.acceptedOps + accepted,
-          refusedOps: s.refusedOps + refused,
-          errors: s.errors + errors,
-        };
-      } else if (lastSucceeded) {
-        // Partial-batch progress: commit through the last succeeded turn so
-        // retries never re-send or double-bill already-processed turns.
-        current.curatorOffset = Math.max(current.curatorOffset ?? 0, lastSucceeded.endOffset);
-        current.curatorTurnSeq = Math.max(current.curatorTurnSeq ?? 0, lastSucceeded.seq);
-        current.curatorLastTurn = lastSucceeded.pair;
-        current.curatorStats = {
-          mode,
-          turnsEvaluated: s.turnsEvaluated + lastSucceeded.evaluatedThrough,
-          turnsSent: s.turnsSent + sent,
-          turnsThrottled: s.turnsThrottled + lastSucceeded.throttledThrough,
-          acceptedOps: s.acceptedOps + accepted,
-          refusedOps: s.refusedOps + refused,
-          errors: s.errors + errors,
-        };
-      } else {
-        current.curatorStats = {
-          ...s,
-          mode,
-          errors: s.errors + errors,
-        };
-      }
-      return undefined;
-    });
+    // Every eligible turn handled: commit through the end of what was read,
+    // including skipped turns after the last send.
+    if (!result.failed && !result.limited) commit(undefined, { sent: 0, accepted: 0, refused: 0 });
   } catch (error) {
+    result.failed = true;
     recordFailOpen(input.session_id, input.hook_event_name, "curator turn", options);
     console.error(
       `mindgraph-hook: session curator failed open (${(error as Error)?.message || "unknown error"})`,
     );
+  }
+  return result;
+}
+
+/** Consented, fail-open per-turn session curator hook (Step S5).
+ * Runs ONLY when repo/workspace consent is on with a resolved `space_uid`
+ * AND the user's stored choice enabled `curatorMode` ("shadow" -> dry_run=true,
+ * or "live" -> dry_run=false). Project settings may only disable it
+ * (`MINDGRAPH_HOOK_CURATOR=off`). Shadow requests carry `shadow_only: true`,
+ * skip the write-rate throttle, treat a 403 refusal as a recorded outcome
+ * rather than a retryable error, and append one content-free receipt per
+ * evaluated turn (`curator-receipts.ts`).
+ *
+ * `curatorDispatch: "background"` (the default when the caller can start a
+ * worker): the hook only checks whether the transcript grew past the
+ * committed offset and starts a detached worker (`curator-worker.ts`), which
+ * sends every turn without the hook's deadline or per-dispatch cap. When no
+ * worker can be started, or with "sync", the hook sends in-process within a
+ * total deadline (2.5 s at Stop, 3 s otherwise) and at most 2 turns at Stop
+ * (4 otherwise), committing byte offsets per handled turn so retries never
+ * double-bill shadow turns or stall on tool-only transcript appends. */
+async function curateTurns(
+  input: HookInput,
+  client: HookClient,
+  options: GatedHookRuntimeOptions,
+): Promise<void> {
+  const ctx = curatorContext(input, client, options);
+  if (!ctx) return;
+
+  if (curatorDispatchOf(options) === "background" && options.spawnCuratorWorker) {
+    const lockFile = curatorLockPath(input.session_id, options);
+    try {
+      const ledger = readLedger(input.session_id, options);
+      // Nothing new past the committed offset: nothing to start.
+      if (transcriptSize(ctx.transcriptPath) <= (ledger.curatorOffset ?? 0)) return;
+      // A live worker re-checks the transcript after releasing its lock, so
+      // it picks up these turns.
+      if (curatorLockHeld(lockFile)) return;
+      if (
+        options.spawnCuratorWorker({
+          event: input.hook_event_name,
+          harness: options.harness,
+          sessionId: input.session_id,
+          transcriptPath: ctx.transcriptPath,
+          cwd: input.cwd,
+        })
+      ) {
+        return;
+      }
+    } catch (error) {
+      recordFailOpen(input.session_id, input.hook_event_name, "curator worker start", options);
+      console.error(
+        `mindgraph-hook: session curator failed open (${(error as Error)?.message || "unknown error"})`,
+      );
+      return;
+    }
+    // The worker could not be started (Windows without detached processes,
+    // say): send in-process as "sync" does.
+  }
+
+  const isStop = input.hook_event_name === "Stop";
+  const totalBudgetMs =
+    options.curatorTimeoutMs ?? (isStop ? STOP_CURATOR_TIMEOUT_MS : DEFAULT_CURATOR_TIMEOUT_MS);
+  await dispatchCuratorTurns(input, options, ctx, {
+    deadlineAt: Date.now() + totalBudgetMs,
+    maxTurnsPerDispatch: isStop ? STOP_CURATOR_MAX_TURNS : undefined,
+  });
+}
+
+export interface CuratorWorkerResult {
+  /** off: a gate closed (consent, mode, space, transcript); busy: another
+   * worker holds the session's lock; ran: this worker sent what it could. */
+  status: "off" | "busy" | "ran";
+  /** Turns sent or refused. */
+  processed: number;
+}
+
+/** The detached curator worker (`hook-curator-worker`). Single flight per
+ * session through the lock in the runtime directory; sends every eligible
+ * turn past the committed offset in order, each within `curatorTimeoutMs`
+ * (default 15 s), committing after each turn sent or refused. Stops at the
+ * first network or server failure, leaving that turn and the rest for the
+ * next run, and after `CURATOR_WORKER_MAX_TURNS` turns. When the transcript
+ * grew while it worked (more turns arrived), it makes another pass, up to
+ * `CURATOR_WORKER_MAX_PASSES`; it checks once more after releasing the lock,
+ * because a hook that saw the lock held started no worker of its own. */
+export async function runCuratorWorker(
+  input: HookInput,
+  client: HookClient,
+  options: CoreHookRuntimeOptions,
+): Promise<CuratorWorkerResult> {
+  const decision = decide(input, options.consent);
+  if (decision.state !== "on") return { status: "off", processed: 0 };
+  const gated: GatedHookRuntimeOptions = { ...options, decision };
+  const ctx = curatorContext(input, client, gated);
+  if (!ctx) return { status: "off", processed: 0 };
+  const lockFile = curatorLockPath(input.session_id, gated);
+  let processed = 0;
+  let passes = 0;
+  let sizeSeen = 0;
+  for (;;) {
+    let lock: ReturnType<typeof acquireCuratorLock>;
+    try {
+      lock = acquireCuratorLock(lockFile);
+    } catch {
+      recordFailOpen(input.session_id, input.hook_event_name, "curator worker lock", gated);
+      return { status: processed > 0 ? "ran" : "off", processed };
+    }
+    if (!lock) return { status: processed > 0 ? "ran" : "busy", processed };
+    let done = false;
+    try {
+      for (;;) {
+        sizeSeen = transcriptSize(ctx.transcriptPath);
+        const pass = await dispatchCuratorTurns(input, gated, ctx, {
+          perRequestMs: options.curatorTimeoutMs ?? CURATOR_WORKER_REQUEST_TIMEOUT_MS,
+          // No per-dispatch cap: turns are sent oldest first up to the send
+          // limit, and nothing is dropped as dispatch_cap.
+          maxTurnsPerDispatch: Number.POSITIVE_INFINITY,
+          sendLimit: CURATOR_WORKER_MAX_TURNS - processed,
+          onCommit: () => touchCuratorLock(lock),
+        });
+        processed += pass.processed;
+        passes += 1;
+        if (
+          pass.failed ||
+          processed >= CURATOR_WORKER_MAX_TURNS ||
+          passes >= CURATOR_WORKER_MAX_PASSES
+        ) {
+          done = true;
+          break;
+        }
+        if (transcriptSize(ctx.transcriptPath) <= sizeSeen) break;
+      }
+    } finally {
+      releaseCuratorLock(lock);
+    }
+    if (done || transcriptSize(ctx.transcriptPath) <= sizeSeen) {
+      return { status: "ran", processed };
+    }
   }
 }
 

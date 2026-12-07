@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   built,
   makeRepo,
@@ -368,4 +368,46 @@ describe.runIf(ready)("hooks inside consent", () => {
     await runHook(control, "claude-code", eventInput(control, "PreCompact", repo));
     expect(ingests(control).length).toBeGreaterThan(0);
   });
+
+  it("a Stop with the curator on returns at once and a detached worker sends the turns", async () => {
+    const base = scratch("mindgraph-gate-curator-");
+    const m = machine();
+    const repo = makeRepo(path.join(base, "repo"));
+    const entry = repoEntry(repo, "github.com/acme/repo");
+    entry.repositories[0].space_uid = "space:project:curator-test";
+    writeStore(m.store, [entry], { ...CONNECTION, curatorMode: "shadow" });
+    const lines: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      lines.push(JSON.stringify({ type: "user", message: { content: `Check the parser output in file_${i}.rs` } }));
+      lines.push(JSON.stringify({ type: "assistant", message: { content: `Checked file_${i}.rs.` } }));
+    }
+    fs.writeFileSync(m.transcript, `${lines.join("\n")}\n`);
+
+    const result = await runHook(m, "claude-code", eventInput(m, "Stop", repo));
+    expect(result.code, result.stderr).toBe(0);
+    const curatorCalls = () => requests(m).filter((r) => String(r.url).endsWith("/curator/turn"));
+    // All five turns, past the two a Stop used to send, from the worker.
+    await vi.waitFor(() => expect(curatorCalls()).toHaveLength(5), { timeout: 15_000, interval: 100 });
+    for (const call of curatorCalls()) {
+      expect(call.body).toMatchObject({ shadow_only: true, dry_run: true, space_uid: "space:project:curator-test" });
+      expect(String(call.url).startsWith("http://file.mindgraph.invalid/")).toBe(true);
+    }
+    await vi.waitFor(
+      () => expect(fs.readdirSync(m.runtime).filter((n) => n.endsWith(".curator.lock"))).toEqual([]),
+      { timeout: 5_000, interval: 50 },
+    );
+    const receipts = fs.readFileSync(path.join(m.runtime, "curator-shadow-receipts.jsonl"), "utf8");
+    expect(receipts.trim().split("\n")).toHaveLength(5);
+    expect(receipts).not.toContain("parser");
+
+    // With sync, the hook itself sends (at most two turns at Stop).
+    const sync = machine();
+    writeStore(sync.store, [entry], { ...CONNECTION, curatorMode: "shadow" });
+    fs.writeFileSync(sync.transcript, `${lines.join("\n")}\n`);
+    const syncResult = await runHook(sync, "claude-code", eventInput(sync, "Stop", repo), {
+      env: { MINDGRAPH_HOOK_CURATOR_DISPATCH: "sync" },
+    });
+    expect(syncResult.code, syncResult.stderr).toBe(0);
+    expect(requests(sync).filter((r) => String(r.url).endsWith("/curator/turn"))).toHaveLength(2);
+  }, 30_000);
 });

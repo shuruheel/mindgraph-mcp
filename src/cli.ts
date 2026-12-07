@@ -61,7 +61,12 @@ import {
 } from "./claude-hooks.js";
 import { codexHookOutput, runCodexHook } from "./codex-hooks.js";
 import { installCursor, uninstallCursor } from "./cursor-install.js";
-import { formatHookStats, offOutput, previewCapture, readHookStats, recordFailOpen } from "./hook-core.js";
+import { formatHookStats, offOutput, previewCapture, readHookStats, recordFailOpen, runCuratorWorker } from "./hook-core.js";
+import {
+  CURATOR_WORKER_REQUEST_TIMEOUT_MS,
+  parseCuratorWorkerArgv,
+  spawnCuratorWorker,
+} from "./curator-worker.js";
 import { formatScope } from "./action-line.js";
 import { readHookHealth, recordHookFailure, recordHookSuccess } from "./hook-health.js";
 import { scopeCacheTenant } from "./workspace-scope.js";
@@ -737,6 +742,56 @@ async function interactiveInit(baseUrl?: string): Promise<void> {
   console.log("\nDone! Your knowledge graph is now connected.");
 }
 
+/** `hook-curator-worker <event> <harness> <session id> <transcript path>
+ * <cwd>`: the background curator worker. It resolves consent, the stored
+ * curator mode and credentials exactly as the hook does (owner-only config
+ * files and the inherited environment, never its arguments), then sends the
+ * session's pending turns (`runCuratorWorker`). */
+async function runCuratorWorkerCommand(positionals: string[]): Promise<void> {
+  const args = parseCuratorWorkerArgv(positionals);
+  if (!args || (args.harness !== "claude-code" && args.harness !== "codex")) return;
+  const harness = args.harness;
+  if (evalHomeRefusal()) return;
+  const input: HookInput = {
+    session_id: args.sessionId,
+    cwd: args.cwd,
+    hook_event_name: args.event,
+    transcript_path: args.transcriptPath,
+  };
+  const decision = await resolveRuntimeConsent(eventDirectory(input), { refresh: "never", local: true });
+  if (decision.state !== "on") return;
+  const features = resolvedHookFeatures(loadHookEnv());
+  if (features.curatorMode === "off") return;
+  let creds;
+  try {
+    creds = await resolveDesktopCredentials(process.env, { refresh: "never" });
+    if (creds.problem) throw new Error(creds.problem);
+  } catch {
+    recordFailOpen(input.session_id, input.hook_event_name, "curator worker: credential_refresh_failed", { harness });
+    return;
+  }
+  if (evalBaseUrlRefusal(creds.baseUrl)) {
+    recordFailOpen(input.session_id, input.hook_event_name, EVAL_REQUIRES_LOOPBACK, { harness });
+    return;
+  }
+  if (!creds.apiKey && !isLoopbackUrl(creds.baseUrl)) return;
+  const client = new MindGraph({
+    baseUrl: creds.baseUrl,
+    apiKey: creds.apiKey,
+    orgId: creds.orgId,
+    maxRetries: 0,
+    telemetrySurface: "mcp",
+    timeoutMs: CURATOR_WORKER_REQUEST_TIMEOUT_MS,
+  });
+  await runCuratorWorker(input, client as unknown as HookClient, {
+    harness,
+    reinjectUnchangedCompact: false,
+    consent: decision,
+    curatorMode: features.curatorMode,
+    agentId: process.env.MINDGRAPH_AGENT_ID || creds.agentId,
+  });
+}
+
 async function main(): Promise<void> {
   const homeRefusal = mindgraphHomeRefusal();
   if (homeRefusal) exitOnHomeRefusal(homeRefusal);
@@ -1203,6 +1258,11 @@ async function main(): Promise<void> {
           promptRecall: features.promptRecall,
           capture: features.capture,
           curatorMode: features.curatorMode,
+          // The curator's turns are sent by a detached worker started from
+          // this same runner (MINDGRAPH_HOOK_CURATOR_DISPATCH=sync keeps them
+          // inside the hook).
+          spawnCuratorWorker: (args: Parameters<typeof spawnCuratorWorker>[1]) =>
+            spawnCuratorWorker(__filename, args),
           // No harness-name fallback here: hook-core derives a stable
           // per-user default shared by both harnesses, which is what lets a
           // task claimed under Codex rebind under Claude Code.
@@ -1254,6 +1314,14 @@ async function main(): Promise<void> {
         });
       }
       break;
+    }
+
+    case "hook-curator-worker": {
+      // Started detached by a hook; never run by people. Nothing it does may
+      // reach the session: stdio is ignored and every failure is counted in
+      // the session ledger as a fail-open.
+      await runCuratorWorkerCommand(positionals);
+      process.exit(0);
     }
 
     case "hooks": {

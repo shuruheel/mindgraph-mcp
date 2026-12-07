@@ -4,7 +4,7 @@ import type { CuratorMode } from "./hook-env.js";
 /** Commands that parse their own arguments: everything after the command
  * word reaches them untouched (`desktop bar-status --json`, `desktop exclude
  * --remote <origin>`, `desktop-agent <harness>`). */
-export const PASS_THROUGH_COMMANDS: ReadonlySet<string> = new Set(["desktop", "desktop-agent"]);
+export const PASS_THROUGH_COMMANDS: ReadonlySet<string> = new Set(["desktop", "desktop-agent", "hook-curator-worker"]);
 
 /** Flags some command reads itself from `process.argv`, on top of the ones
  * parsed here. Any other dash flag is refused, so a typo is never ignored. */
