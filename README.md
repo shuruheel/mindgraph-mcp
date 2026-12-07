@@ -227,6 +227,19 @@ shadow route answered, and a failure code. It holds no session or memory text.
 The file is rotated to `curator-shadow-receipts.1.jsonl` before it passes
 2 MiB, and only one previous file is kept.
 
+The hook does not wait for the curator. When the transcript has grown past the
+last curated turn, it starts a detached background process from the same hook
+runner and returns. That process takes a per-session lock in
+`~/.mindgraph/runtime/`, sends the new turns oldest first (15 s per request, at
+most 50 turns per run), and records progress after each one, so the next run
+starts where it stopped. It stops at the first network or server error and
+leaves that turn for the next hook. Only the event, session id, transcript path
+and working directory are on its command line; it reads your sign-in from
+MindGraph's own config, as the hook does. `MINDGRAPH_HOOK_CURATOR_DISPATCH=sync`
+sends from inside the hook instead (2.5 s at `Stop`, 3 s otherwise, at most two
+turns per `Stop` and four per other event), which is also what happens when the
+background process cannot be started.
+
 **Updates are hands-free.** The MCP registration floats on `npx @latest`,
 and at startup the server self-heals the pinned hook runner from its own
 bundle — upgrade-only (never a downgrade from a stale npx cache), atomic,
@@ -558,6 +571,7 @@ teammates one logical agent, which claims each other's work).
 | `MINDGRAPH_HOOK_PROMPT_RECALL` | *(on when opted in)* | `off` disables the Claude `UserPromptSubmit` recall at runtime; the hook is installed only with `--prompt-recall` |
 | `MINDGRAPH_HOOK_CAPTURE` | *(stored choice; off)* | `off` turns Claude transcript capture off at runtime. It cannot turn capture on: only `install-hooks --capture` does, because a project's settings file can set hook environment variables |
 | `MINDGRAPH_HOOK_CURATOR` | *(stored choice; off)* | `off` turns the per-turn session curator hook off at runtime. It cannot turn curation on: only `install-hooks --curator` / `--curator-live` does |
+| `MINDGRAPH_HOOK_CURATOR_DISPATCH` | `background` | `sync` sends curator turns from inside the hook, within its deadline and per-dispatch cap, instead of from a detached background process |
 | `MINDGRAPH_SKIP_MCP_REGISTRATION_CHECK` | *(unset)* | `1` silences the SessionStart warning for hooks running without a registered MindGraph MCP server (exotic registration layouts) |
 
 ## Usage in Claude
