@@ -342,10 +342,36 @@ const TRIVIAL_CODING_ACK = new RegExp(`^${ACK_PHRASE}(?:[,;\\s]+${ACK_PHRASE})*[
 const DURABLE_INTENT_SIGNAL =
   /\b(?:decid(?:e|ed|ing|ion)|prefer(?:s|red|ence)?|constraint|standing rule|always|never|must not|do not|don'?t|forget|retract|remove|delete|instead|switch(?:ed|ing)? to|replac(?:e|ed|ing)|chang(?:e|ed|ing) to|no longer|deprecated|requirement|policy|architecture|freeze|frozen|pin(?:ned)?|agreed|lesson|invariant|budget|cap|deadline|target|rollout|shadow|consent)\b/i;
 
-function clipCuratorText(text: string, maxChars: number): string {
+export const CURATOR_CLIP_MARKER = "\n...[truncated]...\n";
+
+/** Redact, trim and clip one side of a curator turn pair.
+ *
+ * Text of at most `maxChars` UTF-16 code units is returned unchanged. Longer
+ * text keeps its first `floor(maxChars / 2)` and last `maxChars - head` units
+ * joined by `CURATOR_CLIP_MARKER`, so end-of-turn summaries (where deferred
+ * follow-ups and conclusions sit) and closing notification tags survive. A cut
+ * never splits a surrogate pair: the head ends one unit earlier when its last
+ * unit is a high surrogate, and the tail starts one unit later when its first
+ * unit is a low surrogate. The curator's training-data pipeline applies the
+ * same rule byte for byte, so keep the two in step. */
+export function clipCuratorText(text: string, maxChars = CURATOR_MAX_TURN_CHARS): string {
   const scrubbed = redactSecrets(text).trim();
   if (scrubbed.length <= maxChars) return scrubbed;
-  return `${scrubbed.slice(0, maxChars)}\n...[truncated]`;
+  const headLen = Math.floor(maxChars / 2);
+  const tailLen = maxChars - headLen;
+  let headEnd = headLen;
+  if (headEnd > 0 && isHighSurrogate(scrubbed.charCodeAt(headEnd - 1))) headEnd -= 1;
+  let tailStart = scrubbed.length - tailLen;
+  if (isLowSurrogate(scrubbed.charCodeAt(tailStart))) tailStart += 1;
+  return `${scrubbed.slice(0, headEnd)}${CURATOR_CLIP_MARKER}${scrubbed.slice(tailStart)}`;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 /** Pair user/assistant text turns into curator turn pairs with secret redaction
