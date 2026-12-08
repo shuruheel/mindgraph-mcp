@@ -174,7 +174,7 @@ enabled, a `UserPromptSubmit` hook runs a
 bounded topic recall for each prompt — the same request the Hermes provider
 makes: `POST /retrieve/context` with up to 8 keywords from the prompt (obvious
 secrets redacted first), 5 items, no source chunks — and injects at most 4,000
-characters headed `MindGraph recall (bounded):`, one line per item (type,
+characters headed `MindGraph recall (partial summary — source text is authoritative for exact values and unlisted details):`, one line per item (type,
 label, one-line summary, source document). An item is injected only when its
 label or summary mentions two distinct keywords from the prompt, so a prompt
 can inject nothing (a prompt with a single usable keyword never injects). Prompts under 12 characters and

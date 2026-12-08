@@ -14,6 +14,8 @@ import fs from "node:fs";
 export const PROMPT_RECALL_LIMIT = 5;
 export const PROMPT_RECALL_MAX_CHARS = 4_000;
 export const MIN_PROMPT_RECALL_CHARS = 12;
+export const PROMPT_RECALL_HEADER =
+  "MindGraph recall (partial summary — source text is authoritative for exact values and unlisted details):";
 /** Upper bound on one transcript ingest; the most recent turns are kept. */
 export const CAPTURE_MAX_CHARS = 200_000;
 
@@ -202,7 +204,7 @@ export function renderPromptRecall(
     items.push([str(article.uid) ?? label, spaceOf(article)]);
   }
   if (lines.length === 0) return undefined;
-  let block = "MindGraph recall (bounded):";
+  let block = PROMPT_RECALL_HEADER;
   for (const [i, line] of lines.entries()) {
     if (block.length + 1 + line.length > PROMPT_RECALL_MAX_CHARS) break;
     block += `\n${line}`;
@@ -339,6 +341,21 @@ const ACK_PHRASE =
   "(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank you|got it|sounds good|looks good|lgtm|continue|proceed|go ahead|do it|run it|ship it|next|done|approved|merge|stop|cancel|please|let'?s go|let'?s start)";
 const TRIVIAL_CODING_ACK = new RegExp(`^${ACK_PHRASE}(?:[,;\\s]+${ACK_PHRASE})*[.!?, ]*$`, "i");
 
+const AFFIRMATIVE_ACK_WORD =
+  "(?:yes|yeah|yep|yup|ok|okay|sure|sounds good|looks good|lgtm|proceed|go ahead|do it|run it|ship it|approved|merge)";
+const AFFIRMATIVE_POLITE_FILLER = "(?:please|thanks|thank you)";
+const AFFIRMATIVE_ACK_TOKEN = `(?:${AFFIRMATIVE_ACK_WORD}|${AFFIRMATIVE_POLITE_FILLER})`;
+const AFFIRMATIVE_CODING_ACK = new RegExp(
+  `^${AFFIRMATIVE_ACK_TOKEN}(?:[,;\\s]+${AFFIRMATIVE_ACK_TOKEN})*[.!?, ]*$`,
+  "i",
+);
+const HAS_AFFIRMATIVE_ACK_WORD = new RegExp(`\\b${AFFIRMATIVE_ACK_WORD}\\b`, "i");
+
+export const CURATOR_PROPOSAL_TAIL_CHARS = 400;
+const PROPOSAL_TRAILING_QUESTION = /\?[\s*_)"'`\]]*$/;
+const PROPOSAL_TAIL_CUE =
+  /\b(?:recommend(?:ation)?|propos(?:e|al)|suggest(?:ion)?|shall (?:i|we)|should (?:i|we)|would you like|do you want|if you(?:'d| would)? like|let me know if you|if you approve|awaiting your (?:approval|decision|ruling)|option [a-c1-3])\b/i;
+
 const DURABLE_INTENT_SIGNAL =
   /\b(?:decid(?:e|ed|ing|ion)|prefer(?:s|red|ence)?|constraint|standing rule|always|never|must not|do not|don'?t|forget|retract|remove|delete|instead|switch(?:ed|ing)? to|replac(?:e|ed|ing)|chang(?:e|ed|ing) to|no longer|deprecated|requirement|policy|architecture|freeze|frozen|pin(?:ned)?|agreed|lesson|invariant|budget|cap|deadline|target|rollout|shadow|consent)\b/i;
 
@@ -412,6 +429,45 @@ export function isTrivialCodingAck(userText: string): boolean {
   return trimmed.length === 0 || (trimmed.length <= 28 && TRIVIAL_CODING_ACK.test(trimmed));
 }
 
+/** Whether a short acknowledgement expresses affirmative acceptance (for
+ * example "yes", "sounds good", "approved", "yes, please") rather than a flow
+ * instruction ("continue", "next", "done", "let's go"), a receipt ("thanks",
+ * "got it"), or a refusal ("no", "stop", "cancel"). */
+export function isAffirmativeCodingAck(userText: string): boolean {
+  const trimmed = userText.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= 28 &&
+    AFFIRMATIVE_CODING_ACK.test(trimmed) &&
+    HAS_AFFIRMATIVE_ACK_WORD.test(trimmed)
+  );
+}
+
+/** Whether an assistant message ends with a question or proposal that a short
+ * affirmative reply on the next turn could accept (checked over the trailing
+ * `CURATOR_PROPOSAL_TAIL_CHARS` UTF-16 code units). */
+export function endsWithProposal(assistantText: string): boolean {
+  const trimmed = assistantText.trim();
+  if (!trimmed) return false;
+  const tail =
+    trimmed.length <= CURATOR_PROPOSAL_TAIL_CHARS
+      ? trimmed
+      : trimmed.slice(trimmed.length - CURATOR_PROPOSAL_TAIL_CHARS);
+  return PROPOSAL_TRAILING_QUESTION.test(tail) || PROPOSAL_TAIL_CUE.test(tail);
+}
+
+/** Deterministic cross-turn acceptance rule (plan S3c): an affirmative
+ * acknowledgement whose previous turn in the same transcript ends with a
+ * proposal is admitted; flow words ("continue"), standalone receipts, negative
+ * replies, and transcripts opening with "yes" are not. */
+export function isProposalAcceptance(userText: string, prevAssistantText?: string): boolean {
+  return Boolean(
+    prevAssistantText &&
+      isAffirmativeCodingAck(userText) &&
+      endsWithProposal(prevAssistantText),
+  );
+}
+
 export function hasDurableIntentSignal(pair: CuratorTurnPair): boolean {
   return DURABLE_INTENT_SIGNAL.test(pair.user);
 }
@@ -420,23 +476,27 @@ export function hasDurableIntentSignal(pair: CuratorTurnPair): boolean {
 export type CuratorSkipReason = "trivial_ack" | "write_rate_throttle" | "dispatch_cap";
 
 /** Decide whether a coding-session turn should be sent to `POST /curator/turn`.
- * Always skips empty turns and trivial acknowledgements, always admits turns
- * with explicit durable/update/retraction user cues, and throttles routine
+ * Admits affirmative acknowledgements whose previous turn in the same
+ * transcript ended with a proposal (`proposal_acceptance`, plan S3c), skips all
+ * other empty turns and trivial acknowledgements (including flow words like
+ * "continue" and transcripts opening with "yes"), always admits turns with
+ * explicit durable/update/retraction user cues, and throttles routine
  * engineering turns once session write rate reaches `CURATOR_TARGET_WRITE_RATE`
  * (keeping coding-session writes <= 60/100 turns). `throttle: false` (shadow
  * mode) turns the write-rate throttle off so every eligible turn is sent.
- *
- * TODO(curator shadow plan, S3c): replace the blanket acknowledgement skip
- * with the deterministic acceptance rule (an affirmative acknowledgement whose
- * previous turn in the same transcript ends with a proposal is admitted; flow
- * words like "continue" are not), mirrored byte for byte in the curator's
- * dataset code. Until then shadow skips acknowledgements exactly as live does. */
+ * Mirrored byte for byte in `cognitive_rl.curator_data.shadow_replay`. */
 export function shouldCurateTurn(
   pair: CuratorTurnPair,
   state: CuratorThrottleState,
-  opts: { throttle?: boolean } = {},
-): { send: boolean; reason: "trivial_ack" | "durable_signal" | "write_rate_throttle" | "eligible" } {
+  opts: { throttle?: boolean; prevTurn?: CuratorTurnPair } = {},
+): {
+  send: boolean;
+  reason: "trivial_ack" | "proposal_acceptance" | "durable_signal" | "write_rate_throttle" | "eligible";
+} {
   if (isTrivialCodingAck(pair.user)) {
+    if (isProposalAcceptance(pair.user, opts.prevTurn?.assistant)) {
+      return { send: true, reason: "proposal_acceptance" };
+    }
     return { send: false, reason: "trivial_ack" };
   }
   if (hasDurableIntentSignal(pair)) {
@@ -481,10 +541,11 @@ export interface PreparedCuratorTurns {
 }
 
 interface OffsetTranscriptTurn extends TranscriptTurn {
+  startOffset: number;
   endOffset: number;
 }
 
-/** Extract user/assistant text turns with exact ending byte offsets inside the transcript file. */
+/** Extract user/assistant text turns with exact starting and ending byte offsets inside the transcript file. */
 function extractTranscriptTurnsWithOffsets(
   file: string,
   offset = 0,
@@ -497,6 +558,7 @@ function extractTranscriptTurnsWithOffsets(
   const turns: OffsetTranscriptTurn[] = [];
   let pos = start;
   while (pos <= lastNewline) {
+    const lineStart = pos;
     const nl = buffer.indexOf(0x0a, pos);
     if (nl < 0 || nl > lastNewline) break;
     const lineEnd = nl + 1;
@@ -516,7 +578,7 @@ function extractTranscriptTurnsWithOffsets(
     if (!raw) continue;
     const text = stripHarnessNoise(raw);
     if (!text) continue;
-    turns.push({ role: entry.type, text, endOffset: lineEnd });
+    turns.push({ role: entry.type, text, startOffset: lineStart, endOffset: lineEnd });
   }
   return { turns, nextOffset: lastNewline + 1 };
 }
@@ -524,9 +586,16 @@ function extractTranscriptTurnsWithOffsets(
 function pairOffsetTranscriptTurns(
   turns: OffsetTranscriptTurn[],
   maxChars = CURATOR_MAX_TURN_CHARS,
-): Array<{ pair: CuratorTurnPair; endOffset: number }> {
+  flushOpenUser = true,
+): {
+  pairs: Array<{ pair: CuratorTurnPair; endOffset: number }>;
+  leadingAssistant: string;
+  heldBackOffset?: number;
+} {
   const pairs: Array<{ pair: CuratorTurnPair; endOffset: number }> = [];
+  const leadingAsstParts: string[] = [];
   let curUser: string | undefined;
+  let curStartOffset = 0;
   let curEndOffset = 0;
   let asstParts: string[] = [];
 
@@ -537,6 +606,7 @@ function pairOffsetTranscriptTurns(
       if (user) pairs.push({ pair: { user, assistant }, endOffset: curEndOffset });
     }
     curUser = undefined;
+    curStartOffset = 0;
     curEndOffset = 0;
     asstParts = [];
   };
@@ -545,14 +615,26 @@ function pairOffsetTranscriptTurns(
     if (turn.role === "user") {
       flush();
       curUser = turn.text;
+      curStartOffset = turn.startOffset;
       curEndOffset = turn.endOffset;
     } else if (curUser !== undefined) {
       asstParts.push(turn.text);
       curEndOffset = turn.endOffset;
+    } else {
+      leadingAsstParts.push(turn.text);
     }
   }
-  flush();
-  return pairs;
+  let heldBackOffset: number | undefined;
+  if (curUser !== undefined && asstParts.length === 0 && !flushOpenUser) {
+    heldBackOffset = curStartOffset;
+  } else {
+    flush();
+  }
+  return {
+    pairs,
+    leadingAssistant: leadingAsstParts.join("\n"),
+    heldBackOffset,
+  };
 }
 
 /** Build bounded `POST /curator/turn` payloads from transcript bytes appended
@@ -577,6 +659,7 @@ export function buildCuratorTurnRequests(
     startSeq?: number;
     prevTurn?: CuratorTurnPair;
     throttleState?: CuratorThrottleState;
+    flushOpenUser?: boolean;
     maxTurnsPerDispatch?: number;
     nowIso?: string;
   },
@@ -585,8 +668,13 @@ export function buildCuratorTurnRequests(
   if (!spaceUid) {
     throw new Error("buildCuratorTurnRequests requires a non-empty spaceUid");
   }
-  const { turns, nextOffset } = extractTranscriptTurnsWithOffsets(transcriptPath, offset);
-  const offsetPairs = pairOffsetTranscriptTurns(turns);
+  const { turns, nextOffset: rawNextOffset } = extractTranscriptTurnsWithOffsets(transcriptPath, offset);
+  const { pairs: offsetPairs, leadingAssistant, heldBackOffset } = pairOffsetTranscriptTurns(
+    turns,
+    CURATOR_MAX_TURN_CHARS,
+    opts.flushOpenUser ?? true,
+  );
+  const nextOffset = heldBackOffset ?? rawNextOffset;
   const maxTurns = opts.maxTurnsPerDispatch ?? CURATOR_DEFAULT_MAX_TURNS_PER_DISPATCH;
   const startSeq = opts.startSeq ?? 0;
   const nowIso = opts.nowIso ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -599,6 +687,10 @@ export function buildCuratorTurnRequests(
   };
 
   let prev = opts.prevTurn;
+  if (prev && leadingAssistant) {
+    const merged = prev.assistant ? `${prev.assistant}\n${leadingAssistant}` : leadingAssistant;
+    prev = { user: prev.user, assistant: clipCuratorText(merged, CURATOR_MAX_TURN_CHARS) };
+  }
   let seq = startSeq;
   let evaluated = 0;
   let throttled = 0;
@@ -606,7 +698,7 @@ export function buildCuratorTurnRequests(
   const decisions: PreparedCuratorTurns["decisions"] = [];
 
   for (const { pair, endOffset } of offsetPairs) {
-    const verdict = shouldCurateTurn(pair, throttle, { throttle: !shadow });
+    const verdict = shouldCurateTurn(pair, throttle, { throttle: !shadow, prevTurn: prev });
     throttle.turnsEvaluated += 1;
     evaluated += 1;
     seq += 1;

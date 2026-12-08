@@ -12,7 +12,10 @@ import {
   clipCuratorText,
   CURATOR_CLIP_MARKER,
   CURATOR_MAX_TURN_CHARS,
+  endsWithProposal,
   hasDurableIntentSignal,
+  isAffirmativeCodingAck,
+  isProposalAcceptance,
   isTrivialCodingAck,
   pairTranscriptTurns,
   shouldCurateTurn,
@@ -763,5 +766,242 @@ describe("curator shadow mode: request shape, throttle and receipts", () => {
     expect(fs.readdirSync(runtimeDir).sort()).toEqual(
       [CURATOR_RECEIPT_ROTATED_FILE, path.basename(current)].sort(),
     );
+  });
+
+  it("admits affirmative 'yes' turns only after a same-transcript proposal and rejects flow words or opening 'yes' (S3c)", async () => {
+    expect(isAffirmativeCodingAck("yes")).toBe(true);
+    expect(isAffirmativeCodingAck("Yes, please!")).toBe(true);
+    expect(isAffirmativeCodingAck("sounds good, thanks")).toBe(true);
+    expect(isAffirmativeCodingAck("lgtm")).toBe(true);
+    expect(isAffirmativeCodingAck("continue")).toBe(false);
+    expect(isAffirmativeCodingAck("ok, continue")).toBe(false);
+    expect(isAffirmativeCodingAck("next")).toBe(false);
+    expect(isAffirmativeCodingAck("done")).toBe(false);
+    expect(isAffirmativeCodingAck("thanks")).toBe(false);
+    expect(isAffirmativeCodingAck("no, thanks")).toBe(false);
+
+    expect(endsWithProposal("Should I leave the migration for tomorrow's session?")).toBe(true);
+    expect(endsWithProposal("I recommend switching the worker queue to SQS.")).toBe(true);
+    expect(endsWithProposal("Build succeeded and all 142 tests passed.")).toBe(false);
+    expect(isProposalAcceptance("yes", undefined)).toBe(false);
+
+    // 1. A transcript opening with "yes" has no previous turn and is skipped.
+    const openingTranscript = path.join(dir, "opening-yes.jsonl");
+    writeTranscript(openingTranscript, [
+      { type: "user", message: { content: "yes" } },
+      { type: "assistant", message: { content: "Starting." } },
+    ]);
+    const openingPrep = buildCuratorTurnRequests(openingTranscript, "s-open-yes", 0, {
+      spaceUid: "space-1",
+      dryRun: true,
+      shadow: true,
+    });
+    expect(openingPrep.requests).toHaveLength(0);
+    expect(openingPrep.decisions.map((d) => d.skipReason)).toEqual(["trivial_ack"]);
+
+    // 2. Inside one transcript: proposal -> "yes" is admitted (with prev_turn attached);
+    //    proposal -> "continue" is skipped; status -> "ok" is skipped;
+    //    across incremental Stop dispatches, ledger.curatorLastTurn carries the proposal!
+    const transcript = path.join(dir, "proposal-flow.jsonl");
+    const runtimeDir = path.join(dir, "runtime-s3c");
+    writeTranscript(transcript, [
+      { type: "user", message: { content: "Check the Redis migration options." } },
+      { type: "assistant", message: { content: "Option A is in-place; shall we defer the Redis cutover to Friday?" } },
+    ]);
+    const client = mockClient({
+      curatorTurn: vi.fn(async () => ({ accepted_ops: [], refused_ops: [], shadow_route: true })),
+    });
+    await runClaudeHook(
+      { session_id: "s-accept", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+      client,
+      { runtimeDir, consent: onConsent(dir), curatorMode: "shadow", curatorDispatch: "sync" },
+    );
+    expect(client.curatorTurn).toHaveBeenCalledTimes(1);
+
+    // Append "yes" acceptance, then another proposal + "continue" flow word, then status + "ok".
+    fs.appendFileSync(
+      transcript,
+      `${[
+        { type: "user", message: { content: "Yes, please." } },
+        { type: "assistant", message: { content: "Deferred to Friday. Should I also update the runbook?" } },
+        { type: "user", message: { content: "continue" } },
+        { type: "assistant", message: { content: "Updated the runbook and ran lint." } },
+        { type: "user", message: { content: "ok" } },
+        { type: "assistant", message: { content: "All set." } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n")}\n`,
+      "utf8",
+    );
+    await runClaudeHook(
+      { session_id: "s-accept", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+      client,
+      { runtimeDir, consent: onConsent(dir), curatorMode: "shadow", curatorDispatch: "sync" },
+    );
+    // Only "Yes, please." was sent on the second dispatch; "continue" and "ok" were skipped.
+    expect(client.curatorTurn).toHaveBeenCalledTimes(2);
+    const secondCall = (client.curatorTurn as ReturnType<typeof vi.fn>).mock.calls[1][0];
+    expect(secondCall.turn.user).toBe("Yes, please.");
+    expect(secondCall.prev_turn.assistant).toContain("shall we defer the Redis cutover to Friday?");
+    expect(readReceipts(runtimeDir).map((r) => r.skip_reason)).toEqual([null, null, "trivial_ack", "trivial_ack"]);
+  });
+
+  it("completes a two-turn Stop batch over real HTTP within 2.5s including shadow timeout and rejects on mid-session allowlist removal (S3f)", async () => {
+    const http = await import("node:http");
+    let allowlisted = true;
+    let hostedCalls = 0;
+    const seenBodies: Array<Record<string, unknown>> = [];
+
+    const server = http.createServer(async (req, res) => {
+      if (req.method !== "POST" || req.url !== "/curator/turn") {
+        res.writeHead(404).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      seenBodies.push(body);
+
+      if (!allowlisted) {
+        // S3b / S3f: allowlist removal mid-session rejects shadow_only before any provider call.
+        if (body.shadow_only === true) {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: "shadow_only requires a dry run from an organization enabled for the curator shadow seat",
+              code: "curator_shadow_not_allowed",
+            }),
+          );
+          return;
+        }
+        hostedCalls += 1;
+      }
+
+      // First turn hits a 600ms server-side shadow seat timeout (returns 200 content-free failure);
+      // second turn returns an S2-shaped parsed reply. Both together must finish well inside 2.5s.
+      if (seenBodies.length === 1) {
+        await new Promise((r) => setTimeout(r, 600));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            turn_id: "dry_run",
+            space_uid: body.space_uid,
+            idempotent_replay: false,
+            dry_run: true,
+            shown_count: 0,
+            accepted_ops: [],
+            refused_ops: [],
+            shadow_route: true,
+            shadow_failure: "timeout",
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          turn_id: "dry_run",
+          space_uid: body.space_uid,
+          idempotent_replay: false,
+          dry_run: true,
+          shown_count: 2,
+          accepted_ops: [{ op: "remember", kind: "decision", text: "Use L40S BF16 with MTP:1." }],
+          refused_ops: [],
+          shadow_route: true,
+        }),
+      );
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address() as { port: number };
+    const endpoint = `http://127.0.0.1:${addr.port}/curator/turn`;
+
+    const httpClient = mockClient({
+      curatorTurn: async (body) => {
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const parsed = (await resp.json()) as Record<string, unknown>;
+        if (!resp.ok) {
+          throw Object.assign(new Error(String(parsed.error || `HTTP ${resp.status}`)), {
+            status: resp.status,
+            code: parsed.code,
+            body: parsed,
+          });
+        }
+        return parsed;
+      },
+    });
+
+    try {
+      const transcript = path.join(dir, "route-s3f.jsonl");
+      const runtimeDir = path.join(dir, "runtime-s3f");
+      writeTranscript(transcript, [
+        { type: "user", message: { content: "Benchmark vLLM on L40S BF16 with MTP:1." } },
+        { type: "assistant", message: { content: "Single-stream p95 is 2.0s at 94 tok/s. Adopt L40S BF16 MTP:1?" } },
+        { type: "user", message: { content: "Yes, approved." } },
+        { type: "assistant", message: { content: "Adopted L40S BF16 with MTP:1." } },
+      ]);
+
+      const t0 = Date.now();
+      await runClaudeHook(
+        { session_id: "s-route", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+        httpClient,
+        { runtimeDir, consent: onConsent(dir), curatorMode: "shadow", curatorDispatch: "sync" },
+      );
+      const elapsedMs = Date.now() - t0;
+      expect(elapsedMs).toBeLessThan(2_500);
+      expect(seenBodies).toHaveLength(2);
+      expect(seenBodies[0]).toMatchObject({ dry_run: true, shadow_only: true });
+      expect(seenBodies[0]).not.toHaveProperty("prompt_version");
+      expect(seenBodies[1]).toMatchObject({ dry_run: true, shadow_only: true });
+      expect(hostedCalls).toBe(0);
+
+      // Remove org from allowlist mid-session: next turn is rejected (403) with zero hosted calls
+      // and is not retried on subsequent Stop events.
+      allowlisted = false;
+      fs.appendFileSync(
+        transcript,
+        `${[
+          { type: "user", message: { content: "Pin max_tokens to 512 on the shadow seat." } },
+          { type: "assistant", message: { content: "Pinned max_tokens to 512." } },
+        ]
+          .map((l) => JSON.stringify(l))
+          .join("\n")}\n`,
+        "utf8",
+      );
+      await runClaudeHook(
+        { session_id: "s-route", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+        httpClient,
+        { runtimeDir, consent: onConsent(dir), curatorMode: "shadow", curatorDispatch: "sync" },
+      );
+      await runClaudeHook(
+        { session_id: "s-route", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+        httpClient,
+        { runtimeDir, consent: onConsent(dir), curatorMode: "shadow", curatorDispatch: "sync" },
+      );
+      expect(seenBodies).toHaveLength(3);
+      expect(hostedCalls).toBe(0);
+      const receipts = readReceipts(runtimeDir);
+      expect(receipts).toHaveLength(3);
+      expect(receipts[0]).toMatchObject({
+        http_status: 200,
+        shadow_route: true,
+        parsed_ok: false,
+        accepted_ops: 0,
+        failure: "timeout",
+        error_code: "timeout",
+      });
+      expect(receipts[1]).toMatchObject({ http_status: 200, shadow_route: true, parsed_ok: true, accepted_ops: 1, failure: null });
+      expect(receipts[2]).toMatchObject({
+        http_status: 403,
+        failure: "rejected",
+        error_code: "curator_shadow_not_allowed",
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -41,7 +41,7 @@ export interface CuratorReceipt {
   skip_reason: CuratorSkipReason | null;
   latency_ms: number | null;
   http_status: number | null;
-  /** The reply was an object with `accepted_ops` and `refused_ops` arrays. */
+  /** The reply was an object with `accepted_ops` and `refused_ops` arrays and no `shadow_failure`. */
   parsed_ok: boolean | null;
   accepted_ops: number | null;
   refused_ops: number | null;

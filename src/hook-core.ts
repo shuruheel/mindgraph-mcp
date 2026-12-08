@@ -2096,15 +2096,18 @@ async function dispatchCuratorTurns(
           turnsEvaluated: prevStats.turnsEvaluated,
           acceptedOps: prevStats.acceptedOps,
         },
+        flushOpenUser: input.hook_event_name === "SessionEnd",
         maxTurnsPerDispatch: limits.maxTurnsPerDispatch,
         nowIso: new Date(options.now ? options.now() : Date.now()).toISOString().replace(/\.\d{3}Z$/, "Z"),
       },
     );
     if (prepared.evaluated === 0) {
-      // Advance past tool-only / meta JSONL lines so subsequent hooks do not re-read them forever.
+      // Advance past tool-only / meta JSONL lines (or merge a late assistant
+      // completion onto the previous turn) so subsequent hooks do not re-read them forever.
       if (prepared.nextOffset > prevOffset) {
         withLedger(input.session_id, options, (current) => {
           current.curatorOffset = Math.max(current.curatorOffset ?? 0, prepared.nextOffset);
+          if (prepared.lastPair) current.curatorLastTurn = prepared.lastPair;
           return undefined;
         });
       }
@@ -2205,9 +2208,21 @@ async function dispatchCuratorTurns(
       try {
         const res = await withDeadline(ctx.postCurator(req.body), requestMs);
         const obj = object(res);
-        const parsedOk = Array.isArray(obj?.accepted_ops) && Array.isArray(obj?.refused_ops);
+        const shadowFailure = safeErrorCode(obj?.shadow_failure);
+        const hasArrays = Array.isArray(obj?.accepted_ops) && Array.isArray(obj?.refused_ops);
+        const parsedOk = hasArrays && shadowFailure === null;
         const acceptedHere = Array.isArray(obj?.accepted_ops) ? obj.accepted_ops.length : 0;
         const refusedHere = Array.isArray(obj?.refused_ops) ? obj.refused_ops.length : 0;
+        const failure: CuratorReceipt["failure"] =
+          shadowFailure !== null
+            ? shadowFailure === "timeout"
+              ? "timeout"
+              : shadowFailure === "invalid_reply"
+                ? "invalid_response"
+                : "http_error"
+            : hasArrays
+              ? null
+              : "invalid_response";
         outcomes.set(req.seq, {
           latencyMs: Date.now() - startedAt,
           httpStatus: 200,
@@ -2215,8 +2230,8 @@ async function dispatchCuratorTurns(
           accepted: acceptedHere,
           refused: refusedHere,
           shadowRoute: obj?.shadow_route === true,
-          failure: parsedOk ? null : "invalid_response",
-          errorCode: null,
+          failure,
+          errorCode: shadowFailure,
         });
         result.processed += 1;
         commit(req, { sent: 1, accepted: acceptedHere, refused: refusedHere });
