@@ -5,6 +5,8 @@
 ### Changed
 
 - **The session curator no longer runs inside the hook.** On `Stop`, `PreCompact` and `SessionEnd`, the hook now only checks whether the transcript has new turns and starts a detached background process that sends them, so curator latency no longer delays the session and no turn is dropped by the per-dispatch cap. One process per session at a time (a lock file in the runtime directory), 15 s per request, at most 50 turns per run, progress saved after each turn, and it stops at the first network or server error. Shadow receipts keep their format. `MINDGRAPH_HOOK_CURATOR_DISPATCH=sync` keeps the previous in-hook behaviour, which is also used when the process cannot be started.
+- **Short acceptance replies after a proposal are sent to the session curator.** When an assistant turn ends with a question or an explicit choice/confirmation prompt and the next reply is a short affirmative acknowledgement (`yes`, `ok`, `sounds good`, `go ahead`, `let's do that`, etc.), the turn is curated together with the preceding turn instead of being skipped as a bare acknowledgement. Non-acceptance acknowledgements, opening replies and `continue` remain skipped. In-flight user turns without an assistant reply are held back until the reply arrives (or `SessionEnd`), and server-side `shadow_failure` outcomes on HTTP 200 responses are recorded in shadow receipts.
+- **Hook prompt recall labels memories as a partial summary.** Prompt-injected recall blocks now carry the header `MindGraph recall (partial summary — source text is authoritative for exact values and unlisted details):` so exact values and unlisted details continue to be read from source text when available.
 
 ## 0.39.0 (2026-12-06, `next`)
 

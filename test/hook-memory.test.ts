@@ -6,6 +6,7 @@ import { runClaudeHook, type HookClient } from "../src/claude-hooks.js";
 import { previewCapture, readHookStats } from "../src/hook-core.js";
 import {
   extractTranscriptTurns,
+  PROMPT_RECALL_HEADER,
   promptRecallQuery,
   recallTermOverlap,
   redactSecrets,
@@ -96,11 +97,13 @@ describe("UserPromptSubmit recall", () => {
   it("renders one line per item with type, label, summary and source", () => {
     const block = renderPromptRecall(CONTEXT)!;
     expect(block.split("\n")).toEqual([
-      "MindGraph recall (bounded):",
+      PROMPT_RECALL_HEADER,
       "- [Decision] Bound prompt recall — Five items, 4,000 characters (source: Hermes README)",
       "- [Customer] Voya",
       "- [Article] Recall design — Article body",
     ]);
+    expect(PROMPT_RECALL_HEADER).toContain("partial summary");
+    expect(PROMPT_RECALL_HEADER).toContain("source text is authoritative");
     expect(renderPromptRecall({ graph: { nodes: [] } })).toBeUndefined();
   });
 
@@ -116,7 +119,7 @@ describe("UserPromptSubmit recall", () => {
   it("drops items below the relevance floor when the query is known", () => {
     // One shared word is not enough: the Article mentions only "recall".
     expect(renderPromptRecall(CONTEXT, "bound prompt recall")!.split("\n")).toEqual([
-      "MindGraph recall (bounded):",
+      PROMPT_RECALL_HEADER,
       "- [Decision] Bound prompt recall — Five items, 4,000 characters (source: Hermes README)",
     ]);
     const noise = {
@@ -143,7 +146,7 @@ describe("UserPromptSubmit recall", () => {
     );
     expect(roadmap).toBe("roadmap date unnecessary updates");
     expect(renderPromptRecall(noise, roadmap)!.split("\n")).toEqual([
-      "MindGraph recall (bounded):",
+      PROMPT_RECALL_HEADER,
       "- [Journal] Roadmap review 2026-10-30 — Queue re-ranked; the roadmap update moved Health first.",
     ]);
     // No usable term (numbers and two-letter fragments never count): inject nothing.

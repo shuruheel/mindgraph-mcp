@@ -297,6 +297,80 @@ describe("background curator dispatch", () => {
     expect(await work(client)).toEqual({ status: "ran", processed: 4 });
   });
 
+  it("holds back an in-flight user turn without an assistant reply (and merges late assistant completions) so proposal acceptance works", async () => {
+    fs.writeFileSync(transcript, routineLines(1));
+    let appendedOpenUser = false;
+    const client = okClient(async () => {
+      if (!appendedOpenUser) {
+        appendedOpenUser = true;
+        // User submits Turn 2 while worker is sending Turn 1 (assistant hasn't replied yet).
+        fs.appendFileSync(
+          transcript,
+          `${JSON.stringify({ type: "user", message: { content: "Check the Redis cutover options." } })}\n`,
+        );
+      }
+      return { accepted_ops: [], refused_ops: [], shadow_route: true };
+    });
+    // Worker sends Turn 1 and holds back the half-written Turn 2 instead of flushing assistant: "".
+    expect(await work(client)).toEqual({ status: "ran", processed: 1 });
+    expect(calls(client)).toHaveLength(1);
+
+    // Assistant now finishes Turn 2 with a proposal question, and worker runs at Stop.
+    fs.appendFileSync(
+      transcript,
+      `${JSON.stringify({ type: "assistant", message: { content: "Shall we defer the Redis cutover to Friday?" } })}\n`,
+    );
+    expect(await work(client)).toEqual({ status: "ran", processed: 1 });
+    expect(calls(client)).toHaveLength(2);
+    expect((calls(client)[1].turn as { assistant: string }).assistant).toContain("defer the Redis cutover to Friday?");
+
+    // User replies "Yes, please." on Turn 3 -> admitted as proposal_acceptance with Turn 2 in prev_turn.
+    fs.appendFileSync(
+      transcript,
+      `${[
+        { type: "user", message: { content: "Yes, please." } },
+        { type: "assistant", message: { content: "Deferred to Friday." } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n")}\n`,
+    );
+    expect(await work(client)).toEqual({ status: "ran", processed: 1 });
+    expect(calls(client)).toHaveLength(3);
+    expect((calls(client)[2].turn as { user: string }).user).toBe("Yes, please.");
+    expect((calls(client)[2].prev_turn as { assistant: string }).assistant).toContain("defer the Redis cutover to Friday?");
+
+    // Even if a mid-turn PreCompact flushed pre-tool assistant text before the final proposal line arrived,
+    // the subsequent Stop merges the trailing assistant proposal into curatorLastTurn so "Yes" still curates.
+    fs.appendFileSync(
+      transcript,
+      `${[
+        { type: "user", message: { content: "What about the backup window?" } },
+        { type: "assistant", message: { content: "Checking the schedule..." } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n")}\n`,
+    );
+    expect(await work(client)).toEqual({ status: "ran", processed: 1 });
+    // Late assistant completion after tool execution:
+    fs.appendFileSync(
+      transcript,
+      `${JSON.stringify({ type: "assistant", message: { content: "Should we move backups to 03:00 UTC?" } })}\n`,
+    );
+    expect(await work(client)).toEqual({ status: "ran", processed: 0 });
+    fs.appendFileSync(
+      transcript,
+      `${[
+        { type: "user", message: { content: "yes" } },
+        { type: "assistant", message: { content: "Moved backups to 03:00 UTC." } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n")}\n`,
+    );
+    expect(await work(client)).toEqual({ status: "ran", processed: 1 });
+    expect(calls(client)).toHaveLength(5);
+    expect((calls(client)[4].prev_turn as { assistant: string }).assistant).toContain("move backups to 03:00 UTC?");
+  });
+
   it("a 403 refusal advances; a network error stops the worker and keeps the offset", async () => {
     fs.writeFileSync(transcript, routineLines(3));
     const refusal = Object.assign(new Error("refused"), { status: 403, code: "curator_shadow_not_allowed" });

@@ -551,7 +551,7 @@ describe("session block: what the read covers", () => {
     };
     const stated = await ask(1);
     expect(stated.context!.split("\n")).toEqual([
-      "MindGraph recall (bounded):",
+      "MindGraph recall (partial summary — source text is authoritative for exact values and unlisted details):",
       "5 recalled lines left out: this context's 600-token memory budget is spent.",
     ]);
     const silent = await ask(2);
