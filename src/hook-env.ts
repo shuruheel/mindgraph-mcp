@@ -41,6 +41,10 @@ export interface HookEnv {
   capture?: boolean;
   /** Per-turn session curator hook mode (default off; shadow-first via --curator). */
   curatorMode?: CuratorMode;
+  /** Optional override for live session write-rate ceiling (e.g. 1.1 for v4 100/100 curator). */
+  curatorTargetWriteRate?: number;
+  /** Optional opt-in to record 0600 per-turn curator receipts in live mode too. */
+  curatorReceipts?: boolean;
 }
 
 /**
@@ -374,6 +378,14 @@ function hookEnvFromRecord(parsed: Record<string, unknown>): HookEnv {
         : undefined,
     capture: typeof parsed.capture === "boolean" ? parsed.capture : undefined,
     curatorMode: parseCuratorMode(parsed.curatorMode),
+    curatorTargetWriteRate:
+      typeof parsed.curatorTargetWriteRate === "number" &&
+      Number.isFinite(parsed.curatorTargetWriteRate) &&
+      parsed.curatorTargetWriteRate > 0
+        ? parsed.curatorTargetWriteRate
+        : undefined,
+    curatorReceipts:
+      typeof parsed.curatorReceipts === "boolean" ? parsed.curatorReceipts : undefined,
   };
 }
 
@@ -400,11 +412,15 @@ export function resolvedHookFeatures(stored: HookEnv): {
   promptRecall: boolean;
   capture: boolean;
   curatorMode: CuratorMode;
+  curatorTargetWriteRate?: number;
+  curatorReceipts: boolean;
 } {
   return {
     promptRecall: stored.promptRecall === true,
     capture: stored.capture === true,
     curatorMode: stored.curatorMode ?? "off",
+    curatorTargetWriteRate: stored.curatorTargetWriteRate,
+    curatorReceipts: stored.curatorReceipts === true,
   };
 }
 
@@ -549,6 +565,8 @@ export function saveHookEnv(
         promptRecall: env.promptRecall ?? existing.promptRecall,
         capture: env.capture ?? existing.capture,
         curatorMode: env.curatorMode ?? existing.curatorMode,
+        curatorTargetWriteRate: existing.curatorTargetWriteRate,
+        curatorReceipts: existing.curatorReceipts,
       };
       // The opt-in is written under its own key; the legacy `promptRecall` key
       // is dropped on every write (RETIRED_KEYS). Every other key, the consent

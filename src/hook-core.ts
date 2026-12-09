@@ -210,6 +210,10 @@ export interface HookRuntimeOptions {
   capture?: boolean;
   /** Per-turn session curator hook mode (default "off"; shadow-first via "shadow"). */
   curatorMode?: CuratorMode;
+  /** Optional override for live session write-rate ceiling (e.g. 1.1 for v4 100/100 curator). */
+  curatorTargetWriteRate?: number;
+  /** Optional opt-in to record 0600 per-turn curator receipts in live mode too. */
+  curatorReceipts?: boolean;
   /** Curator deadline: in "sync", for the whole dispatch (default 2.5 s at
    * Stop, 3 s otherwise); in the background worker, per request (default
    * 15 s). Fails open. */
@@ -1981,8 +1985,9 @@ interface CuratorContext {
   spaceUid: string;
   transcriptPath: string;
   postCurator: (body: Record<string, unknown>) => Promise<unknown>;
-  /** Shadow receipts directory; undefined in live mode. */
+  /** Receipts directory (always in shadow mode; opt-in via curatorReceipts / env in live mode). */
   receiptDir?: string;
+  targetWriteRate?: number;
 }
 
 /** The gates shared by the hook and the worker: the user's stored mode, the
@@ -2004,8 +2009,20 @@ function curatorContext(
   if (!postCurator) return undefined;
   // Resolved outside any try so a refused home stops the hook instead of
   // being swallowed as a fail-open curator error.
-  const receiptDir = mode === "shadow" ? runtimeDir(options) : undefined;
-  return { mode, spaceUid, transcriptPath: input.transcript_path, postCurator, receiptDir };
+  const liveReceipts =
+    options.curatorReceipts === true || process.env.MINDGRAPH_HOOK_CURATOR_RECEIPTS === "on";
+  const envRate = Number(process.env.MINDGRAPH_HOOK_CURATOR_TARGET_WRITE_RATE);
+  const targetWriteRate =
+    Number.isFinite(envRate) && envRate > 0 ? envRate : options.curatorTargetWriteRate;
+  const receiptDir = mode === "shadow" || liveReceipts ? runtimeDir(options) : undefined;
+  return {
+    mode,
+    spaceUid,
+    transcriptPath: input.transcript_path,
+    postCurator,
+    receiptDir,
+    targetWriteRate,
+  };
 }
 
 /** `curatorDispatch` from the options, else MINDGRAPH_HOOK_CURATOR_DISPATCH,
@@ -2098,6 +2115,7 @@ async function dispatchCuratorTurns(
         },
         flushOpenUser: input.hook_event_name === "SessionEnd",
         maxTurnsPerDispatch: limits.maxTurnsPerDispatch,
+        targetWriteRate: ctx.targetWriteRate,
         nowIso: new Date(options.now ? options.now() : Date.now()).toISOString().replace(/\.\d{3}Z$/, "Z"),
       },
     );
