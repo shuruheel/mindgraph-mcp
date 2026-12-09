@@ -72,15 +72,15 @@ describe("generated tool schemas — structural sanity", () => {
       type: "integer",
       minimum: 50,
       maximum: 32_000,
-      default: 2_000,
     });
+    expect(props.chunk_size.default).toBeUndefined();
     expect(props.chunk_overlap).toMatchObject({
       minimum: 0,
       maximum: 0.9,
-      default: 0.1,
     });
-    expect(props.chunk_size.description).toContain("tokens");
-    expect(props.chunk_overlap.description).toContain("Fractional");
+    expect(props.chunk_overlap.default).toBeUndefined();
+    expect(props.chunk_size.description).toContain("token");
+    expect(props.chunk_overlap.description).toContain("fractional");
   });
 
   it("publishes a deterministic rendered-output budget for retrieval", () => {

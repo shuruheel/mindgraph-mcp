@@ -1074,17 +1074,15 @@ export const TOOLS: Tool[] = [
           type: "integer",
           minimum: 50,
           maximum: 32000,
-          default: 2000,
           description:
-            "Maximum tokens per chunk for document or session ingestion (default: 2000)",
+            "Optional fixed passage token ceiling override for document or session ingestion. Omit to use dynamic structure-aware chunking.",
         },
         chunk_overlap: {
           type: "number",
           minimum: 0,
           maximum: 0.9,
-          default: 0.1,
           description:
-            "Fractional overlap between adjacent chunks for document or session ingestion (default: 0.1; maximum: 0.9)",
+            "Optional fractional overlap between adjacent chunks (0.0 to 0.9). Omit to use dynamic zero-overlap chunking.",
         },
         job_id: {
           type: "string",
