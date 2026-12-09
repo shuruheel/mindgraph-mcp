@@ -488,7 +488,7 @@ export type CuratorSkipReason = "trivial_ack" | "write_rate_throttle" | "dispatc
 export function shouldCurateTurn(
   pair: CuratorTurnPair,
   state: CuratorThrottleState,
-  opts: { throttle?: boolean; prevTurn?: CuratorTurnPair } = {},
+  opts: { throttle?: boolean; prevTurn?: CuratorTurnPair; targetWriteRate?: number } = {},
 ): {
   send: boolean;
   reason: "trivial_ack" | "proposal_acceptance" | "durable_signal" | "write_rate_throttle" | "eligible";
@@ -502,10 +502,16 @@ export function shouldCurateTurn(
   if (hasDurableIntentSignal(pair)) {
     return { send: true, reason: "durable_signal" };
   }
+  const targetRate =
+    typeof opts.targetWriteRate === "number" &&
+    Number.isFinite(opts.targetWriteRate) &&
+    opts.targetWriteRate > 0
+      ? opts.targetWriteRate
+      : CURATOR_TARGET_WRITE_RATE;
   if (
     opts.throttle !== false &&
     state.turnsEvaluated >= CURATOR_THROTTLE_WARMUP_TURNS &&
-    state.acceptedOps / Math.max(1, state.turnsEvaluated) >= CURATOR_TARGET_WRITE_RATE
+    state.acceptedOps / Math.max(1, state.turnsEvaluated) >= targetRate
   ) {
     return { send: false, reason: "write_rate_throttle" };
   }
@@ -661,6 +667,7 @@ export function buildCuratorTurnRequests(
     throttleState?: CuratorThrottleState;
     flushOpenUser?: boolean;
     maxTurnsPerDispatch?: number;
+    targetWriteRate?: number;
     nowIso?: string;
   },
 ): PreparedCuratorTurns {
@@ -698,7 +705,11 @@ export function buildCuratorTurnRequests(
   const decisions: PreparedCuratorTurns["decisions"] = [];
 
   for (const { pair, endOffset } of offsetPairs) {
-    const verdict = shouldCurateTurn(pair, throttle, { throttle: !shadow, prevTurn: prev });
+    const verdict = shouldCurateTurn(pair, throttle, {
+      throttle: !shadow,
+      prevTurn: prev,
+      targetWriteRate: opts.targetWriteRate,
+    });
     throttle.turnsEvaluated += 1;
     evaluated += 1;
     seq += 1;

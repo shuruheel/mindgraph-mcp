@@ -648,6 +648,26 @@ describe("curator shadow mode: request shape, throttle and receipts", () => {
     });
   });
 
+  it("supports opt-in live receipts and custom targetWriteRate for v4 100/100 curator", async () => {
+    const transcript = path.join(dir, "live-v4.jsonl");
+    const runtimeDir = path.join(dir, "runtime-v4");
+    routineTranscript(transcript, 1);
+    const client = mockClient();
+    await runClaudeHook(
+      { session_id: "s-live-v4", cwd: dir, hook_event_name: "Stop", transcript_path: transcript },
+      client,
+      { runtimeDir, consent: onConsent(dir), curatorMode: "live", curatorReceipts: true, curatorTargetWriteRate: 1.1 },
+    );
+    expect(client.curatorTurn).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(curatorReceiptPath(runtimeDir))).toBe(true);
+    const verdict = shouldCurateTurn(
+      { user: "Explain how the indexing works in cozo.", assistant: "It uses HNSW." },
+      { turnsEvaluated: 10, acceptedOps: 9 },
+      { throttle: true, targetWriteRate: 1.1 },
+    );
+    expect(verdict.send).toBe(true);
+  });
+
   it("writes no receipts in live mode", async () => {
     const transcript = path.join(dir, "live.jsonl");
     const runtimeDir = path.join(dir, "runtime");

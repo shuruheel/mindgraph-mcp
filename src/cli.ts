@@ -760,7 +760,8 @@ async function runCuratorWorkerCommand(positionals: string[]): Promise<void> {
   };
   const decision = await resolveRuntimeConsent(eventDirectory(input), { refresh: "never", local: true });
   if (decision.state !== "on") return;
-  const features = resolvedHookFeatures(loadHookEnv());
+  const stored = loadHookEnv();
+  const features = resolvedHookFeatures(stored);
   if (features.curatorMode === "off") return;
   let creds;
   try {
@@ -788,6 +789,8 @@ async function runCuratorWorkerCommand(positionals: string[]): Promise<void> {
     reinjectUnchangedCompact: false,
     consent: decision,
     curatorMode: features.curatorMode,
+    curatorTargetWriteRate: stored.curatorTargetWriteRate,
+    curatorReceipts: stored.curatorReceipts === true,
     agentId: process.env.MINDGRAPH_AGENT_ID || creds.agentId,
   });
 }
@@ -1258,6 +1261,8 @@ async function main(): Promise<void> {
           promptRecall: features.promptRecall,
           capture: features.capture,
           curatorMode: features.curatorMode,
+          curatorTargetWriteRate: stored.curatorTargetWriteRate,
+          curatorReceipts: stored.curatorReceipts === true,
           // The curator's turns are sent by a detached worker started from
           // this same runner (MINDGRAPH_HOOK_CURATOR_DISPATCH=sync keeps them
           // inside the hook).
