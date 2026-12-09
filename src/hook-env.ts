@@ -412,15 +412,11 @@ export function resolvedHookFeatures(stored: HookEnv): {
   promptRecall: boolean;
   capture: boolean;
   curatorMode: CuratorMode;
-  curatorTargetWriteRate?: number;
-  curatorReceipts: boolean;
 } {
   return {
     promptRecall: stored.promptRecall === true,
     capture: stored.capture === true,
     curatorMode: stored.curatorMode ?? "off",
-    curatorTargetWriteRate: stored.curatorTargetWriteRate,
-    curatorReceipts: stored.curatorReceipts === true,
   };
 }
 
