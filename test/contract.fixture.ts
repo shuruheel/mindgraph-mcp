@@ -38,7 +38,7 @@ export const RETRIEVE_ACTIONS = [
  */
 export const ENDPOINT_ACTIONS: Record<string, readonly string[]> = {
   "/reality/capture": ["source", "snippet", "observation"],
-  "/reality/entity": ["create", "alias", "resolve", "fuzzy_resolve", "merge", "relate"],
+  "/reality/entity": ["create", "alias", "resolve", "fuzzy_resolve", "resolve_identity", "merge", "relate"],
   "/epistemic/inquiry": [
     "hypothesis",
     "theory",
