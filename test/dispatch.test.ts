@@ -1236,3 +1236,71 @@ describe("unknown tool / unknown action handling", () => {
     expect(payload(r).error).toBe("boom");
   });
 });
+
+describe("recursive-Datalog retrieve/traverse dispatch", () => {
+  it("dispatches forage (with date-only as_of normalization), pareto_paths, atms_support, cycles, thematic_highways, and context include_forage", async () => {
+    await handleTool(client, "mindgraph_retrieve", {
+      action: "forage",
+      query: "Zephyr Harbor",
+      k: 8,
+      as_of: "2026-09-01",
+    });
+    expect(client.retrieve).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "forage",
+        query: "Zephyr Harbor",
+        k: 8,
+        occurred_before: "2026-09-01~",
+      }),
+    );
+
+    await handleTool(client, "mindgraph_retrieve", {
+      action: "context",
+      query: "Zephyr Harbor",
+      include_forage: false,
+    });
+    expect(client.retrieveContext).toHaveBeenCalledWith(
+      expect.objectContaining({ query: "Zephyr Harbor", include_forage: false }),
+    );
+
+    await handleTool(client, "mindgraph_retrieve", {
+      action: "pareto_paths",
+      start_uid: "n1",
+      end_uid: "n2",
+      max_depth: 4,
+    });
+    expect(client.traverse).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "pareto_paths", start_uid: "n1", end_uid: "n2", max_hops: 4 }),
+    );
+
+    await handleTool(client, "mindgraph_retrieve", {
+      action: "atms_support",
+      start_uid: "n1",
+      target_uids: ["n2"],
+      max_depth: 6,
+    });
+    expect(client.traverse).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "atms_support", start_uid: "n1", target_uids: ["n2"], max_hops: 6 }),
+    );
+
+    await handleTool(client, "mindgraph_retrieve", {
+      action: "cycles",
+      start_uid: "n1",
+      edge_types: ["SUPERSEDES"],
+      max_depth: 8,
+    });
+    expect(client.traverse).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "cycles", start_uid: "n1", edge_types: ["SUPERSEDES"], max_hops: 8 }),
+    );
+
+    await handleTool(client, "mindgraph_retrieve", {
+      action: "thematic_highways",
+      start_uid: "n1",
+      k: 5,
+      max_distance: 0.45,
+    });
+    expect(client.traverse).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "thematic_highways", start_uid: "n1", k: 5, max_distance: 0.45 }),
+    );
+  });
+});

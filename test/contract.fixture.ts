@@ -17,6 +17,7 @@ export const RETRIEVE_ACTIONS = [
   "text",
   "semantic",
   "hybrid",
+  "forage",
   "active_goals",
   "open_questions",
   "weak_claims",
@@ -112,7 +113,18 @@ export const ENDPOINT_ACTIONS: Record<string, readonly string[]> = {
     "get_executions",
   ],
   "/retrieve": [...RETRIEVE_ACTIONS],
-  "/traverse": ["chain", "neighborhood", "path", "subgraph"],
+  "/traverse": [
+    "chain",
+    "neighborhood",
+    "path",
+    "subgraph",
+    "top_k_paths",
+    "epistemic_support",
+    "pareto_paths",
+    "atms_support",
+    "cycles",
+    "thematic_highways",
+  ],
   // REST read, no action field: what on a project waits for a person (agents workspace).
   "/v1/projects/{project_uid}/decisions": ["GET"],
   "/evolve": [
