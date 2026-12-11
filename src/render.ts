@@ -808,6 +808,113 @@ export function renderTraversal(response: unknown, maxChars?: number): string | 
     ];
     return assemble("# Graph traversal (epistemic_support)", sections, state, maxChars);
   }
+  if (body.mode === "forage") {
+    const state: RenderState = { bounded: false, omitted: 0 };
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    const items = rawItems
+      .map((raw) => obj(raw))
+      .filter((it): it is Rec => Boolean(it))
+      .map((it, i) => {
+        const label = clip(it.label, LABEL_MAX, state) || str(it.uid) || "(item)";
+        const uid = str(it.uid) || "?";
+        const nt = str(it.node_type) || "Node";
+        const score = num(it.score);
+        const summ = clip(it.summary, SUMMARY_MAX, state);
+        const head = `${i + 1}. [${nt}] ${label} (${uid}${score !== undefined ? `, score ${score.toFixed(2)}` : ""})`;
+        return summ ? `${head}\n   ${summ}` : head;
+      });
+    const sections: Section[] = [
+      {
+        heading: "## Forage Summary",
+        items: [
+          `- stop_reason: ${str(body.stop_reason) || "unknown"}`,
+          `- returned_count: ${num(body.returned_count) ?? items.length}, bridge_count: ${num(body.bridge_count) ?? 0}, inhibited_count: ${num(body.inhibited_count) ?? 0}`,
+        ],
+      },
+      { heading: "## Items", items: items.length > 0 ? items : ["(no items found)"] },
+    ];
+    return assemble("# Memory forage", sections, state, maxChars);
+  }
+  if (body.mode === "pareto_paths") {
+    const state: RenderState = { bounded: false, omitted: 0 };
+    const rawFrontier = Array.isArray(body.frontier) ? body.frontier : [];
+    const items = rawFrontier
+      .map((raw) => obj(raw))
+      .filter((f): f is Rec => Boolean(f))
+      .map(
+        (f, i) =>
+          `${i + 1}. ${str(f.label) || str(f.node_uid) || "?"} (${str(f.node_uid) || "?"}) — uncertainty=${num(f.uncertainty_tier) ?? "?"}, staleness=${num(f.staleness_tier) ?? "?"}, hub_dilution=${num(f.hub_dilution_tier) ?? "?"}`,
+      );
+    return assemble(
+      "# Graph traversal (pareto_paths)",
+      [{ heading: "## Pareto Frontier", items: items.length > 0 ? items : ["(empty frontier)"] }],
+      state,
+      maxChars,
+    );
+  }
+  if (body.mode === "atms_support") {
+    const state: RenderState = { bounded: false, omitted: 0 };
+    const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+    const items = rawTargets
+      .map((raw) => obj(raw))
+      .filter((t): t is Rec => Boolean(t))
+      .map((t, i) => {
+        const wits = Array.isArray(t.minimal_witnesses) ? t.minimal_witnesses : [];
+        const trunc = t.witness_limit_reached === true ? " [witness limit reached]" : "";
+        const head = `${i + 1}. ${clip(t.label, LABEL_MAX, state) || str(t.node_uid) || "?"} (${str(t.node_uid) || "?"}) — status: ${str(t.status) || "unknown"} (${wits.length} minimal environments)${trunc}`;
+        const envLines = wits
+          .map((raw) => obj(raw))
+          .filter((w): w is Rec => Boolean(w))
+          .map((w) => {
+            const labels = Array.isArray(w.labels) ? w.labels.map(String) : [];
+            const uids = Array.isArray(w.assumption_uids) ? w.assumption_uids.map(String) : [];
+            const desc = labels.length > 0 ? labels.join(" ∧ ") : uids.join(" ∧ ");
+            return uids.length > 0 ? `   witness: ${desc} (${uids.join(", ")})` : `   witness: ${desc}`;
+          });
+        return envLines.length > 0 ? `${head}\n${envLines.join("\n")}` : head;
+      });
+    return assemble(
+      "# Graph traversal (atms_support)",
+      [{ heading: "## ATMS Support", items: items.length > 0 ? items : ["(no targets)"] }],
+      state,
+      maxChars,
+    );
+  }
+  if (body.mode === "cycles") {
+    const state: RenderState = { bounded: false, omitted: 0 };
+    const rawCycles = Array.isArray(body.cycles) ? body.cycles : [];
+    const items = rawCycles
+      .map((raw) => obj(raw))
+      .filter((c): c is Rec => Boolean(c))
+      .map((c, i) => {
+        const labels = Array.isArray(c.labels) ? c.labels.map(String) : [];
+        const uids = Array.isArray(c.node_uids) ? c.node_uids.map(String) : [];
+        return `${i + 1}. ${labels.length > 0 ? labels.join(" ↔ ") : uids.join(" ↔ ")} (${uids.join(", ")})`;
+      });
+    return assemble(
+      "# Graph traversal (cycles)",
+      [{ heading: "## Strongly Connected Components", items: items.length > 0 ? items : ["(no cycles detected)"] }],
+      state,
+      maxChars,
+    );
+  }
+  if (body.mode === "thematic_highways") {
+    const state: RenderState = { bounded: false, omitted: 0 };
+    const rawNeighbors = Array.isArray(body.neighbors) ? body.neighbors : [];
+    const items = rawNeighbors
+      .map((raw) => obj(raw))
+      .filter((n): n is Rec => Boolean(n))
+      .map((n, i) => {
+        const dist = num(n.distance);
+        return `${i + 1}. ${str(n.label) || str(n.node_uid) || "?"} (${str(n.node_uid) || "?"}) — layer ${num(n.layer) ?? "?"}, dist ${dist !== undefined ? dist.toFixed(3) : "?"}`;
+      });
+    return assemble(
+      "# Graph traversal (thematic_highways)",
+      [{ heading: "## Thematic Highway Neighbors", items: items.length > 0 ? items : ["(no upper-layer neighbors)"] }],
+      state,
+      maxChars,
+    );
+  }
   const container = obj(body.graph) ?? body;
   const rawNodes = Array.isArray(container.nodes) ? container.nodes : [];
   const nodes = rawNodes.filter(isNodeShaped);

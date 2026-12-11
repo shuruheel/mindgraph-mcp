@@ -641,4 +641,44 @@ describe("review regressions — real wire shapes", () => {
     expect(text).toContain("# active goals (5 of 30)");
     expect(text).not.toContain("goal-7");
   });
+
+  it("renders forage, pareto_paths, atms_support, cycles, and thematic_highways wire modes", () => {
+    const forage = renderTraversal({
+      mode: "forage",
+      stop_reason: "sufficient",
+      bridge_count: 1,
+      inhibited_count: 2,
+      returned_count: 1,
+      items: [{ uid: "m1", node_type: "Milestone", label: "Rollback done", summary: "Shipped", score: 12.5 }],
+    })!;
+    expect(forage).toContain("# Memory forage");
+    expect(forage).toContain("Rollback done");
+
+    const pareto = renderTraversal({
+      mode: "pareto_paths",
+      frontier: [{ node_uid: "n1", label: "Fast path", uncertainty_tier: 1, staleness_tier: 0, hub_dilution_tier: 1 }],
+    })!;
+    expect(pareto).toContain("pareto_paths");
+    expect(pareto).toContain("Fast path");
+
+    const atms = renderTraversal({
+      mode: "atms_support",
+      targets: [{ node_uid: "c1", label: "Claim", status: "supported", minimal_witnesses: [{ assumption_uids: ["p1"], labels: ["P1"] }] }],
+    })!;
+    expect(atms).toContain("atms_support");
+    expect(atms).toContain("1 minimal environments");
+
+    const cycles = renderTraversal({
+      mode: "cycles",
+      cycles: [{ component_id: 0, node_uids: ["a", "b"], labels: ["A", "B"] }],
+    })!;
+    expect(cycles).toContain("A ↔ B");
+
+    const hw = renderTraversal({
+      mode: "thematic_highways",
+      neighbors: [{ node_uid: "h1", label: "Highway topic", layer: -1, distance: 0.312 }],
+    })!;
+    expect(hw).toContain("Highway topic");
+    expect(hw).toContain("layer -1");
+  });
 });

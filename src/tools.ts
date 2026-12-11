@@ -763,6 +763,7 @@ export const TOOLS: Tool[] = [
             "context",
             "semantic",
             "hybrid",
+            "forage",
             "active_goals",
             "open_questions",
             "weak_claims",
@@ -778,6 +779,10 @@ export const TOOLS: Tool[] = [
             "subgraph",
             "top_k_paths",
             "epistemic_support",
+            "pareto_paths",
+            "atms_support",
+            "cycles",
+            "thematic_highways",
             "document_index",
           ],
           description: "Retrieval or traversal strategy",
@@ -802,15 +807,22 @@ export const TOOLS: Tool[] = [
         },
         start_uid: {
           type: "string",
-          description: "Starting node UID (for chain, neighborhood, path, subgraph, top_k_paths, epistemic_support)",
+          description:
+            "Starting node UID (for chain, neighborhood, path, subgraph, top_k_paths, epistemic_support, pareto_paths, atms_support, cycles, thematic_highways)",
         },
         end_uid: {
           type: "string",
-          description: "Target node UID (for path)",
+          description: "Target node UID (for path, top_k_paths, optional for pareto_paths)",
+        },
+        target_uids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Additional target/seed node UIDs (for atms_support, cycles; max 50 total)",
         },
         max_depth: {
           type: "number",
-          description: "Maximum traversal depth (for chain, neighborhood, path, subgraph)",
+          description:
+            "Maximum traversal depth / hops (for chain, neighborhood, path, subgraph, top_k_paths, epistemic_support, pareto_paths, atms_support, cycles)",
         },
         direction: {
           type: "string",
@@ -898,11 +910,21 @@ export const TOOLS: Tool[] = [
         },
         k: {
           type: "number",
-          description: "top_k_paths / epistemic_support action: number of chains or paths to return (default 3, cap 25)",
+          description:
+            "top_k_paths / epistemic_support / forage / thematic_highways: result count cap",
         },
         max_cost: {
           type: "number",
           description: "top_k_paths action: optional cost ceiling for returned paths",
+        },
+        max_distance: {
+          type: "number",
+          description: "thematic_highways action: max upper-layer HNSW cosine distance (default 0.55)",
+        },
+        include_forage: {
+          type: "boolean",
+          description:
+            "context action: override default-on cross-tree foraging (false to disable, true to force execution; telemetry appears under format='json')",
         },
         include_chunks: {
           type: "boolean",
@@ -2773,6 +2795,9 @@ async function handleRetrieve(
     explain,
     k,
     max_cost,
+    max_distance,
+    target_uids,
+    include_forage,
     agent_id,
   } = args as {
     action: string;
@@ -2781,6 +2806,7 @@ async function handleRetrieve(
     query?: string;
     start_uid?: string;
     end_uid?: string;
+    target_uids?: string[];
     max_depth?: number;
     direction?: string;
     edge_types?: string[];
@@ -2794,6 +2820,7 @@ async function handleRetrieve(
     include_chunks?: boolean;
     include_documents?: boolean;
     include_graph?: boolean;
+    include_forage?: boolean;
     graph_expansion_limit?: number;
     graph_max_depth?: number;
     confidence_min?: number;
@@ -2808,6 +2835,7 @@ async function handleRetrieve(
     explain?: boolean;
     k?: number;
     max_cost?: number;
+    max_distance?: number;
     agent_id?: string;
   };
 
@@ -2852,6 +2880,7 @@ async function handleRetrieve(
           known_on: knownOn,
           retrieval_mode,
           include_graph,
+          ...(include_forage !== undefined ? { include_forage } : {}),
           graph_expansion_limit: graph_expansion_limit ?? 3,
           graph_max_depth: graph_max_depth ?? 2,
           // Evidence plan R2: the server's canonical rendering under a token
@@ -3096,6 +3125,74 @@ async function handleRetrieve(
           start_uid,
           k,
           max_hops: max_depth,
+        } as any),
+        (raw) => renderTraversal(raw, max_output_chars),
+      );
+
+    case "forage": {
+      if (!query) return err("query is required for forage retrieval");
+      const trimmedAsOf = typeof as_of === "string" ? as_of.trim() : "";
+      const occurredBefore = trimmedAsOf
+        ? /^\d{4}(?:-\d{2}(?:-\d{2})?)?$/.test(trimmedAsOf)
+          ? `${trimmedAsOf}~`
+          : trimmedAsOf
+        : undefined;
+      return rendered(
+        await client.retrieve({
+          action: "forage",
+          query,
+          k: k ?? limit,
+          ...(occurredBefore ? { occurred_before: occurredBefore } : {}),
+        } as any),
+        (raw) => renderTraversal(raw, max_output_chars),
+      );
+    }
+
+    case "pareto_paths":
+      if (!start_uid) return err("start_uid is required for pareto_paths");
+      return rendered(
+        await client.traverse({
+          action: "pareto_paths",
+          start_uid,
+          end_uid,
+          max_hops: max_depth,
+        } as any),
+        (raw) => renderTraversal(raw, max_output_chars),
+      );
+
+    case "atms_support":
+      if (!start_uid) return err("start_uid is required for atms_support");
+      return rendered(
+        await client.traverse({
+          action: "atms_support",
+          start_uid,
+          target_uids,
+          max_hops: max_depth,
+        } as any),
+        (raw) => renderTraversal(raw, max_output_chars),
+      );
+
+    case "cycles":
+      if (!start_uid) return err("start_uid is required for cycles");
+      return rendered(
+        await client.traverse({
+          action: "cycles",
+          start_uid,
+          target_uids,
+          edge_types,
+          max_hops: max_depth,
+        } as any),
+        (raw) => renderTraversal(raw, max_output_chars),
+      );
+
+    case "thematic_highways":
+      if (!start_uid) return err("start_uid is required for thematic_highways");
+      return rendered(
+        await client.traverse({
+          action: "thematic_highways",
+          start_uid,
+          k: k ?? limit,
+          max_distance,
         } as any),
         (raw) => renderTraversal(raw, max_output_chars),
       );
