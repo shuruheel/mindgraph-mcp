@@ -315,6 +315,25 @@ function relationshipItems(
   return lines;
 }
 
+/** Treat a duplicate candidate as one item. Both IDs and claim statuses
+ * must remain visible together, even under a small text budget. */
+export function renderMergeCandidates(raw: unknown, maxChars?: number): string | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const state: RenderState = { bounded: false, omitted: 0 };
+  const items: string[] = [];
+  for (const entry of raw) {
+    const pair = obj(entry);
+    if (!pair || !str(pair.edge_uid) || !str(pair.node_a_uid) || !str(pair.node_b_uid)) return undefined;
+    const side = (key: "node_a" | "node_b") => {
+      const label = clip(pair[`${key}_label`], 64, state);
+      const status = str(pair[`${key}_truth_status`]);
+      return `${label ? label + " " : ""}[${pair[`${key}_uid`]}]${status ? " (" + status + ")" : ""}`;
+    };
+    items.push(`- [${pair.edge_uid}] ${side("node_a")} ↔ ${side("node_b")}`);
+  }
+  return assemble(`# Possible duplicates (${items.length})`, [{ heading: "", items }], state, maxChars);
+}
+
 /** Pack sections item-wise under the budget. A section whose heading fits
  * gets as many whole items as fit; the rest are counted, never cut mid-item.
  * Later sections still get a chance (no early break) — one oversized section

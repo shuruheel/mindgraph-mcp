@@ -479,11 +479,11 @@ profile):
 | `mindgraph_capture` | Entities, observations, sources, snippets, concepts, journals, lessons, governed skill candidates |
 | `mindgraph_reason` | Claims with evidence, open questions, hypotheses, theories, anomalies |
 | `mindgraph_commit` | Goals, projects, decisions, options, milestones, and dated decision-context linkage |
-| `mindgraph_plan` | Plans, tasks, procedures, governance policies, risk assessments, executions |
-| `mindgraph_retrieve` | Context retrieval with bounded graph expansion, search, min-cost traversal, document index. Read results return as compact rendered text (labels, uids, summaries, epistemic status tags, relationships, traversal depth/cost); set `max_output_chars` for a hard whole-item character budget, or pass `format: "json"` for the raw server response |
+| `mindgraph_plan` | Plans, tasks, procedures, governance policies, risk assessments and executions. Use `get_decisions` with `project_uid` to see what needs a decision |
+| `mindgraph_retrieve` | Context, search, graph foraging, traversal, document index and read-only curation inbox queries. Read results return as compact rendered text (labels, uids, summaries, epistemic status tags, relationships, traversal depth/cost); set `max_output_chars` for a hard whole-item character budget, or pass `format: "json"` for the raw server response |
 | `mindgraph_memory` | Read-only M0 memory workflow: inspect honest integration status, retrieve bounded topic context, recover authoritative task-first resume/continuity context, or read a conversation-start `brief` (work in progress, active goals, open decisions, preferences). Returns model-ready text plus a structured envelope with scope, hashes, trace, budget, freshness, and warnings |
 | `mindgraph_navigate` | An agent's read of the graph one `move` at a time, by handles (`n:`, `c:`, `e:`, `d:` plus the full uid): `search`, `walk` from chosen items, `follow` links, `around` a passage, `open` in full or by character range, `lookup` a name, `more` to continue the last move, and `context` for the session's working set (what entered, stayed and left). Returns the server's rendered text plus its JSON as `structuredContent`. The local server keeps the working-set token and the last continuation per harness session, so the model does not carry them; hosted mode keeps nothing and shows the token. Needs a server with `POST /navigate`; `check` answers that it is not built until the server has it |
-| `mindgraph_remember` | Small-text fast path: `remember` stores one fact/preference/decision, searchable by text on return and by meaning shortly after; a stable `custom_id` makes re-sends an upsert of the same memory. `forget` reversibly removes by uid or custom_id in two calls (the first returns a preview and removes nothing; repeat with `confirm: true` to remove), with `dry_run` previewing the affected edge uids; `restore` undoes a forget from the uid and edge uids it returned |
+| `mindgraph_remember` | `remember` stores one fact, preference or decision. Text is available on return. Check `searchable.vector_pending` or set `async_embed: false` to wait for the vector. A stable `custom_id` makes re-sends an upsert of the same memory. `forget` reversibly removes by uid or custom_id in two calls (the first returns a preview and removes nothing; repeat with `confirm: true` to remove), with `dry_run` previewing the affected edge uids; `restore` undoes a forget from the uid and edge uids it returned |
 | `mindgraph_series_query` | Bounded, read-only dense-measurement queries: list an entity's Series, inspect latest values, page a time window, or calculate calendar aggregates |
 | `mindgraph_ingest` | Chunk / document / session ingestion with LLM-powered extraction. `document_status` performs read-only authoritative readiness inspection (`document-status.v1`: `lexical`, `vector`, `extraction`) by `document_uid`, with optional `attempt_id` pinning, `until`, and bounded `wait_seconds` (up to 50 s locally, 25 s hosted). `job_status` without an id renders the 20 most recent jobs (`format: "json"` for the full list); with `job_id` and `wait_seconds` it waits for an in-memory job and reports progress |
 | `mindgraph_synthesize` | Project-scoped cross-document synthesis — mine signals (rendered as sections since 0.17.0), spawn Article-generation jobs |
@@ -510,6 +510,25 @@ Plus **dynamically generated read tools**: when the tenant's active schema decla
 - `mindgraph://node/{uid}` — a node with all its outgoing and incoming edges
 - `mindgraph://search/{query}` — BM25 search results
 - `mindgraph://layer/{layer}` — all nodes in a cognitive layer (reality, epistemic, intent, action, memory, agent)
+
+### Graph search and write readiness
+
+For `mindgraph_retrieve`, use `action: "forage"` with a query to follow evidence
+across related topics. Use `pareto_paths` to compare routes, `atms_support` to
+inspect supporting assumptions, `cycles` to find circular relationships and
+`thematic_highways` to find related themes. Each traversal starts at `start_uid`.
+The `context` action accepts `include_forage`. Omit `include_chunks` to use server
+defaults for source passages or set it to false to exclude them.
+
+`curation_counts` returns the number of contradictions, possible duplicates
+and stale derivations. `merge_candidates` returns pairs with both node IDs.
+It defaults to 20 pairs and accepts `limit` and `offset`. Text results keep both
+claim statuses together. Request `format: "json"` for full details. Both reads leave the graph unchanged.
+
+For `mindgraph_remember` with `action: "remember"`, set `async_embed: false`
+when the next query needs vector search. Otherwise omit the option to use
+the server default. Check `bands_evaluated` before relying on an empty
+`near_duplicates` result. A background write can skip the semantic check.
 
 ## CLI
 
@@ -668,8 +687,5 @@ remain available to hooks. A failed retrieval is not an empty successful result.
 Explicit `retriable: false` stops automatic retries, including index maintenance.
 Other 503 responses retry only reviewed reads or atomically keyed work operations.
 
-This adoption branch pins the TypeScript SDK to immutable source commit
-`02bad10728836bf55129c08efabf71386432deee` so installs and CI exercise the same
-retry implementation. Git installation builds the SDK through its `prepare` hook.
-Replace this source pin and regenerate the lockfile only after a registry release
-containing that implementation is verified; older SDK releases retry all 503s.
+The npm package uses the published `mindgraph` TypeScript SDK 0.22.x.
+The lockfile records the exact version and integrity used in CI.

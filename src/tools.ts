@@ -8,7 +8,7 @@ import {
   type ReadinessDimension,
   type ToolRuntime,
 } from "./job-wait.js";
-import { MindGraph, MindGraphError } from "mindgraph";
+import { MindGraph, MindGraphError, type RememberOptions } from "mindgraph";
 import { createHash } from "node:crypto";
 import { toolError } from "./error-detail.js";
 import { missingScope, type CredentialSource } from "./governance.js";
@@ -44,6 +44,7 @@ import {
 import {
   renderContext,
   renderJobs,
+  renderMergeCandidates,
   renderNodeList,
   renderObjectList,
   renderOntologyAnswer,
@@ -752,7 +753,7 @@ export const TOOLS: Tool[] = [
   {
     name: "mindgraph_retrieve",
     description:
-      "Search and explore the knowledge graph. NOT for work state: for 'what was I working on' or resuming work, use mindgraph_plan action resume_work (structural, deterministic) — this tool is semantic/keyword recall over ALL knowledge. Use 'context' (default) for BM25 keyword retrieval plus bounded cheapest-first graph expansion — returns graph nodes (labels, summaries, types, confidence), plus source text when the server includes it by default; include_chunks=true forces source text, false excludes it. Pass 1-3 discriminating keywords, not sentences. GOOD: 'Kissinger NATO'. BAD: 'What is Kissinger\\'s view on NATO?'. Use 'document_index' to list all ingested documents (titles, dates, UIDs) for orientation. Use 'semantic' when keywords return nothing — conceptual/fuzzy queries. Use 'hybrid' for keyword + semantic. Use 'text' for fast keyword-only. Use 'neighborhood'/'chain'/'path'/'subgraph' for graph traversal (to explore step by step from chosen items, mindgraph_navigate is usually better) — traversal steps carry the cheapest witness path_cost (lower = stronger connection; sum of -ln(edge weight)), path_confidence, and witness depth. Use 'preferences' for advice or recommendation requests ('suggest a hotel', 'what should I read?') — it returns the user's stated/learned preferences relevant to the query (pass the topic as 'query'), so your answer reflects what they actually like instead of being generic. Other structured actions ('active_goals', 'open_questions', etc.) only when the user explicitly asks.",
+      "Search and explore the knowledge graph. NOT for work state: for 'what was I working on' or resuming work, use mindgraph_plan action resume_work (structural, deterministic) — this tool is semantic/keyword recall over ALL knowledge. Use 'context' (default) for BM25 keyword retrieval plus bounded cheapest-first graph expansion — returns graph nodes (labels, summaries, types, confidence), plus source text when the server includes it by default; include_chunks=true forces source text, false excludes it. Pass 1-3 discriminating keywords, not sentences. GOOD: 'Kissinger NATO'. BAD: 'What is Kissinger\\'s view on NATO?'. Use 'document_index' to list all ingested documents (titles, dates, UIDs) for orientation. Use 'semantic' when keywords return nothing — conceptual/fuzzy queries. Use 'hybrid' for keyword + semantic. Use 'text' for fast keyword-only. Use 'neighborhood'/'chain'/'path'/'subgraph' for graph traversal (to explore step by step from chosen items, mindgraph_navigate is usually better) — traversal steps carry the cheapest witness path_cost (lower = stronger connection; sum of -ln(edge weight)), path_confidence, and witness depth. Use 'preferences' for advice or recommendation requests ('suggest a hotel', 'what should I read?') — it returns the user's stated/learned preferences relevant to the query (pass the topic as 'query'), so your answer reflects what they actually like instead of being generic. Use 'forage' to find evidence across topics. Use 'curation_counts' for inbox totals or 'merge_candidates' for possible duplicates (20 pairs by default). These reads never resolve duplicates. Use structured actions only when the user explicitly asks.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -770,6 +771,8 @@ export const TOOLS: Tool[] = [
             "pending_approvals",
             "unresolved_contradictions",
             "stale_derivations",
+            "merge_candidates",
+            "curation_counts",
             "preferences",
             "layer",
             "recent",
@@ -859,11 +862,11 @@ export const TOOLS: Tool[] = [
         },
         limit: {
           type: "number",
-          description: "Max results to return (default: 27)",
+          description: "Maximum results. The default for merge_candidates is 20 pairs. Other defaults depend on the action.",
         },
         offset: {
           type: "number",
-          description: "Pagination offset (for stale_derivations)",
+          description: "Pagination offset for stale_derivations or merge_candidates",
         },
         include_documents: {
           type: "boolean",
@@ -924,7 +927,7 @@ export const TOOLS: Tool[] = [
         include_forage: {
           type: "boolean",
           description:
-            "context action: override default-on cross-tree foraging (false to disable, true to force execution; telemetry appears under format='json')",
+            "For context, request or disable graph foraging. Omit to use the server default. Use JSON format for telemetry.",
         },
         include_chunks: {
           type: "boolean",
@@ -1343,6 +1346,10 @@ export const TOOLS: Tool[] = [
         text: {
           type: "string",
           description: "remember: the memory text (≤ 8 KiB). Use mindgraph_ingest for longer content.",
+        },
+        async_embed: {
+          type: "boolean",
+          description: "For remember, set false to wait for vector indexing or true to request background indexing. Omit for the server default. Check searchable.vector_pending and bands_evaluated before interpreting duplicate results.",
         },
         custom_id: {
           type: "string",
@@ -1812,6 +1819,7 @@ async function handleRemember(
     cascade,
     reason,
     space_uid,
+    async_embed,
     on_near_duplicate,
     props,
     agent_id,
@@ -1827,14 +1835,18 @@ async function handleRemember(
       if (typeof text !== "string" || !text.trim()) {
         return err("remember requires non-empty text");
       }
-      const options: Record<string, unknown> = {};
+      const options: RememberOptions = {};
+      if (async_embed !== undefined) {
+        if (typeof async_embed !== "boolean") return err("async_embed must be a boolean");
+        options.async_embed = async_embed;
+      }
       if (typeof custom_id === "string" && custom_id.trim()) options.custom_id = custom_id.trim();
       if (typeof label === "string" && label.trim()) options.label = label;
       if (typeof space_uid === "string" && space_uid.trim()) options.space_uid = space_uid;
       if (on_near_duplicate === "reuse" || on_near_duplicate === "create") {
         options.on_near_duplicate = on_near_duplicate;
       }
-      if (props && typeof props === "object") options.props = props;
+      if (props && typeof props === "object" && !Array.isArray(props)) options.props = props as Record<string, unknown>;
       if (typeof agent_id === "string") options.agent_id = agent_id;
       return ok(await client.remember(text, options));
     }
@@ -2889,7 +2901,7 @@ async function handleRetrieve(
           ...(format === "json"
             ? {}
             : { format: "text", max_tokens: Math.max(256, Math.floor((max_output_chars ?? 24_000) / 4)) }),
-      } as any);
+      });
       if (knownOn === undefined) return rendered(response, (raw) => renderContext(raw, max_output_chars));
       // A server that predates known_on ignores the field and answers from
       // today's graph. Refuse that answer rather than present it under a date.
@@ -2973,13 +2985,22 @@ async function handleRetrieve(
         (raw) => renderNodeList(raw, action.replace(/_/g, " "), limit, max_output_chars),
       );
 
+    case "curation_counts":
+      return ok(await client.retrieve({ action }));
+
+    case "merge_candidates":
+      return rendered(
+        await client.retrieve({ action, limit: limit ?? 20, offset }),
+        (raw) => renderMergeCandidates(raw, max_output_chars),
+      );
+
     case "stale_derivations":
       return rendered(
         await client.retrieve({
           action: "stale_derivations",
           limit,
           offset,
-        } as any),
+        }),
         (raw) => renderNodeList(raw, "stale derivations", limit, max_output_chars),
       );
 
@@ -3143,7 +3164,7 @@ async function handleRetrieve(
           query,
           k: k ?? limit,
           ...(occurredBefore ? { occurred_before: occurredBefore } : {}),
-        } as any),
+        }),
         (raw) => renderTraversal(raw, max_output_chars),
       );
     }
@@ -3156,7 +3177,7 @@ async function handleRetrieve(
           start_uid,
           end_uid,
           max_hops: max_depth,
-        } as any),
+        }),
         (raw) => renderTraversal(raw, max_output_chars),
       );
 
@@ -3168,7 +3189,7 @@ async function handleRetrieve(
           start_uid,
           target_uids,
           max_hops: max_depth,
-        } as any),
+        }),
         (raw) => renderTraversal(raw, max_output_chars),
       );
 
@@ -3181,7 +3202,7 @@ async function handleRetrieve(
           target_uids,
           edge_types,
           max_hops: max_depth,
-        } as any),
+        }),
         (raw) => renderTraversal(raw, max_output_chars),
       );
 
@@ -3193,7 +3214,7 @@ async function handleRetrieve(
           start_uid,
           k: k ?? limit,
           max_distance,
-        } as any),
+        }),
         (raw) => renderTraversal(raw, max_output_chars),
       );
 

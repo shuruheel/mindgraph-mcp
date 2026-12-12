@@ -8,19 +8,6 @@ import {
   WORK_ACTION_CONTRACT,
 } from "./contract.fixture.js";
 
-// ─────────────────────────────────────────────────────────────────────────
-// KNOWN R4 DIVERGENCES — documented, owner-decision-pending breaking changes.
-//
-// These are recorded so they do NOT fail CI but remain explicit; any NEW
-// undocumented drift DOES fail. Source: docs/plans/collaborator-readiness-
-// refactors.md (R4 section). See the StructuredOutput "divergences_documented".
-// ─────────────────────────────────────────────────────────────────────────
-const KNOWN_DIVERGENCES = {
-  // R4 #3: the MCP `mindgraph_retrieve` action enum inherits the TS SDK's
-  // RetrieveRequest.action type, which omits these two server-valid actions.
-  retrieveMissingActions: ["merge_candidates", "curation_counts"] as const,
-};
-
 type JsonSchema = {
   type?: string;
   properties?: Record<string, JsonSchema>;
@@ -149,14 +136,14 @@ describe("retrieve action enum vs canonical contract", () => {
     }
   });
 
-  it("missing canonical /retrieve actions are exactly the documented R4 divergence", () => {
-    const present = new Set(enumVals);
-    const missing = RETRIEVE_ACTIONS.filter((a) => !present.has(a));
-    // Any canonical action absent from the MCP enum must be on the allowlist.
-    // If a NEW action goes missing (undocumented drift), this fails.
-    expect(missing.sort()).toEqual(
-      [...KNOWN_DIVERGENCES.retrieveMissingActions].sort(),
-    );
+  it("exposes every canonical /retrieve action", () => {
+    expect(enumVals).toEqual(expect.arrayContaining([...RETRIEVE_ACTIONS]));
+  });
+
+  it("leaves embedding timing to the server unless explicitly requested", () => {
+    const props = (toolByName("mindgraph_remember").inputSchema as JsonSchema).properties!;
+    expect(props.async_embed.type).toBe("boolean");
+    expect(props.async_embed.default).toBeUndefined();
   });
 });
 
