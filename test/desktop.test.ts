@@ -141,7 +141,7 @@ it("preserves symlinked JSONC byte-for-byte across repeat install and removal", 
   fs.writeFileSync(dotfile, original);
   updateMenu(true, tmp);
   const installed = fs.readFileSync(menu, "utf8");
-  expect(parse(installed, [], { allowTrailingComma: true }).items["mindgraph.resume"].action).toContain("desktop resume");
+  expect(parse(installed, [], { allowTrailingComma: true }).items["trigger.mindgraph.resume"].action).toContain("desktop resume");
   updateMenu(true, tmp);
   expect(fs.readFileSync(menu, "utf8")).toBe(installed);
   updateMenu(false, tmp);
@@ -153,7 +153,7 @@ it("keeps conflicting menu actions and refuses to modify desktop configuration i
   const dir = path.join(tmp, "omarchy/extensions");
   fs.mkdirSync(dir, { recursive: true });
   const menu = path.join(dir, "omarchy-menu.jsonc");
-  const mine = '{"mindgraph.recall":{"action":"my-recall"}}';
+  const mine = '{"trigger.mindgraph.recall":{"action":"my-recall"}}';
   fs.writeFileSync(menu, mine);
   expect(() => updateMenu(true, tmp)).toThrow("already exists");
   expect(fs.readFileSync(menu, "utf8")).toBe(mine);
@@ -183,12 +183,108 @@ it("reuses a personal submenu and leaves its custom children intact", () => {
   const dir = path.join(tmp, "omarchy/extensions");
   fs.mkdirSync(dir, { recursive: true });
   const menu = path.join(dir, "omarchy-menu.jsonc");
-  const original = '{"mindgraph":{"label":"My memory"},"mindgraph.notes":{"action":"notes"}}';
+  const original = '{"trigger.mindgraph":{"label":"My memory"},"trigger.mindgraph.notes":{"action":"notes"}}';
   fs.writeFileSync(menu, original);
   updateMenu(true, tmp);
-  expect(parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true }).mindgraph.label).toBe("My memory");
+  const parsed = parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true });
+  expect(parsed["trigger.mindgraph"]).toEqual({ label: "My memory" });
+  expect(parsed["trigger.mindgraph.recall"].action).toContain("desktop recall");
   updateMenu(false, tmp);
   expect(fs.readFileSync(menu, "utf8")).toBe(original);
+});
+
+it("installs the submenu under Trigger with the bar widget's icon", () => {
+  const dir = path.join(tmp, "omarchy/extensions");
+  fs.mkdirSync(dir, { recursive: true });
+  const menu = path.join(dir, "omarchy-menu.jsonc");
+  // A root submenu of the person's own named mindgraph is not MindGraph's.
+  const original = '{\n  "mindgraph": {"label":"Mine"},\n  "mindgraph.notes": {"action":"notes"},\n}\n';
+  fs.writeFileSync(menu, original);
+  updateMenu(true, tmp, { connected: true });
+  const parsed = parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true });
+  expect(parsed["trigger.mindgraph"]).toEqual({ icon: "\u{F09D1}", label: "MindGraph" });
+  expect(parsed["trigger.mindgraph.dashboard"].action).toBe("mindgraph-mcp desktop dashboard");
+  for (const action of ["dashboard", "remember", "recall", "resume", "private", "setup"]) {
+    expect(parsed[`trigger.mindgraph.${action}`].icon, action).toMatch(/^[\u{F0000}-\u{FFFFD}]$/u);
+  }
+  expect(parsed.mindgraph).toEqual({ label: "Mine" });
+  expect(parsed["mindgraph.dashboard"]).toBeUndefined();
+  updateMenu(false, tmp);
+  expect(fs.readFileSync(menu, "utf8")).toBe(original);
+});
+
+it("moves the root submenu of 0.39.1 and earlier to Trigger", () => {
+  const dir = path.join(tmp, "omarchy/extensions");
+  fs.mkdirSync(dir, { recursive: true });
+  const menu = path.join(dir, "omarchy-menu.jsonc");
+  const row = (id: string, label: string, action: string) => `  "${id}": ${JSON.stringify({ label, action })},`;
+  const tui = (a: string) => `omarchy-launch-tui mindgraph-mcp desktop ${a} --from-menu`;
+  const rootBlock = [
+    "", "  // MindGraph desktop menu",
+    '  "mindgraph": {"label":"MindGraph"},',
+    row("mindgraph.dashboard", "Dashboard", "mindgraph-mcp desktop dashboard"),
+    row("mindgraph.remember", "Save a note", tui("remember")),
+    row("mindgraph.recall", "Search memory", tui("recall")),
+    row("mindgraph.resume", "Continue next task", tui("resume")),
+    row("mindgraph.private", "Private folders", tui("private")),
+    row("mindgraph.setup", "Settings", tui("setup")),
+    "  // End MindGraph desktop menu", "",
+  ].join("\n");
+  const tail = '\n  "personal": {"label":"Personal"},\n}\n';
+  fs.writeFileSync(menu, "{" + rootBlock + tail);
+  updateMenu(true, tmp, { connected: true });
+  const moved = fs.readFileSync(menu, "utf8");
+  const parsed = parse(moved, [], { allowTrailingComma: true });
+  expect(Object.keys(parsed).filter(id => id === "mindgraph" || id.startsWith("mindgraph."))).toEqual([]);
+  expect(parsed["trigger.mindgraph"].icon).toBe("\u{F09D1}");
+  expect(parsed["trigger.mindgraph.private"].label).toBe("Private folders");
+  expect(moved.match(/\/\/ MindGraph desktop menu/g)).toHaveLength(1);
+  expect(moved.endsWith(tail)).toBe(true);
+  updateMenu(true, tmp, { connected: true });
+  expect(fs.readFileSync(menu, "utf8")).toBe(moved);
+  updateMenu(false, tmp);
+  expect(fs.readFileSync(menu, "utf8")).toBe("{" + tail);
+});
+
+it("keeps a root heading for rows the person added under the old submenu", () => {
+  const dir = path.join(tmp, "omarchy/extensions");
+  fs.mkdirSync(dir, { recursive: true });
+  const menu = path.join(dir, "omarchy-menu.jsonc");
+  const tui = (a: string) => `omarchy-launch-tui mindgraph-mcp desktop ${a} --from-menu`;
+  const rootBlock = [
+    "", "  // MindGraph desktop menu",
+    '  "mindgraph": {"label":"MindGraph"},',
+    `  "mindgraph.connect": ${JSON.stringify({ label: "Connect", action: tui("setup") })},`,
+    "  // End MindGraph desktop menu", "",
+  ].join("\n");
+  fs.writeFileSync(menu, "{" + rootBlock + '  "mindgraph.mine": {"action":"my-tool"},\n}\n');
+  updateMenu(true, tmp, { connected: false });
+  const parsed = parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true });
+  expect(parsed.mindgraph).toEqual({ label: "MindGraph" });
+  expect(parsed["mindgraph.mine"].action).toBe("my-tool");
+  expect(parsed["mindgraph.connect"]).toBeUndefined();
+  expect(parsed["trigger.mindgraph.connect"]).toEqual({
+    icon: "\u{F0342}", label: "Connect", action: tui("setup"),
+  });
+});
+
+it("leaves rows in a personal root submenu where an earlier version put them", () => {
+  const dir = path.join(tmp, "omarchy/extensions");
+  fs.mkdirSync(dir, { recursive: true });
+  const menu = path.join(dir, "omarchy-menu.jsonc");
+  const tui = (a: string) => `omarchy-launch-tui mindgraph-mcp desktop ${a} --from-menu`;
+  // The block without its heading: the heading is the person's.
+  const rows = [
+    "", "  // MindGraph desktop menu",
+    `  "mindgraph.connect": ${JSON.stringify({ label: "Connect", action: tui("setup") })},`,
+    "  // End MindGraph desktop menu", "",
+  ].join("\n");
+  fs.writeFileSync(menu, '{\n  "mindgraph": {"label":"My memory"},' + rows + "}\n");
+  updateMenu(true, tmp, { connected: true });
+  const parsed = parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true });
+  expect(parsed.mindgraph.label).toBe("My memory");
+  expect(parsed["mindgraph.dashboard"].action).toBe("mindgraph-mcp desktop dashboard");
+  expect(Object.keys(parsed).some(id => id.startsWith("trigger."))).toBe(false);
 });
 
 it("links a recognized checkout on first recall and continues the original action", async () => {
@@ -359,7 +455,7 @@ it("upgrades the previously installed menu block and preserves personal rows", (
   fs.writeFileSync(menu, original);
   updateMenu(true, tmp);
   const current = fs.readFileSync(menu, "utf8");
-  fs.writeFileSync(menu, current.split("\n").filter(l => !l.includes('"mindgraph.setup"')).join("\n"));
+  fs.writeFileSync(menu, current.split("\n").filter(l => !l.includes('"trigger.mindgraph.setup"')).join("\n"));
   updateMenu(true, tmp);
   expect(fs.readFileSync(menu, "utf8")).toBe(current);
   updateMenu(false, tmp);
@@ -460,19 +556,19 @@ it("transitions Omarchy menu entries between signed-out and connected states whi
 
   updateMenu(true, tmp, { connected: false });
   const signedOutParsed = parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true });
-  expect(signedOutParsed["mindgraph.connect"].label).toBe("Connect");
-  expect(signedOutParsed["mindgraph.disconnect"]).toBeUndefined();
+  expect(signedOutParsed["trigger.mindgraph.connect"].label).toBe("Connect");
+  expect(signedOutParsed["trigger.mindgraph.disconnect"]).toBeUndefined();
   expect(signedOutParsed["mindgraph.custom"].action).toBe("my-tool");
 
   updateMenu(true, tmp, { connected: true });
   const connectedParsed = parse(fs.readFileSync(menu, "utf8"), [], { allowTrailingComma: true });
-  expect(connectedParsed["mindgraph.dashboard"].action).toBe("mindgraph-mcp desktop dashboard");
-  expect(connectedParsed["mindgraph.setup"].label).toBe("Settings");
-  expect(connectedParsed["mindgraph.private"].action).toBe("omarchy-launch-tui mindgraph-mcp desktop private --from-menu");
-  expect(connectedParsed["mindgraph.disconnect"]).toBeUndefined();
-  expect(connectedParsed["mindgraph.widgets"]).toBeUndefined();
-  expect(connectedParsed["mindgraph.exclude"]).toBeUndefined();
-  expect(connectedParsed["mindgraph.connect"]).toBeUndefined();
+  expect(connectedParsed["trigger.mindgraph.dashboard"].action).toBe("mindgraph-mcp desktop dashboard");
+  expect(connectedParsed["trigger.mindgraph.setup"].label).toBe("Settings");
+  expect(connectedParsed["trigger.mindgraph.private"].action).toBe("omarchy-launch-tui mindgraph-mcp desktop private --from-menu");
+  expect(connectedParsed["trigger.mindgraph.disconnect"]).toBeUndefined();
+  expect(connectedParsed["trigger.mindgraph.widgets"]).toBeUndefined();
+  expect(connectedParsed["trigger.mindgraph.exclude"]).toBeUndefined();
+  expect(connectedParsed["trigger.mindgraph.connect"]).toBeUndefined();
   expect(connectedParsed["mindgraph.custom"].action).toBe("my-tool");
 
   updateMenu(false, tmp);
@@ -536,7 +632,9 @@ it("replaces the 0.35.0 connected menu block, including its Exclusions row", () 
   expect(text.match(/\/\/ MindGraph desktop menu/g)).toHaveLength(1);
   const parsed = parse(text, [], { allowTrailingComma: true });
   expect(parsed["mindgraph.exclude"]).toBeUndefined();
-  expect(parsed["mindgraph.remember"].label).toBe("Save a note");
+  expect(parsed["mindgraph.remember"]).toBeUndefined();
+  expect(parsed["trigger.mindgraph.exclude"]).toBeUndefined();
+  expect(parsed["trigger.mindgraph.remember"].label).toBe("Save a note");
 });
 
 it("private folders lists exclusions and never excludes the folder it opens in", async () => {
