@@ -213,7 +213,7 @@ it("installs the submenu under Trigger with the bar widget's icon", () => {
   expect(fs.readFileSync(menu, "utf8")).toBe(original);
 });
 
-it("moves the root submenu of 0.38.2 and earlier to Trigger", () => {
+it("moves the root submenu of 0.39.1 and earlier to Trigger", () => {
   const dir = path.join(tmp, "omarchy/extensions");
   fs.mkdirSync(dir, { recursive: true });
   const menu = path.join(dir, "omarchy-menu.jsonc");

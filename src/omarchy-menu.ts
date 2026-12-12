@@ -8,7 +8,7 @@ type MenuRow = { icon?: string; label: string; action?: string };
 
 // The rows live in Go › Trigger, beside Omarchy's other quick actions. Apps
 // cannot hold them: choosing Apps opens the dock's app grid, so rows under it
-// are only found by search. 0.38.2 and earlier put the submenu at the root.
+// are only found by search. 0.39.1 and earlier put the submenu at the root.
 const PARENT = "trigger.mindgraph";
 const ROOT_PARENT = "mindgraph";
 // The bar widget's glyph (nf-md-brain), so the menu and the bar match.
