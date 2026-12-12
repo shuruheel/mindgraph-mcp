@@ -2,9 +2,26 @@
 
 ## Unreleased
 
+## 0.40.0 (2026-12-12)
+
+Use `mindgraph_retrieve` with `action: "forage"` to search across connected topics. Four new traversal actions explore routes, supporting assumptions, cycles and related themes. When a follow-up read depends on vector indexing, pass `async_embed: false` to `mindgraph_remember`.
+
+### Added
+
+- `mindgraph_retrieve` exposes `forage`, `pareto_paths`, `atms_support`, `cycles` and `thematic_highways`. Use `include_forage` on context reads to request or disable foraging.
+- Inspect curation totals with `curation_counts` and page through possible duplicate pairs with `merge_candidates`. Both actions are read-only.
+- `mindgraph_remember` forwards explicit `async_embed` values. Omit the option for the server default and check `searchable.vector_pending` to see whether indexing is pending.
+- The opt-in live session curator supports per-turn receipts and a configurable target write rate.
+
 ### Changed
 
-- **The Omarchy menu entries moved from the top of the menu to Trigger › MindGraph,** beside Omarchy's other quick actions, and the submenu has the bar widget's brain icon, its actions an icon each like Omarchy's own rows. Apps could not hold them: in Omarchy 4.6 choosing Apps opens the dock's app grid, so rows under it are found only by search. `desktop reconcile` moves a block that an earlier version wrote at the top of the menu; rows you added under that submenu keep their heading, and rows an earlier version placed in a submenu you made yourself stay there.
+- Document and session ingestion leave passage sizing and overlap to the server unless explicitly supplied.
+- On Omarchy, open **Trigger › MindGraph** for the menu actions. Existing installations migrate from the previous top-level menu.
+- Upgrading from 0.38.0 also brings the background session curator and personal skill sync preview described below. Skill sync still requires opt-in.
+
+### API and compatibility
+
+- Uses `mindgraph` 0.22.x and requires Node.js 20 or later. New graph queries require server support. The hosted connector and local server share these tool definitions.
 
 ## 0.39.1 (2026-12-09, `next`)
 

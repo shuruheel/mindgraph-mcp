@@ -1,18 +1,6 @@
-// Canonical contract fixture — the authoritative restatement of the
-// "Cognitive Endpoint Actions" table + "SDK-Server Field Name Conventions"
-// from /Users/shuruheel/Code/mindgraph/CLAUDE.md (R6-verified to match the
-// server). The MCP server's tool schemas + dispatch are diffed against this so
-// drift between the hand-maintained JSON Schemas and the canonical contract
-// fails CI.
-//
-// This file contains NO behavior — it is data. When the server's action set
-// legitimately changes, update this fixture and the CLAUDE.md table together.
+// Cognitive server actions used to check the tool schemas and dispatch.
+// This includes actions that are deliberately available only via the SDK.
 
-/**
- * The exact, exhaustive set of valid `/retrieve` actions per CLAUDE.md.
- * Drift-prone: the TS SDK's RetrieveRequest.action type historically omits
- * `merge_candidates` and `curation_counts` (R4 divergence #3).
- */
 export const RETRIEVE_ACTIONS = [
   "text",
   "semantic",
@@ -39,7 +27,11 @@ export const RETRIEVE_ACTIONS = [
  */
 export const ENDPOINT_ACTIONS: Record<string, readonly string[]> = {
   "/reality/capture": ["source", "snippet", "observation"],
-  "/reality/entity": ["create", "alias", "resolve", "fuzzy_resolve", "resolve_identity", "merge", "relate"],
+  "/reality/entity": [
+    "create", "alias", "resolve", "fuzzy_resolve", "resolve_identity", "merge", "relate",
+    "prepare_resolve", "apply_resolve", "resolve_candidate", "undo_resolve",
+    "dismiss_candidate", "undismiss_candidate",
+  ],
   "/epistemic/inquiry": [
     "hypothesis",
     "theory",
@@ -80,6 +72,10 @@ export const ENDPOINT_ACTIONS: Record<string, readonly string[]> = {
     "get_preferences",
     "set_policy",
     "get_policies",
+    "get_remember_instructions",
+    "set_remember_instructions",
+    "ensure_space",
+    "backfill_space_nodes",
   ],
   "/memory/sync": ["scan", "begin", "record", "finalize", "status", "abandon"],
   "/agent/plan": [
@@ -96,9 +92,12 @@ export const ENDPOINT_ACTIONS: Record<string, readonly string[]> = {
     "block_task",
     "complete_task",
     "abandon_iteration",
+    "release_lease",
   ],
   "/agent/governance": [
     "create_policy",
+    "set_agent_status",
+    "set_policy_status",
     "set_budget",
     "request_approval",
     "resolve_approval",
@@ -137,6 +136,10 @@ export const ENDPOINT_ACTIONS: Record<string, readonly string[]> = {
     "tombstone_edge",
     "restore_edge",
     "tombstone_cascade",
+    "promote_space",
+    "correct",
+    "retract",
+    "undo_correction",
   ],
 };
 

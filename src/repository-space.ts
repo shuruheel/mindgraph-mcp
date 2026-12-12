@@ -218,7 +218,7 @@ export async function ensureRepositorySpace(client: MindGraph, space: string, la
   const remembered = refused.get(space);
   if (remembered && Date.now() < remembered.until) throw new RepositorySpaceUnavailable(space, remembered.code);
   try {
-    await client.memoryConfig({ action: "ensure_space", space_uid: space, label } as never);
+    await client.memoryConfig({ action: "ensure_space", space_uid: space, label });
   } catch (e) {
     if (!isRefusal(e)) throw e;
     const code = errorCode(e);

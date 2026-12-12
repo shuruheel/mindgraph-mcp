@@ -172,6 +172,17 @@ describe("mindgraph_remember dispatch", () => {
     expect(options).not.toHaveProperty("invocation_context");
   });
 
+  it.each([true, false])("preserves explicit async_embed=%s", async (async_embed) => {
+    await handleTool(client, "mindgraph_remember", { action: "remember", text: "note", async_embed });
+    expect(client.remember.mock.calls[0]).toEqual(["note", { async_embed }]);
+  });
+
+  it("rejects a string in place of the embedding switch before writing", async () => {
+    const result = await handleTool(client, "mindgraph_remember", { action: "remember", text: "note", async_embed: "false" });
+    expect(result.isError).toBe(true);
+    expect(client.remember).not.toHaveBeenCalled();
+  });
+
   it("remember rejects empty text without calling the client", async () => {
     const r = await handleTool(client, "mindgraph_remember", { action: "remember", text: "  " });
     expect(r.isError).toBe(true);
@@ -1238,6 +1249,44 @@ describe("unknown tool / unknown action handling", () => {
 });
 
 describe("recursive-Datalog retrieve/traverse dispatch", () => {
+  it("reads curation counts as an object and preserves both sides of duplicate pairs", async () => {
+    const counts = { contradictions: 1, merge_candidates: 3, stale_derivations: 2 };
+    const pairs = [{ edge_uid: "e", node_a_uid: "a", node_b_uid: "b" }];
+    client.retrieve.mockResolvedValueOnce(counts).mockResolvedValueOnce(pairs);
+    const a = await handleTool(client, "mindgraph_retrieve", { action: "curation_counts", limit: 8 });
+    const b = await handleTool(client, "mindgraph_retrieve", { action: "merge_candidates", limit: 4, offset: 2, format: "json" });
+    expect(JSON.parse(a.content[0].text)).toEqual(counts);
+    expect(JSON.parse(b.content[0].text)).toEqual(pairs);
+    expect(client.retrieve.mock.calls).toEqual([
+      [{ action: "curation_counts" }], [{ action: "merge_candidates", limit: 4, offset: 2 }],
+    ]);
+    await handleTool(client, "mindgraph_retrieve", { action: "merge_candidates" });
+    expect(client.retrieve.mock.calls[2][0].limit).toBe(20);
+  });
+
+  it("keeps duplicate pairs together within the requested text budget", async () => {
+    const pairs = Array.from({ length: 10 }, (_, n) => ({
+      edge_uid: `edge-${n}`, node_a_uid: `left-${n}`, node_b_uid: `right-${n}`,
+      node_a_label: "a".repeat(900), node_b_label: "b".repeat(900),
+      node_a_summary: "s".repeat(1200), node_b_summary: "z".repeat(1200),
+      node_a_truth_status: "refuted", node_b_truth_status: "verified",
+    }));
+    client.retrieve.mockResolvedValue(pairs);
+    const args = { action: "merge_candidates", max_output_chars: 512 };
+    const result = await handleTool(client, "mindgraph_retrieve", args);
+    const text = result.content[0].text;
+    expect(text.length).toBeLessThanOrEqual(512);
+    expect(text).toContain("[edge-0]");
+    expect(text).toContain("[left-0] (refuted)");
+    expect(text).toContain("[right-0] (verified)");
+    expect(text).toContain("item(s) omitted");
+    for (const pair of pairs) {
+      expect(text.includes(pair.node_a_uid)).toBe(text.includes(pair.node_b_uid));
+    }
+    const raw = await handleTool(client, "mindgraph_retrieve", { ...args, format: "json" });
+    expect(JSON.parse(raw.content[0].text)).toEqual(pairs);
+  });
+
   it("dispatches forage (with date-only as_of normalization), pareto_paths, atms_support, cycles, thematic_highways, and context include_forage", async () => {
     await handleTool(client, "mindgraph_retrieve", {
       action: "forage",

@@ -1,18 +1,22 @@
 name: Publish to npm
 
 on:
-  # Only a pushed release tag publishes. A `v*` tag ruleset lets only the
-  # maintainer create these tags; there is no manual dispatch.
+  # Only a pushed tag can upload a package. Manual runs only promote an
+  # already published and checked tag after maintainer acceptance.
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      accepted_sha:
+        description: Full commit SHA of the accepted release (run on its tag)
+        required: true
+        type: string
 
 jobs:
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    # Must match the environment configured on the npm trusted-publisher. The
-    # environment requires the maintainer's approval before this job runs.
     environment: npm
     permissions:
       contents: read
@@ -28,7 +32,7 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
 
       # Trusted publishing (OIDC) requires npm >= 11.5.1; Node 22 ships an older npm.
-      - run: npm install -g npm@latest
+      - run: npm install -g npm@12.2.3
 
       - run: npm ci
       - run: npm run build
@@ -65,7 +69,7 @@ jobs:
   # publish succeeded, so no package is attached to a release that npm lacks.
   package-on-tag:
     needs: publish
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     container: archlinux:latest
     permissions:
@@ -120,3 +124,44 @@ jobs:
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$tag" --notes "See CHANGELOG.md."
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber out/mindgraph-mcp-omarchy-*-any.pkg.tar.zst out/mindgraph-mcp-omarchy-*-any.pkg.tar.zst.sha256
+
+  promote:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    environment: npm
+    concurrency: npm-promotion
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - run: npm install -g npm@12.2.3
+      - name: Verify the accepted source, package run and npm channel
+        env:
+          ACCEPTED: ${{ inputs.accepted_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$ACCEPTED" = "$(git rev-parse HEAD)"
+          version="${GITHUB_REF_NAME#v}"
+          test "$(jq -r '.version' package.json)" = "$version"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/publish.yml/runs?event=push&head_sha=$ACCEPTED" |
+            jq -e --arg tag "$GITHUB_REF_NAME" 'any(.workflow_runs[]; .head_branch == $tag and .conclusion == "success")'
+          npm view "mindgraph-mcp@$version" gitHead dist-tags --prefer-online --json |
+            jq -e --arg sha "$ACCEPTED" --arg v "$version" '
+              (if type == "array" and length == 1 then .[0] else . end) |
+              .gitHead == $sha and .["dist-tags"].next == $v and
+              ((.["dist-tags"].latest | split(".") | map(tonumber)) < ($v | split(".") | map(tonumber)))'
+      # Requires the separate "Allow npm dist-tag" permission on npm.
+      - name: Promote the accepted preview without uploading a package
+        run: npm dist-tag add "mindgraph-mcp@${GITHUB_REF_NAME#v}" latest
