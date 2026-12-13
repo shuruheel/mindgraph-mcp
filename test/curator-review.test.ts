@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { reviewCuratorTurn } from "../src/curator-review.js";
+import { connectReview, reviewCuratorTurn as reviewAfterInput, type ReviewClient } from "../src/curator-review.js";
 import { mindgraphConfigDir } from "../src/hook-env.js";
 import { makeRepo, repoEntry, tempDir, writeStore } from "./fixtures/consent.js";
 import { childEnv } from "./support/child-env.js";
@@ -18,8 +18,13 @@ const FAKE = "mg_test_not_real_0123456789abcdefgh";
 function reply(accepted: unknown[], overrides = {}) {
   return {
     dry_run: true, shadow_route: true, idempotent_replay: false, space_uid: SPACE,
-    accepted_ops: accepted, refused_ops: [], escalated: false, ...overrides,
+    accepted_ops: accepted, refused_ops: [], escalated: false,
+    undo_receipt: { node_uids: [], edge_uids: [] }, ...overrides,
   };
+}
+
+function reviewCuratorTurn(client: ReviewClient, space: string, stream: Readable) {
+  return reviewAfterInput(stream, async () => ({ client, space }));
 }
 
 function mock(response = reply([CHANGE])) {
@@ -72,12 +77,13 @@ describe("one-turn shadow review", () => {
 
   it("never fetches a withdrawn value and tolerates lost read permission", async () => {
     const client = mock(reply([
-      { op: "retract", topic: "old detail", target_uid: "private", text: "hidden value" },
+      { op: "retract", topic: "hidden personal detail", target_uid: "private", text: "hidden value" },
       { op: "resolve", note: "Completed.", target_uid: "task" },
     ]));
     client.getNode.mockRejectedValue(new Error("hidden network message"));
     const preview = await reviewCuratorTurn(client, SPACE, input());
     expect(client.getNode).toHaveBeenCalledExactlyOnceWith("task");
+    expect(preview.suggestions[0]).toEqual({ op: "retract", target_uid: "private" });
     expect(preview.suggestions[1]).toMatchObject({ prior: null, prior_source: "unavailable" });
     expect(JSON.stringify(preview)).not.toContain("hidden");
   });
@@ -111,7 +117,8 @@ describe("one-turn shadow review", () => {
       { shadow_failure: "timeout" }, { space_uid: "other" }, { accepted_ops: null },
       { accepted_ops: [CHANGE, { ...CHANGE, target_uid: "../private" }] },
       { accepted_ops: [{ op: "unknown" }] }, { accepted_ops: Array(7).fill(CHANGE) },
-      { refused_ops: "detail" },
+      { refused_ops: "detail" }, { undo_receipt: { node_uids: ["r1"], edge_uids: [] } },
+      { undo_receipt: undefined }, { accepted_ops: [CHANGE, { op: "retract", target_uid: "r1" }] },
     ]) {
       const client = mock(reply([CHANGE], patch));
       await expect(reviewCuratorTurn(client, SPACE, input())).rejects.toThrow(/valid shadow preview/);
@@ -199,3 +206,86 @@ it("the bundled command follows consent, pins its destination and cannot apply a
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+it("resolves access only after the input pipe closes", async () => {
+  const client = mock();
+  let active = true;
+  async function* slowInput() {
+    yield JSON.stringify(SOURCE);
+    active = false;
+  }
+  await expect(reviewAfterInput(slowInput(), async () => {
+    if (!active) throw new Error("disabled while open");
+    return { client, space: SPACE };
+  })).rejects.toThrow("disabled while open");
+  expect(client.post).not.toHaveBeenCalled();
+});
+
+it("resolves both dependency endpoints even when the mutations appear last", async () => {
+  const link = { op: "depends_on", target_uid: "r2", on_uid: "r1" };
+  const reverse = { ...link, target_uid: "r1", on_uid: "r2" };
+  for (const dep of [link, reverse]) {
+    const client = mock(reply([dep, CHANGE, dep]));
+    const out = await reviewCuratorTurn(client, SPACE, input());
+    expect(out.suggestions).toHaveLength(2);
+    expect(out.suggestions[1]).toEqual({
+      op: "depends_on",
+      target_uid: dep.target_uid === "r1" ? CHANGE.node_uid : "r2",
+      on_uid: dep.on_uid === "r1" ? CHANGE.node_uid : "r2",
+    });
+    for (const op of ["resolve", "retract"]) {
+      const closed = mock(reply([dep, { op, target_uid: "r1" }]));
+      const preview = await reviewCuratorTurn(closed, SPACE, input());
+      expect(preview.suggestions).toHaveLength(1);
+      expect(preview.suggestions[0].op).toBe(op);
+    }
+  }
+});
+
+async function listen(server: http.Server) {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing test listener");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+it("refuses redirects on both requests and rechecks access before reading a target", async () => {
+  let leaked = 0;
+  let reads = 0;
+  let redirectPost = true;
+  const sink = http.createServer((_req, res) => {
+    leaked++;
+    res.end("{}");
+  });
+  const location = await listen(sink);
+  const api = http.createServer((req, res) => {
+    if (req.method === "GET") reads++;
+    if (req.method === "GET" || redirectPost) {
+      res.writeHead(req.method === "GET" ? 308 : 307, { location });
+      res.end();
+    } else {
+      res.end(JSON.stringify(reply([CHANGE])));
+    }
+  });
+  try {
+    const access = { baseUrl: await listen(api), space: SPACE, orgId: "test-org", apiKey: "mg_test_not_real" };
+    const connect = () => connectReview(async () => access);
+    await expect(reviewAfterInput(input(), connect)).rejects.toThrow(/preview failed/);
+    redirectPost = false;
+    const preview = await reviewAfterInput(input(), connect);
+    expect(preview.suggestions[0]).toMatchObject({ prior_source: "unavailable" });
+    expect(reads).toBe(1);
+    let grants = 0;
+    const changed = await reviewAfterInput(input(), () =>
+      connectReview(async () => (++grants === 1 ? access : { ...access, orgId: "new-org" })),
+    );
+    expect(changed.suggestions[0]).toMatchObject({ prior_source: "unavailable" });
+    expect(reads).toBe(1);
+    expect(leaked).toBe(0);
+  } finally {
+    for (const server of [api, sink]) {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+});

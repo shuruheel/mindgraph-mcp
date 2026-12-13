@@ -36,7 +36,7 @@ import { desktopTerminal, runDesktop } from "./desktop.js";
 import { DESKTOP_HARNESSES, desktopRunnerRefresh } from "./desktop-agent.js";
 import { BUILD_ID } from "./build-info.js";
 import { runImportNotes } from "./import-notes.js";
-import { reviewCuratorTurn, type ReviewClient } from "./curator-review.js";
+import { connectReview, reviewCuratorTurn, type ReviewAccess } from "./curator-review.js";
 import {
   EVAL_REQUIRES_HOME,
   EVAL_REQUIRES_LOOPBACK,
@@ -799,10 +799,7 @@ async function runCuratorWorkerCommand(positionals: string[]): Promise<void> {
 }
 
 /** Manual review requires a pinned Space and the hook's stored sign-in. */
-async function runCuratorReviewCommand(): Promise<void> {
-  if (process.argv.length !== 3 || process.stdin.isTTY) {
-    throw new Error("Pipe one JSON turn into mindgraph-mcp curator-review without arguments.");
-  }
+async function reviewAccess(): Promise<ReviewAccess> {
   exitOnEvalRefusal(evalHomeRefusal());
   const mode = resolvedHookFeatures(loadHookEnv()).curatorMode;
   if ((mode !== "shadow" && mode !== "live") || process.env.MINDGRAPH_HOOK_CURATOR === "off") {
@@ -816,15 +813,14 @@ async function runCuratorReviewCommand(): Promise<void> {
   if (creds.problem || (!creds.apiKey && !isLoopbackUrl(creds.baseUrl))) {
     throw new Error("Review needs a usable MindGraph sign-in.");
   }
-  const client = new MindGraph({
-    baseUrl: creds.baseUrl,
-    apiKey: creds.apiKey,
-    orgId: creds.orgId,
-    maxRetries: 0,
-    telemetrySurface: "mcp",
-    timeoutMs: CURATOR_WORKER_REQUEST_TIMEOUT_MS,
-  });
-  const result = await reviewCuratorTurn(client as unknown as ReviewClient, space, process.stdin);
+  return { space, baseUrl: creds.baseUrl, apiKey: creds.apiKey, orgId: creds.orgId };
+}
+
+async function runCuratorReviewCommand(): Promise<void> {
+  if (process.argv.length !== 3 || process.stdin.isTTY) {
+    throw new Error("Pipe one JSON turn into mindgraph-mcp curator-review without arguments.");
+  }
+  const result = await reviewCuratorTurn(process.stdin, () => connectReview(reviewAccess));
   // JSON escapes C0 controls. Escape directional formatting and C1 too.
   console.log(JSON.stringify(result, null, 2).replace(
     /[\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,

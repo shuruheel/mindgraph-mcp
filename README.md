@@ -264,8 +264,8 @@ The hook's pattern-based redaction can miss secrets.
 The JSON output includes the source, suggestions, escalation flag and refusal
 codes. For a replacement or task closure the command reads the target via
 `GET /node/{uid}` after the preview. That record may have changed. A missing
-or inaccessible prior is marked `unavailable`. Retractions show only the topic
-and target ID. An unchanged replacement is suppressed. Verify who said what,
+or inaccessible prior is marked `unavailable`. Retractions show only the target
+ID. An unchanged replacement is suppressed. Verify who said what,
 which conditions still apply and whether a task was actually finished.
 The command has no apply option, reads no transcript and writes no receipt or
 hook offset. Its output can contain private text. Keep it out of shared logs.
