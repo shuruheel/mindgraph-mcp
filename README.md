@@ -240,6 +240,36 @@ sends from inside the hook instead (2.5 s at `Stop`, 3 s otherwise, at most two
 turns per `Stop` and four per other event), which is also what happens when the
 background process cannot be started.
 
+**Review one turn.** In a directory you turned on with a pinned Space, use
+`mindgraph-mcp curator-review` to see proposed edits before making any change.
+It requires the session curator to be enabled and respects
+`MINDGRAPH_HOOK_CURATOR=off`. Pipe in one JSON object. Include `prev_turn`
+only when that exchange helps interpret the current one.
+
+```sh
+mindgraph-mcp curator-review <<'JSON'
+{
+  "prev_turn": {"user": "Schedule the release for Friday.", "assistant": "I’ll draft the plan."},
+  "turn": {"user": "Move the release to Monday if QA approves."}
+}
+JSON
+```
+
+The command sends the supplied text to your configured server with
+`dry_run` and `shadow_only` set to `true`, even if your regular hooks use live mode.
+It accepts only `user` and optional `assistant` text per turn, up to 3,000
+characters per message and 64 KiB of input. Remove sensitive material first.
+The hook's pattern-based redaction can miss secrets.
+
+The JSON output includes the source, suggestions, escalation flag and refusal
+codes. For a replacement or task closure the command reads the target via
+`GET /node/{uid}` after the preview. That record may have changed. A missing
+or inaccessible prior is marked `unavailable`. Retractions show only the topic
+and target ID. An unchanged replacement is suppressed. Verify who said what,
+which conditions still apply and whether a task was actually finished.
+The command has no apply option, reads no transcript and writes no receipt or
+hook offset. Its output can contain private text. Keep it out of shared logs.
+
 **Updates are hands-free.** The MCP registration floats on `npx @latest`,
 and at startup the server self-heals the pinned hook runner from its own
 bundle — upgrade-only (never a downgrade from a stale npx cache), atomic,
