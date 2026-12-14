@@ -820,7 +820,7 @@ describe("mindgraph_retrieve dispatch", () => {
     const request = client.retrieveContext.mock.calls[0][0];
     expect(request).toMatchObject({
       query: "Kissinger NATO",
-      graph_expansion_limit: 3,
+      graph_expansion_limit: 0,
       graph_max_depth: 2,
       format: "text",
       max_tokens: 6000,

@@ -112,7 +112,7 @@ describe("mindgraph_memory M0 contract", () => {
       node_limit: 8,
       article_limit: 0,
       include_graph: true,
-      graph_expansion_limit: 3,
+      graph_expansion_limit: 0,
       graph_max_depth: 2,
       format: "text",
       max_tokens: 500,
@@ -125,6 +125,7 @@ describe("mindgraph_memory M0 contract", () => {
       rendered_hash: createHash("sha256").update(rendered).digest("hex"),
       retrieval_trace: {
         strategy: "retrieve_context",
+        graph_expansion_limit: 0,
         available_items: 3,
         returned_items: 3,
         omitted_items: 0,
@@ -145,6 +146,15 @@ describe("mindgraph_memory M0 contract", () => {
     expect(envelope.context_id).toMatch(/^ctx_[a-f0-9]{24}$/);
     expect(second.structuredContent?.context_id).toBe(envelope.context_id);
     expect(envelope.warnings).toContainEqual(expect.objectContaining({ code: "delivery_unverified" }));
+  });
+
+  it("reserves topic slots only on request and reports the same budget", async () => {
+    const c = client();
+    const result = await handleMemoryTool(c, {
+      action: "context", mode: "topic", query: "continuation", graph_expansion_limit: 2,
+    });
+    expect(c.retrieveContext).toHaveBeenCalledWith(expect.objectContaining({ graph_expansion_limit: 2 }));
+    expect(result.structuredContent).toMatchObject({ retrieval_trace: { graph_expansion_limit: 2 } });
   });
 
   it("uses authoritative resume_work for resume and continuity modes", async () => {

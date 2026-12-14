@@ -201,7 +201,7 @@ describe("UserPromptSubmit recall", () => {
       query: "bound prompt recall",
       node_limit: 5,
       chunk_limit: 0,
-      graph_expansion_limit: 3,
+      graph_expansion_limit: 0,
       graph_max_depth: 2,
     });
     expect(first).toEqual({
