@@ -36,6 +36,7 @@ import { desktopTerminal, runDesktop } from "./desktop.js";
 import { DESKTOP_HARNESSES, desktopRunnerRefresh } from "./desktop-agent.js";
 import { BUILD_ID } from "./build-info.js";
 import { runImportNotes } from "./import-notes.js";
+import { connectReview, reviewCuratorTurn, type ReviewAccess } from "./curator-review.js";
 import {
   EVAL_REQUIRES_HOME,
   EVAL_REQUIRES_LOOPBACK,
@@ -579,6 +580,8 @@ USAGE:
                                  one item per note (asks first; run it in your
                                  own terminal). --dry-run lists what would be
                                  sent and sends nothing.
+  mindgraph-mcp curator-review   Read one JSON turn from stdin, request a shadow
+                                 preview and print suggestions without writing
   mindgraph-mcp status           Show this directory's consent state and the
                                  installation status
   mindgraph-mcp skills pull [--dir .claude/skills]
@@ -793,6 +796,36 @@ async function runCuratorWorkerCommand(positionals: string[]): Promise<void> {
     curatorReceipts: stored.curatorReceipts === true,
     agentId: process.env.MINDGRAPH_AGENT_ID || creds.agentId,
   });
+}
+
+/** Manual review requires a pinned Space and the hook's stored sign-in. */
+async function reviewAccess(): Promise<ReviewAccess> {
+  exitOnEvalRefusal(evalHomeRefusal());
+  const mode = resolvedHookFeatures(loadHookEnv()).curatorMode;
+  if ((mode !== "shadow" && mode !== "live") || process.env.MINDGRAPH_HOOK_CURATOR === "off") {
+    throw new Error("The session curator is off.");
+  }
+  const decision = await resolveRuntimeConsent(process.cwd(), { refresh: "never", local: true });
+  const space = decision.state === "on" ? decision.space_uid?.trim() : undefined;
+  if (!space) throw new Error("Review needs a consented Space for this directory.");
+  const creds = await resolveDesktopCredentials(process.env, { refresh: "never" });
+  exitOnEvalRefusal(evalBaseUrlRefusal(creds.baseUrl));
+  if (creds.problem || (!creds.apiKey && !isLoopbackUrl(creds.baseUrl))) {
+    throw new Error("Review needs a usable MindGraph sign-in.");
+  }
+  return { space, baseUrl: creds.baseUrl, apiKey: creds.apiKey, orgId: creds.orgId };
+}
+
+async function runCuratorReviewCommand(): Promise<void> {
+  if (process.argv.length !== 3 || process.stdin.isTTY) {
+    throw new Error("Pipe one JSON turn into mindgraph-mcp curator-review without arguments.");
+  }
+  const result = await reviewCuratorTurn(process.stdin, () => connectReview(reviewAccess));
+  // JSON escapes C0 controls. Escape directional formatting and C1 too.
+  console.log(JSON.stringify(result, null, 2).replace(
+    /[\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+  ));
 }
 
 async function main(): Promise<void> {
@@ -1320,6 +1353,10 @@ async function main(): Promise<void> {
       }
       break;
     }
+
+    case "curator-review":
+      await runCuratorReviewCommand();
+      break;
 
     case "hook-curator-worker": {
       // Started detached by a hook; never run by people. Nothing it does may

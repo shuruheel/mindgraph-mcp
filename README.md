@@ -207,8 +207,11 @@ sends nothing. `install-hooks --no-capture` (or
 **Session curator (off by default).** `install-hooks --curator` (or
 `--curator-shadow`) enables the per-turn session curator in **shadow mode**
 (`dry_run: true`) on `Stop`, `PreCompact`, and `SessionEnd` hooks;
-`--curator-live` writes curated memories to the consented repository's Space
-via `POST /curator/turn`. Only redacted user/assistant text turns leave the
+`--curator-live` requests writes to the consented repository's Space via
+`POST /curator/turn`. If the server requires review, a live request can store
+the source turn while declining proposed edits with `review_required`.
+A replacement that leaves the text unchanged can return `unchanged_text`.
+Only redacted user/assistant text turns leave the
 machine (tool blocks are stripped, trivial coding acknowledgements are skipped,
 dense coding sessions are throttled to `<= 60/100` writes, and dispatch fails
 closed if the consented `space_uid` is absent). `install-hooks --no-curator`
@@ -240,7 +243,41 @@ sends from inside the hook instead (2.5 s at `Stop`, 3 s otherwise, at most two
 turns per `Stop` and four per other event), which is also what happens when the
 background process cannot be started.
 
-**Updates are hands-free.** The MCP registration floats on `npx @latest`,
+#### Review one turn
+
+In a directory you turned on with a pinned Space, use
+`mindgraph-mcp curator-review` to see proposed edits before making any change.
+It requires the session curator to be enabled and respects
+`MINDGRAPH_HOOK_CURATOR=off`. Pipe in one JSON object. Include `prev_turn`
+only when that exchange helps interpret the current one.
+
+```sh
+mindgraph-mcp curator-review <<'JSON'
+{
+  "prev_turn": {"user": "Schedule the release for Friday.", "assistant": "I’ll draft the plan."},
+  "turn": {"user": "Move the release to Monday if QA approves."}
+}
+JSON
+```
+
+The command sends the supplied text to your configured server with
+`dry_run` and `shadow_only` set to `true`, even if your regular hooks use live mode.
+It accepts only `user` and optional `assistant` text per turn, up to 3,000
+characters per message and 64 KiB of input. Remove sensitive material first.
+The hook's pattern-based redaction can miss secrets.
+
+The JSON output includes the source, suggestions, escalation flag and refusal
+codes. For a replacement or task closure the command reads the target via
+`GET /node/{uid}` after the preview. That record may have changed. A missing
+or inaccessible prior is marked `unavailable`. Retractions show only the target
+ID. An unchanged replacement is suppressed. Verify who said what,
+which conditions still apply and whether a task was actually finished.
+The command has no apply option, reads no transcript and writes no receipt or
+hook offset. Its output can contain private text. Keep it out of shared logs.
+
+#### Updates are hands-free
+
+The MCP registration floats on `npx @latest`,
 and at startup the server self-heals the pinned hook runner from its own
 bundle — upgrade-only (never a downgrade from a stale npx cache), atomic,
 and only on machines that already have hooks installed. When it refreshes
@@ -543,6 +580,7 @@ mindgraph-mcp install-hooks    Install coding hooks (--harness claude-code|codex
 mindgraph-mcp uninstall-hooks  Remove MindGraph-owned hook entries
 mindgraph-mcp hooks preview    Print what transcript capture would send (sends nothing)
 mindgraph-mcp hooks stats      Per-event hook calls, time and injected characters for a session
+mindgraph-mcp curator-review   Send one JSON turn from stdin for a server-side dry run
 mindgraph-mcp skills pull      Render published and granted skills into local SKILL.md directories
 mindgraph-mcp skills push      Import or update one local SKILL.md as a governed candidate
 mindgraph-mcp on [path]        Turn MindGraph on for a repository or workspace (asks first)
@@ -556,8 +594,9 @@ mindgraph-mcp import notes [path]
 mindgraph-mcp status           Show whether MindGraph is on here, and installation status
 ```
 
-Run every command as `npx -y mindgraph-mcp@latest <command>`, so an older copy
-in a project's `node_modules` or the npx cache never answers it.
+Run stable commands with `npx -y mindgraph-mcp@latest <command>`.
+For the [single-turn preview](#review-one-turn), use
+`npx -y mindgraph-mcp@0.41.0 curator-review < turn.json`.
 
 Options: `--api-key <key>`, `--base-url <url>`, `--agent-id <id>`,
 `--scope user|project`, `--project-dir <dir>`, `--harness <name>`,

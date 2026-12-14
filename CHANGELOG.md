@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.41.0 (2026-12-14)
+
+Preview a single conversation turn with `mindgraph-mcp curator-review < turn.json`. The command sends the text you supply to your configured server for a dry run. It cannot apply suggestions.
+
+### Added
+
+- Review proposed edits alongside the source text, refusal codes and any escalation flag. For replacements and task closures, the preview tries to show the current target so you can check what would change.
+- The command uses the session curator's consent and redaction checks. It reads no transcript and leaves hook receipts and offsets alone.
+
+### Packaging
+
+- The Omarchy package now includes `cross-spawn` 7.1.2 and `zod` 4.6.7. The npm dependency ranges are unchanged.
+
+### Before you run it
+
+Use a directory with the session curator enabled and a pinned Space. The server must support shadow requests. Supply a JSON object such as `{"turn":{"user":"Move the release to Monday if QA approves."}}`. Remove secrets before sending and keep the output private. See the [usage example](https://github.com/shuruheel/mindgraph-mcp/blob/v0.41.0/README.md#review-one-turn).
+
 ## 0.40.0 (2026-12-12)
 
 Use `mindgraph_retrieve` with `action: "forage"` to search across connected topics. Four new traversal actions explore routes, supporting assumptions, cycles and related themes. When a follow-up read depends on vector indexing, pass `async_embed: false` to `mindgraph_remember`.
