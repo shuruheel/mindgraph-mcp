@@ -11,6 +11,10 @@ Preview a single conversation turn with `mindgraph-mcp curator-review < turn.jso
 - Review proposed edits alongside the source text, refusal codes and any escalation flag. For replacements and task closures, the preview tries to show the current target so you can check what would change.
 - The command uses the session curator's consent and redaction checks. It reads no transcript and leaves hook receipts and offsets alone.
 
+### Packaging
+
+- The Omarchy package now includes `cross-spawn` 7.1.2 and `zod` 4.6.7. The npm dependency ranges are unchanged.
+
 ### Before you run it
 
 Use a directory with the session curator enabled and a pinned Space. The server must support shadow requests. Supply a JSON object such as `{"turn":{"user":"Move the release to Monday if QA approves."}}`. Remove secrets before sending and keep the output private. See the [usage example](https://github.com/shuruheel/mindgraph-mcp/blob/v0.41.0/README.md#review-one-turn).
