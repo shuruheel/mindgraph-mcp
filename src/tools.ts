@@ -753,7 +753,7 @@ export const TOOLS: Tool[] = [
   {
     name: "mindgraph_retrieve",
     description:
-      "Search and explore the knowledge graph. NOT for work state: for 'what was I working on' or resuming work, use mindgraph_plan action resume_work (structural, deterministic) — this tool is semantic/keyword recall over ALL knowledge. Use 'context' (default) for BM25 keyword retrieval plus bounded cheapest-first graph expansion — returns graph nodes (labels, summaries, types, confidence), plus source text when the server includes it by default; include_chunks=true forces source text, false excludes it. Pass 1-3 discriminating keywords, not sentences. GOOD: 'Kissinger NATO'. BAD: 'What is Kissinger\\'s view on NATO?'. Use 'document_index' to list all ingested documents (titles, dates, UIDs) for orientation. Use 'semantic' when keywords return nothing — conceptual/fuzzy queries. Use 'hybrid' for keyword + semantic. Use 'text' for fast keyword-only. Use 'neighborhood'/'chain'/'path'/'subgraph' for graph traversal (to explore step by step from chosen items, mindgraph_navigate is usually better) — traversal steps carry the cheapest witness path_cost (lower = stronger connection; sum of -ln(edge weight)), path_confidence, and witness depth. Use 'preferences' for advice or recommendation requests ('suggest a hotel', 'what should I read?') — it returns the user's stated/learned preferences relevant to the query (pass the topic as 'query'), so your answer reflects what they actually like instead of being generic. Use 'forage' to find evidence across topics. Use 'curation_counts' for inbox totals or 'merge_candidates' for possible duplicates (20 pairs by default). These reads never resolve duplicates. Use structured actions only when the user explicitly asks.",
+      "Search and explore the knowledge graph. NOT for work state: for 'what was I working on' or resuming work, use mindgraph_plan action resume_work (structural, deterministic) — this tool is semantic/keyword recall over ALL knowledge. Use 'context' (default) for direct keyword retrieval with optional graph expansion — returns graph nodes (labels, summaries, types, confidence), plus source text when the server includes it by default; include_chunks=true forces source text, false excludes it. Pass 1-3 discriminating keywords, not sentences. GOOD: 'Kissinger NATO'. BAD: 'What is Kissinger\\'s view on NATO?'. Use 'document_index' to list all ingested documents (titles, dates, UIDs) for orientation. Use 'semantic' when keywords return nothing — conceptual/fuzzy queries. Use 'hybrid' for keyword + semantic. Use 'text' for fast keyword-only. Use 'neighborhood'/'chain'/'path'/'subgraph' for graph traversal (to explore step by step from chosen items, mindgraph_navigate is usually better) — traversal steps carry the cheapest witness path_cost (lower = stronger connection; sum of -ln(edge weight)), path_confidence, and witness depth. Use 'preferences' for advice or recommendation requests ('suggest a hotel', 'what should I read?') — it returns the user's stated/learned preferences relevant to the query (pass the topic as 'query'), so your answer reflects what they actually like instead of being generic. Use 'forage' to find evidence across topics. Use 'curation_counts' for inbox totals or 'merge_candidates' for possible duplicates (20 pairs by default). These reads never resolve duplicates. Use structured actions only when the user explicitly asks.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -939,7 +939,7 @@ export const TOOLS: Tool[] = [
         },
         graph_expansion_limit: {
           type: "number",
-          description: "Context-only graph expansion slots (default 3; set 0 for direct-only retrieval)",
+          description: "Graph neighbor slots within the context node budget (default 0, direct matches only)",
         },
         graph_max_depth: {
           type: "number",
@@ -2893,7 +2893,7 @@ async function handleRetrieve(
           retrieval_mode,
           include_graph,
           ...(include_forage !== undefined ? { include_forage } : {}),
-          graph_expansion_limit: graph_expansion_limit ?? 3,
+          graph_expansion_limit: graph_expansion_limit ?? 0,
           graph_max_depth: graph_max_depth ?? 2,
           // Evidence plan R2: the server's canonical rendering under a token
           // budget derived from the character budget; the local renderer is

@@ -128,7 +128,7 @@ export const MEMORY_TOOL: Tool = {
         minimum: 1,
         maximum: 50,
         default: 8,
-        description: "Maximum direct graph items requested before bounded expansion",
+        description: "Maximum number of topic nodes, including any requested neighbors",
       },
       include_chunks: {
         type: "boolean",
@@ -148,8 +148,8 @@ export const MEMORY_TOOL: Tool = {
         type: "integer",
         minimum: 0,
         maximum: 20,
-        default: 3,
-        description: "Bounded graph neighbors added after direct topic matches",
+        default: 0,
+        description: "Reserve topic node slots for graph neighbors. Zero keeps direct matches only.",
       },
       graph_max_depth: {
         type: "integer",
@@ -801,6 +801,7 @@ export async function handleMemoryTool(
   const agentId = text(args.agent_id) ?? config.agentId;
   let raw: unknown;
   let rendered: string;
+  const expansionLimit = typeof args.graph_expansion_limit === "number" ? args.graph_expansion_limit : 0;
   let strategy: "retrieve_context" | "resume_work" | "brief";
   let candidates: Rec[];
   let served: ServerRendering | undefined;
@@ -843,8 +844,7 @@ export async function handleMemoryTool(
         article_limit: args.include_documents === true ? limit : 0,
         valid_at: text(args.valid_at),
         include_graph: true,
-        graph_expansion_limit:
-          typeof args.graph_expansion_limit === "number" ? args.graph_expansion_limit : 3,
+        graph_expansion_limit: expansionLimit,
         graph_max_depth: typeof args.graph_max_depth === "number" ? args.graph_max_depth : 2,
         // The server renders under a token budget derived from the character budget.
         format: "text",
@@ -951,7 +951,7 @@ export async function handleMemoryTool(
       task_uid: text(args.task_uid),
       session_uid: text(args.session_uid),
       node_types: Array.isArray(args.node_types) ? args.node_types.map(String) : undefined,
-      graph_expansion_limit: mode === "topic" ? (args.graph_expansion_limit ?? 3) : undefined,
+      graph_expansion_limit: mode === "topic" ? expansionLimit : undefined,
       graph_max_depth: mode === "topic" ? (args.graph_max_depth ?? 2) : undefined,
       available_items: available,
       returned_items: items.length,

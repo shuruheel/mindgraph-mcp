@@ -87,7 +87,7 @@ export function promptRecallRequest(query: string): Record<string, unknown> {
     query,
     node_limit: PROMPT_RECALL_LIMIT,
     chunk_limit: 0,
-    graph_expansion_limit: 3,
+    graph_expansion_limit: 0,
     graph_max_depth: 2,
   };
 }

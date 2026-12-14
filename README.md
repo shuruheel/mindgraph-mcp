@@ -665,7 +665,7 @@ live in [Memory Integration Profile V1](docs/MEMORY-INTEGRATION-PROFILE-V1.md). 
 distinguishes portable MCP compatibility from integrations that provide automatic
 lifecycle observation, context delivery, and managed curation.
 
-Search strategy is **keyword-first**: `mindgraph_retrieve` defaults to `action: "context"`, which seeds bounded cheapest-first graph expansion from BM25/hybrid recall. Escalate to `semantic` or `hybrid` only when keywords fail. Set `graph_expansion_limit: 0` when direct-only retrieval is required. For model-facing reads, `max_output_chars` bounds the rendered response from 512 to 24,000 characters while preserving whole evidence items and reporting omissions; `format: "json"` deliberately bypasses that rendering contract.
+For direct keyword and hybrid matches, use the default `context` action of `mindgraph_retrieve`. For this action and `mindgraph_memory` topic reads, set a positive `graph_expansion_limit` to reserve node slots for neighbors (default `0`). Escalate to `semantic` or `hybrid` only when keywords fail. For model-facing reads, `max_output_chars` bounds the rendered response from 512 to 24,000 characters while preserving whole evidence items and reporting omissions. Use `format: "json"` for the raw server response.
 
 ## Hosted mode
 
