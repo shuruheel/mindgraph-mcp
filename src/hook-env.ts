@@ -37,6 +37,8 @@ export interface HookEnv {
    * default flipped wrote `promptRecall: true` whether or not the user chose
    * it, so it records the old default, not a choice. */
   promptRecall?: boolean;
+  /** Separate opt-in. A Claude choice never enables a Codex prompt read. */
+  codexPromptRecall?: boolean;
   /** Claude PreCompact/SessionEnd transcript capture (default off). */
   capture?: boolean;
   /** Per-turn session curator hook mode (default off; shadow-first via --curator). */
@@ -376,6 +378,8 @@ function hookEnvFromRecord(parsed: Record<string, unknown>): HookEnv {
       typeof parsed.promptRecallOptIn === "boolean"
         ? parsed.promptRecallOptIn
         : undefined,
+    codexPromptRecall:
+      typeof parsed.codexPromptRecall === "boolean" ? parsed.codexPromptRecall : undefined,
     capture: typeof parsed.capture === "boolean" ? parsed.capture : undefined,
     curatorMode: parseCuratorMode(parsed.curatorMode),
     curatorTargetWriteRate:
@@ -408,11 +412,14 @@ export function loadHookEnv(dir?: string): HookEnv {
 /** The hook features that actually run, from the stored choices. The hook
  * command and the consent card both use this, so the card never describes a
  * feature the hooks do not run. */
-export function resolvedHookFeatures(stored: HookEnv): {
+export function resolvedHookFeatures(stored: HookEnv, harness: "claude-code" | "codex" = "claude-code"): {
   promptRecall: boolean;
   capture: boolean;
   curatorMode: CuratorMode;
 } {
+  if (harness === "codex") {
+    return { promptRecall: stored.codexPromptRecall === true, capture: false, curatorMode: "off" };
+  }
   return {
     promptRecall: stored.promptRecall === true,
     capture: stored.capture === true,
@@ -559,6 +566,7 @@ export function saveHookEnv(
         agentId: env.agentId ?? existing.agentId,
         orgId: env.orgId === null ? undefined : (env.orgId ?? existing.orgId),
         promptRecall: env.promptRecall ?? existing.promptRecall,
+        codexPromptRecall: env.codexPromptRecall ?? existing.codexPromptRecall,
         capture: env.capture ?? existing.capture,
         curatorMode: env.curatorMode ?? existing.curatorMode,
         curatorTargetWriteRate: existing.curatorTargetWriteRate,

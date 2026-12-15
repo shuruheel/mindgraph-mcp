@@ -230,6 +230,12 @@ export function cardBody(
     );
   }
   lines.push("  The model can save notes, lessons and work through the MindGraph tools.");
+  if (resolvedHookFeatures(stored, "codex").promptRecall) {
+    lines.push(
+      "What happens in Codex sessions here",
+      "  Prompt recall sends up to eight keywords from each eligible prompt to search this place’s Space.",
+    );
+  }
   const baseUrl = (stored.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
   const org = stored.orgId ? `organization ${stored.orgId}` : "the API key's default organization";
   lines.push(
@@ -239,7 +245,7 @@ export function cardBody(
     "  plus whatever the model chooses to save.",
     features.capture || features.curatorMode !== "off"
       ? "  Never: file contents or command output (tool calls and tool output are not sent)."
-      : features.promptRecall
+      : features.promptRecall || stored.codexPromptRecall
         ? "  Never: file contents or command output."
         : "  Never: your prompts, file contents, or command output.",
   );

@@ -15,6 +15,8 @@
  *                                                updatedInput (Codex requires
  *                                                "allow" for rewrites)
  * PostToolUse.tool_name/tool_input/response   -> post_tool runtime-ledger counters
+ * UserPromptSubmit.prompt                    -> scoped recall if independently opted in
+ * UserPromptSubmit stdout                    -> additionalContext with quoted history
  * Stop.stop_hook_active                       -> stop once-guard
  * Stop stdout                                 -> decision=block + reason
  * SessionEnd.reason                           -> cleanup-only session/execution close
