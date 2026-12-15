@@ -368,7 +368,7 @@ export function localNoteName(item: IndexItem, local: LocalNotes): string | unde
 /** Items whose linked code differs from the hash stored with them: a file
  * that is gone, or whose blob changed. Undefined when git's answer does not
  * line up, so nothing is marked. */
-export function changedItems(root: string, items: IndexItem[], git: GitRunner): Set<string> | undefined {
+export function changedItems(root: string, items: IndexItem[], git: GitRunner, requireVerified = false): Set<string> | undefined {
   const paths = [...new Set(items.flatMap((item) => item.anchors.map((a) => a.path)))].slice(0, ANCHOR_PATHS_MAX);
   if (paths.length === 0) return new Set();
   const current = new Map<string, string>();
@@ -392,7 +392,7 @@ export function changedItems(root: string, items: IndexItem[], git: GitRunner): 
   }
   const changed = new Set<string>();
   for (const item of items) {
-    if (item.anchors.some((a) => current.has(a.path) && current.get(a.path) !== a.blob)) changed.add(item.uid);
+    if (item.anchors.some((a) => (requireVerified || current.has(a.path)) && current.get(a.path) !== a.blob)) changed.add(item.uid);
   }
   return changed;
 }

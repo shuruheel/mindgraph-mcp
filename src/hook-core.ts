@@ -1,3 +1,4 @@
+import { codexQuery, codexRead, hasCodexRecallPin, renderCodexRecall } from "./codex-recall.js";
 import { sessionConsent } from "./session-consent.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -101,6 +102,8 @@ export interface HookClient {
   plan(request: Record<string, unknown>): Promise<unknown>;
   entity?(request: Record<string, unknown>): Promise<unknown>;
   retrieveContext?(request: Record<string, unknown>): Promise<unknown>;
+  /** Optional scoped read, with a fallback to the SDK's POST helper. */
+  memoryContext?(request: Record<string, unknown>): Promise<unknown>;
   ingestSession?(request: Record<string, unknown>): Promise<unknown>;
   /** `POST /curator/turn`; falls back to SDK `client.post("/curator/turn", ...)` when absent. */
   curatorTurn?(request: Record<string, unknown>): Promise<unknown>;
@@ -202,7 +205,7 @@ export interface HookRuntimeOptions {
   /** Claude Code's config file (default ~/.claude.json), used only by the
    * SessionStart registration diagnostic. Injectable for tests. */
   claudeConfigPath?: string;
-  /** UserPromptSubmit recall; runs unless false. The event is installed only
+  /** UserPromptSubmit recall. Codex requires true. The event is installed only
    * on opt-in (`--prompt-recall`) and the CLI runner passes false without
    * one. MINDGRAPH_HOOK_PROMPT_RECALL=off disables at runtime. */
   promptRecall?: boolean;
@@ -1831,29 +1834,44 @@ async function promptRecall(
   client: HookClient,
   options: GatedHookRuntimeOptions,
 ): Promise<HookCoreOutput> {
+  const codex = options.harness === "codex";
   if (
-    options.promptRecall === false ||
     process.env.MINDGRAPH_HOOK_PROMPT_RECALL === "off" ||
-    !client.retrieveContext
-  ) {
-    return NOOP;
-  }
-  const query = promptRecallQuery(input.prompt);
+    (codex ? options.promptRecall !== true : options.promptRecall === false)
+  ) return NOOP;
+  const { decision } = options;
+  const space = decision.space_uid ?? "";
+  if (codex && (!input.session_id || input.agent_id || !hasCodexRecallPin(decision))) return NOOP;
+  const query = codex ? codexQuery(input.prompt) : promptRecallQuery(input.prompt);
   if (!query) return NOOP;
   try {
-    const response = await withDeadline(
-      client.retrieveContext(promptRecallRequest(query)),
-      options.promptRecallTimeoutMs ?? 4_000,
-    );
+    if (codex) {
+      const ledger = readLedger(input.session_id, options);
+      const entry = ledger.budgets?.[`main#${ledger.contextEpoch ?? 0}`];
+      const available = entry ? entry.limit - entry.used : options.budgetTokens ?? DEFAULT_BUDGET_TOKENS;
+      // The untrusted-history header and budget notice alone need 240 characters.
+      if (available * CHARS_PER_TOKEN <= 240) return NOOP;
+    }
+    const request = codex
+      ? codexRead(client, space, query)
+      : client.retrieveContext?.(promptRecallRequest(query));
+    if (!request) return NOOP;
+    const response = await withDeadline(request, options.promptRecallTimeoutMs ?? 4_000);
     const shown: Array<[string, string]> = [];
-    const recalled = renderPromptRecall(response, query, shown);
+    const root = codex && decision.reason === "consented_worktree"
+      ? worktreeTop(decision.directory)
+      : decision.repo?.root ?? decision.root;
+    const recalled = codex
+      ? renderCodexRecall(response, query, space, shown, root)
+      : renderPromptRecall(response, query, shown);
     if (!recalled) return NOOP;
     const hash = crypto.createHash("sha256").update(recalled).digest("hex");
     // Recall spends the same per-context budget as the session block: lines
     // that do not fit are cut, and the block says so.
     const block = withLedger(input.session_id, options, (ledger) => {
-      if (ledger.lastRecallHash === hash) return undefined;
-      ledger.lastRecallHash = hash;
+      const key = codex ? `${ledger.contextEpoch ?? 0}:${space}:${hash}` : hash;
+      if (ledger.lastRecallHash === key) return undefined;
+      ledger.lastRecallHash = key;
       const limit = options.budgetTokens ?? DEFAULT_BUDGET_TOKENS;
       const entry = ((ledger.budgets ??= {})[`${input.agent_id || "main"}#${ledger.contextEpoch ?? 0}`] ??= { limit, used: 0 });
       const room = Math.max(0, entry.limit - entry.used) * CHARS_PER_TOKEN;
@@ -1867,11 +1885,11 @@ async function promptRecall(
       // When no recalled line fits, the omission is stated once per context;
       // after that the prompt gets nothing and the budget is not charged.
       if (kept.length === 1) {
-        if (entry.spentNoted) return undefined;
+        if (codex || entry.spentNoted) return undefined;
         entry.spentNoted = true;
       }
-      // Recall reads across spaces: each item injected is recorded with the
-      // space the response gave it, for the scope check.
+      // Record only injected items, with the verified scope for Codex or
+      // the per-item Space on Claude reads.
       const record = ((ledger.scope ??= {}).recalled ??= {});
       for (const [key, space] of shown.slice(0, kept.length - 1)) {
         if (key in record || Object.keys(record).length < SCOPE_RECORD_MAX) {
@@ -1885,7 +1903,8 @@ async function promptRecall(
     });
     return block ? { kind: "context", context: block, event: "UserPromptSubmit" } : NOOP;
   } catch (error) {
-    recordFailOpen(input.session_id, "UserPromptSubmit", `prompt recall: ${(error as Error)?.message}`, options);
+    recordFailOpen(input.session_id, "UserPromptSubmit",
+      codex ? "scoped prompt recall unavailable" : `prompt recall: ${(error as Error)?.message}`, options);
     return NOOP;
   }
 }

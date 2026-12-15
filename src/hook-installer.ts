@@ -680,7 +680,11 @@ function desiredEntries(
       { hooks: [ownedHook(harness, harness === "codex" ? 3 : 30)] },
     ],
   };
-  if (harness !== "claude-code") return common;
+  if (harness === "codex") {
+    return features.promptRecall === true
+      ? { ...common, UserPromptSubmit: [{ hooks: [ownedHook(harness, 5, 3_000)] }] }
+      : common;
+  }
   return {
     ...common,
     TaskCreated: [{ hooks: [ownedHook(harness, 3)] }],
@@ -878,9 +882,9 @@ export function installCodexHooks(
   scope: HookScope,
   projectDir = process.cwd(),
   codexHomeDir?: string,
-  options: { packaged?: boolean } = {},
+  options: { packaged?: boolean; promptRecall?: boolean } = {},
 ): InstallResult {
-  return installHooks("codex", scope, projectDir, codexHomeDir, undefined, {}, {
+  return installHooks("codex", scope, projectDir, codexHomeDir, undefined, { promptRecall: options.promptRecall }, {
     packaged: options.packaged,
   });
 }

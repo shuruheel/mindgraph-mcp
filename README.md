@@ -169,7 +169,7 @@ and the hooks take their API key, base URL and organization from that file
 only, never from the environment, so a project's settings cannot redirect them;
 the API key is never written into project settings.
 
-**Per-prompt recall (off by default; `--prompt-recall` turns it on).** When
+**Claude Code per-prompt recall (off by default; `--prompt-recall` turns it on).** When
 enabled, a `UserPromptSubmit` hook runs a
 bounded topic recall for each prompt — the same request the Hermes provider
 makes: `POST /retrieve/context` with up to 8 keywords from the prompt (obvious
@@ -506,6 +506,39 @@ the same rule as Claude Code's: they do nothing in a repository until you run
 missing credentials or an unreachable MindGraph return Codex's no-op response
 and never block the coding session.
 
+**Codex prompt recall is a separate opt-in.** After installing the hooks and
+turning on MindGraph in the repository, run the following command and review
+the changed hook with `/hooks`.
+
+```bash
+npx -y mindgraph-mcp@latest install-hooks --harness codex --scope user --prompt-recall
+```
+
+On [UserPromptSubmit](https://learn.chatgpt.com/docs/hooks), MindGraph selects up to
+eight keywords from the first 600 characters. It skips short acknowledgements,
+slash commands, fenced code and prompts containing recognized credentials.
+Filtering is heuristic. The keywords may contain confidential names or paths.
+MindGraph sends them to the configured service for one search of the Space
+pinned to an explicitly enabled repository, including its recognized worktrees.
+Automatic reconnection and workspace-level permission alone leave prompt
+recall off. A missing Space, timeout or incompatible response produces no
+addition to the prompt.
+
+Search uses the server's hybrid retrieval when embeddings are available.
+Up to three direct hits can appear as quoted history with UIDs, within 2,000
+characters and the shared context budget. They must match two topic terms.
+The top result can also qualify by an exact file path, identifier or error
+code. A verified file link can establish the path match even when the note
+uses different words for the same problem. These leads are marked as
+possible matches. Notes linked to Git blobs are withheld when a blob
+changed or cannot be checked locally.
+Check historical claims against the current code. This option enables no
+transcript capture or automatic memory edits.
+
+To remove the hook, repeat the command with `--no-prompt-recall`.
+`MINDGRAPH_HOOK_PROMPT_RECALL=off` pauses recall for both harnesses.
+Each harness remembers its own choice across reinstalls.
+
 ## What You Get
 
 **12 tools** covering the full knowledge-graph workflow (**14** in the coding
@@ -626,7 +659,7 @@ teammates one logical agent, which claims each other's work).
 | `MINDGRAPH_HOOKS` | *(unset)* | `off` pauses the hooks and the coding-profile server, even where MindGraph is on. No variable can turn MindGraph on |
 | `MINDGRAPH_CODEGRAPH_BIN` | *(auto)* | Explicit path to the codegraph binary (PATH and `~/.local/bin` are probed) |
 | `MINDGRAPH_HOOK_AUTOUPDATE` | *(on)* | `off` disables the server's startup self-heal of the pinned hook runner; the version-skew note then signals drift instead |
-| `MINDGRAPH_HOOK_PROMPT_RECALL` | *(on when opted in)* | `off` disables the Claude `UserPromptSubmit` recall at runtime; the hook is installed only with `--prompt-recall` |
+| `MINDGRAPH_HOOK_PROMPT_RECALL` | *(on when opted in)* | `off` pauses Claude Code and Codex prompt recall. Opt in separately for each harness with `--prompt-recall` |
 | `MINDGRAPH_HOOK_CAPTURE` | *(stored choice; off)* | `off` turns Claude transcript capture off at runtime. It cannot turn capture on: only `install-hooks --capture` does, because a project's settings file can set hook environment variables |
 | `MINDGRAPH_HOOK_CURATOR` | *(stored choice; off)* | `off` turns the per-turn session curator hook off at runtime. It cannot turn curation on: only `install-hooks --curator` / `--curator-live` does |
 | `MINDGRAPH_HOOK_CURATOR_DISPATCH` | `background` | `sync` sends curator turns from inside the hook, within its deadline and per-dispatch cap, instead of from a detached background process |

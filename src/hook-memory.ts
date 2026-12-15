@@ -67,12 +67,12 @@ export function containsSecret(text: string): boolean {
 /** Discriminating keywords for BM25 topic recall (port of Hermes
  * `topic_query`): a full sentence dilutes the query with words every node
  * shares. Returns "" for prompts too short or slash commands. */
-export function promptRecallQuery(prompt: unknown, maxTerms = 8): string {
+export function promptRecallQuery(prompt: unknown, maxTerms = 8, words = WORD): string {
   if (typeof prompt !== "string") return "";
   const trimmed = prompt.trim();
   if (trimmed.length < MIN_PROMPT_RECALL_CHARS || trimmed.startsWith("/")) return "";
   const seen = new Set<string>();
-  for (const match of redactSecrets(trimmed.slice(0, 600)).matchAll(WORD)) {
+  for (const match of redactSecrets(trimmed.slice(0, 600)).matchAll(words)) {
     const key = match[0].toLowerCase().replace(/^[.\-/]+|[.\-/]+$/g, "");
     if (key.length < 2 || STOPWORDS.has(key) || key === "redacted" || seen.has(key)) continue;
     seen.add(key);

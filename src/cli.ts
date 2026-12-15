@@ -22,6 +22,7 @@ import {
   stableAgentId,
 } from "./hook-env.js";
 import { eventDirectory } from "./consent.js";
+import { hasCodexRecallPin } from "./codex-recall.js";
 import {
   consentStatusLines,
   hookConfigFailure,
@@ -605,8 +606,8 @@ OPTIONS:
   --scope <scope>     Hook settings scope: project (default) or user
   --project-dir <dir> Project root for project-scoped hooks
   --harness <name>    Hook harness (claude-code or codex)
-  --prompt-recall     Claude hooks: add per-prompt recall (UserPromptSubmit;
-                      off by default; --no-prompt-recall turns it back off)
+  --prompt-recall     Enable per-prompt recall for the selected harness only.
+                      Off by default. Disable with --no-prompt-recall.
   --capture           Claude hooks: send user/assistant text to MindGraph
                       before compaction and at session end (off by default;
                       --no-capture turns it back off)
@@ -764,7 +765,7 @@ async function runCuratorWorkerCommand(positionals: string[]): Promise<void> {
   const decision = await resolveRuntimeConsent(eventDirectory(input), { refresh: "never", local: true });
   if (decision.state !== "on") return;
   const stored = loadHookEnv();
-  const features = resolvedHookFeatures(stored);
+  const features = resolvedHookFeatures(stored, harness);
   if (features.curatorMode === "off") return;
   let creds;
   try {
@@ -1117,9 +1118,12 @@ async function main(): Promise<void> {
       if (portable) console.log(`Updated the older hook runner at ${portable} so it checks where MindGraph is on`);
       const features =
         hookHarness === "claude-code" ? claudeHookFeatures() : undefined;
+      const codexPromptRecall = hookHarness === "codex"
+        ? parseArgs(process.argv).promptRecall ?? loadHookEnv().codexPromptRecall ?? false
+        : undefined;
       const result =
         hookHarness === "codex"
-          ? installCodexHooks(scope, projectDir, undefined, { packaged })
+          ? installCodexHooks(scope, projectDir, undefined, { packaged, promptRecall: codexPromptRecall })
           : installClaudeHooks(scope, projectDir, features, { packaged });
       const appName = hookHarness === "codex" ? "Codex" : "Claude Code";
       console.log(
@@ -1130,6 +1134,10 @@ async function main(): Promise<void> {
       if (features) {
         printClaudeHookFeatures(features);
         printRemovedPromptRecall(result);
+      } else {
+        console.log(codexPromptRecall
+          ? "Codex prompt recall sends up to eight keywords to search this repository’s consented Space."
+          : "Codex prompt recall is off. Enable it with --prompt-recall.");
       }
       printCodegraphStatus();
       // Hooks run with the harness's environment, which rarely carries the
@@ -1142,6 +1150,7 @@ async function main(): Promise<void> {
         apiKey,
         baseUrl,
         ...(features || {}),
+        codexPromptRecall,
         // Default the stable per-user identity only when nothing is stored —
         // an explicit or previously persisted agentId must survive
         // reinstalls.
@@ -1228,6 +1237,10 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify(wire(offOutput(input, decision)))}\n`);
         break;
       }
+      if (hookHarness === "codex" && input.hook_event_name === "UserPromptSubmit" && !hasCodexRecallPin(decision)) {
+        process.stdout.write("{}\n");
+        break;
+      }
       // The destination comes only from the user's owner-only config
       // (device-auth.json or hooks.json); the hook environment cannot redirect it.
       const stored = loadHookEnv();
@@ -1286,7 +1299,7 @@ async function main(): Promise<void> {
               ? { timeoutMs: 3_000 }
               : {}),
         });
-        const features = resolvedHookFeatures(stored);
+        const features = resolvedHookFeatures(stored, hookHarness);
         const hookOptions = {
           consent: decision,
           // Recall runs only for an explicit opt-in: a UserPromptSubmit entry
