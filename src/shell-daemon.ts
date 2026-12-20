@@ -1403,6 +1403,13 @@ async function removeStaleSocket(sockPath: string): Promise<void> {
   throw new Error(`Cannot bind Unix socket at non-socket path ${sockPath}`);
 }
 
+/**
+ * How long the service stays off a sign-in that `desktop disconnect` has
+ * said it is about to remove. The command says when it is done; this ends
+ * the wait when it never does.
+ */
+export const DISCONNECT_HOLD_MS = 30_000;
+
 /** The daemon renews the browser sign-in this long before it expires. */
 export const TOKEN_REFRESH_AHEAD_MS = 10 * 60_000;
 /** After a failed renewal, wait at most this long before the next try. */
@@ -1583,6 +1590,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let pushingOn: string | undefined;
   // A withdrawal Cloud failed to take, to send again.
   let withdrawal: { signIn: string; attempts: number; retryAt: number } | undefined;
+  // The sign-in `desktop disconnect` is about to remove, and until when, on
+  // the clock that only moves forward, the service stays off it.
+  let leaving: { signIn: string; until: number } | undefined;
   let cachedDeviceCommands: ExecutionCommandRecord[] = [];
   let runtime: ShellRuntimeState = loadShellRuntimeState(env);
   let syncQueue: Promise<unknown> = Promise.resolve();
@@ -1972,13 +1982,28 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     return status;
   }
 
+  /**
+   * Whether `desktop disconnect` is removing the sign-in with this key. The
+   * service then does not connect on it again, so nothing goes out on it,
+   * until the command says it is done, another sign-in is the stored one, or
+   * `DISCONNECT_HOLD_MS` has passed without the command finishing.
+   */
+  function leavingNow(key: string | undefined): boolean {
+    if (!leaving) return false;
+    if (key === leaving.signIn && monotonic() < leaving.until) return true;
+    leaving = undefined;
+    return false;
+  }
+
   function clearOnDisconnect(): void {
     // Cloud may hold sessions from a push still going out, from the last one
-    // it took, or from one whose answer could not be read.
+    // it took, from one whose answer could not be read, or from one whose
+    // withdrawal it has not taken yet.
     const unread = connectionKey !== undefined && unreadableAnswers.has(connectionKey) ? connectionKey : undefined;
+    const pending = connectionKey !== undefined && withdrawal?.signIn === connectionKey ? connectionKey : undefined;
     const withdrawFrom = disconnected
       ? undefined
-      : (pushingOn ?? (sent && sent.count > 0 ? sent.signIn : undefined) ?? unread);
+      : (pushingOn ?? (sent && sent.count > 0 ? sent.signIn : undefined) ?? unread ?? pending);
     disconnected = true;
     snapshot = undefined;
     feedUnsupported = undefined;
@@ -2216,8 +2241,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
   async function runSyncOnce(): Promise<ShellSyncResult> {
     const { status: liveStatus, key: liveKey } = readSignIn();
-    if (!liveStatus.connected || liveKey === undefined) {
-      clearOnDisconnect();
+    const beingRemoved = leavingNow(liveKey);
+    if (!liveStatus.connected || liveKey === undefined || beingRemoved) {
+      if (!beingRemoved) clearOnDisconnect();
       return {
         synced: false,
         connected: false,
@@ -2863,9 +2889,15 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         }
 
         case "disconnect": {
+          // `withdraw` comes from a caller that is about to remove the stored
+          // sign-in, which is still there: the next tick must not connect on
+          // it again and send its sessions. The plain request that follows
+          // says the sign-in is gone.
+          const stored = params.withdraw === true ? readSignIn().key : undefined;
+          leaving = stored === undefined ? undefined : { signIn: stored, until: monotonic() + DISCONNECT_HOLD_MS };
           clearOnDisconnect();
-          // A caller about to remove the sign-in asks to be answered only
-          // once the withdrawal has gone out with it, or been given up.
+          // Such a caller is answered only once the withdrawal has gone out
+          // with the sign-in, or been given up.
           if (params.withdraw === true) await presenceQueue.catch(() => undefined);
           return { id, ok: true, result: { disconnected: true } };
         }
@@ -3142,11 +3174,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 export async function queryShellDaemon<T = unknown>(
   socketPath: string,
   request: ShellRpcRequest,
-  timeoutMs = 5_000,
+  /** How long to wait for the answer, in milliseconds, or a signal that ends the wait. */
+  wait: number | AbortSignal = 5_000,
 ): Promise<ShellRpcResponse<T>> {
   if (!path.isAbsolute(socketPath)) {
     throw new Error(`queryShellDaemon requires an absolute Unix socket path, got: ${socketPath}`);
   }
+  const waited = (ms?: number) => new Error(`Timed out waiting for shell daemon response${ms === undefined ? "" : ` after ${ms}ms`}.`);
+  if (typeof wait !== "number" && wait.aborted) throw waited();
 
   return new Promise<ShellRpcResponse<T>>((resolve, reject) => {
     const socket = net.createConnection({ path: socketPath });
@@ -3157,6 +3192,7 @@ export async function queryShellDaemon<T = unknown>(
 
     const cleanup = () => {
       clearTimeout(timer);
+      if (typeof wait !== "number") wait.removeEventListener("abort", giveUp);
       socket.removeAllListeners();
     };
 
@@ -3176,9 +3212,9 @@ export async function queryShellDaemon<T = unknown>(
       resolve(response);
     };
 
-    const timer = setTimeout(() => {
-      fail(new Error(`Timed out waiting for shell daemon response after ${timeoutMs}ms.`));
-    }, timeoutMs);
+    const giveUp = () => fail(waited(typeof wait === "number" ? wait : undefined));
+    const timer = typeof wait === "number" ? setTimeout(giveUp, wait) : undefined;
+    if (typeof wait !== "number") wait.addEventListener("abort", giveUp, { once: true });
 
     socket.once("connect", () => {
       socket.write(`${JSON.stringify(request)}\n`);

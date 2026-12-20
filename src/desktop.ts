@@ -288,7 +288,14 @@ async function recall(io: DesktopIo, client: MindGraph, repo: PinnedRepository):
 }
 
 /** How long `desktop disconnect` waits for the shell service to withdraw session presence. */
-const DISCONNECT_WITHDRAW_WAIT_MS = 3_000;
+export const DISCONNECT_WITHDRAW_WAIT_MS = 3_000;
+/**
+ * How long `desktop disconnect` waits for a token renewal in flight before it
+ * removes the sign-in anyway. With the wait above and the revocation's own
+ * timeout, the command is done before the shell service connects on the
+ * sign-in again (`DISCONNECT_HOLD_MS`).
+ */
+export const DISCONNECT_LOCK_WAIT_MS = 10_000;
 
 async function disconnectDesktop(io: DesktopIo): Promise<void> {
   humanSetup(io);
@@ -310,12 +317,12 @@ async function disconnectDesktop(io: DesktopIo): Promise<void> {
     await queryShellDaemon(
       shellSocketPath(io.env),
       { id: "withdraw", method: "disconnect", params: { withdraw: true } },
-      io.withdrawWaitMs ?? DISCONNECT_WITHDRAW_WAIT_MS,
+      io.withdrawWaitSignal?.() ?? DISCONNECT_WITHDRAW_WAIT_MS,
     );
   } catch {
     // Not running, or not done in time.
   }
-  const revoked = await revokeDeviceAuth(io.env);
+  const revoked = await revokeDeviceAuth(io.env, fetch, { waitMs: DISCONNECT_LOCK_WAIT_MS });
   const configDir = mindgraphConfigDir(io.env).dir;
   updateHookConfig(raw => {
     delete raw.apiKey;

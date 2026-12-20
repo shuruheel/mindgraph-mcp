@@ -3,11 +3,12 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SHELL_SYNC_TICK_MS, runDesktop } from "../src/desktop.js";
+import { DISCONNECT_LOCK_WAIT_MS, DISCONNECT_WITHDRAW_WAIT_MS, SHELL_SYNC_TICK_MS, runDesktop } from "../src/desktop.js";
 import type { DesktopIo } from "../src/desktop-setup.js";
-import { SIGN_IN_AGAIN_TEXT, clearDeviceAuth, desktopSignIn, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
+import { REVOKE_TIMEOUT_MS, SIGN_IN_AGAIN_TEXT, clearDeviceAuth, desktopSignIn, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
 import {
   DEVICE_ROUTE_RECHECK_MS,
+  DISCONNECT_HOLD_MS,
   MANAGEMENT_DENIED_MESSAGE,
   PRESENCE_ACTIVE_WINDOW_MS,
   PRESENCE_ANSWER_UNREADABLE_TEXT,
@@ -977,7 +978,12 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(requests.slice(5)).toEqual([`GET as ${them}`, `PUT 1 as ${them}`]);
   });
 
-  /** What `mindgraph-mcp desktop disconnect` prints when its question is answered yes at a terminal. */
+  /**
+   * What `mindgraph-mcp desktop disconnect` prints when its question is
+   * answered yes at a terminal. Its wait for the service to withdraw presence
+   * runs on no clock here: it ends when the service answers, or when the
+   * test's own signal says so.
+   */
   async function disconnectFromCli(extra: Partial<DesktopIo> = {}): Promise<string> {
     const shown: string[] = [];
     await runDesktop(["disconnect"], {
@@ -987,6 +993,7 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
       stdout: { isTTY: true },
       out: (line) => shown.push(line),
       ask: async () => "y",
+      withdrawWaitSignal: () => new AbortController().signal,
       ...extra,
     });
     return shown.join("\n");
@@ -1029,8 +1036,9 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     await inFlight;
 
     const disconnecting = disconnectFromCli();
-    // The service has the request; the sessions are answered only now.
-    while ((await summary(rpc)).state !== "signed_out") await new Promise((resolve) => setTimeout(resolve, 2));
+    // The service has the request once it says it is signed out: each look is
+    // one request to it, with no wait between. The sessions are answered only then.
+    while ((await summary(rpc)).state !== "signed_out");
     release();
     expect(await disconnecting).toContain("revoked device access remotely");
     await publishing;
@@ -1043,18 +1051,35 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     await publish(rpc);
     let answer = (): void => {};
     const late = new Promise<void>((resolve) => (answer = resolve));
+    // The command's wait is over once Cloud has the empty list and before it answers.
+    const waited = new AbortController();
     fake.route("PUT", DEVICE_PRESENCE, async () => {
+      waited.abort();
       await late;
       return { status: 200, body: { accepted: 0, presence_visibility: "member" } };
     });
     fake.clearRequests();
 
-    expect(await disconnectFromCli({ withdrawWaitMs: 50 })).toContain("revoked device access remotely");
+    expect(await disconnectFromCli({ withdrawWaitSignal: () => waited.signal })).toContain("revoked device access remotely");
     // The empty list was sent and is still unanswered when the sign-in is revoked.
     expect(calls(fake)).toEqual([`PUT ${DEVICE_PRESENCE} 0`, REVOKED]);
     expect(loadDeviceAuth(env)).toBeUndefined();
     answer();
     expect((await summary(rpc)).state).toBe("signed_out");
+  });
+
+  it("a request to the service whose wait is already over is not waited for", async () => {
+    const { daemon } = await startDaemon();
+    const over = new AbortController();
+    over.abort();
+    await expect(queryShellDaemon(daemon.socketPath, { id: "ping", method: "ping" }, over.signal)).rejects.toThrow("Timed out waiting for shell daemon response.");
+    // The service is as it was: the next request is answered.
+    expect(await queryShellDaemon(daemon.socketPath, { id: "ping", method: "ping" }, new AbortController().signal)).toMatchObject({ ok: true });
+  });
+
+  it("desktop disconnect is done, at its slowest, before the service would connect on the sign-in again", () => {
+    // Its waits for the withdrawal, for a renewal in flight and for the revocation's answer, then its word to the service.
+    expect(DISCONNECT_WITHDRAW_WAIT_MS + DISCONNECT_LOCK_WAIT_MS + REVOKE_TIMEOUT_MS + 1_500).toBeLessThan(DISCONNECT_HOLD_MS);
   });
 
   it("desktop disconnect works with no service running", async () => {
@@ -1065,6 +1090,88 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(await disconnectFromCli()).toContain("revoked device access remotely");
     expect(calls(fake)).toEqual([REVOKED]);
     expect(loadDeviceAuth(env)).toBeUndefined();
+  });
+
+  /** One tick of the service: everything `startShellSync` asks of it. */
+  async function tick(daemon: ShellDaemon): Promise<void> {
+    await daemon.refreshTokenIfDue();
+    await daemon.syncIfDue();
+    await daemon.refreshRecognitionsIfDue();
+    await daemon.renewPresenceIfDue();
+  }
+
+  /** A publisher's report, whether or not the service takes it. */
+  const report = (rpc: Rpc, state: string) => rpc<ShellPublishPresenceResult>("publish_session_presence", { sessions: [session(state)] });
+
+  /** A service that `desktop disconnect` has asked to withdraw presence, with the sign-in still stored. */
+  async function beingDisconnected() {
+    const started = await asking({ presenceVisibility: "member" });
+    await publish(started.rpc);
+    started.fake.clearRequests();
+    await started.rpc("disconnect", { withdraw: true });
+    expect(calls(started.fake)).toEqual([DEVICE_PUSH]);
+    expect(await listedByCloud(started.fake)).toEqual([]);
+    started.fake.clearRequests();
+    return started;
+  }
+
+  it("stays off a sign-in that desktop disconnect is about to remove: ticks and a publisher's report send nothing", async () => {
+    const started = await beingDisconnected();
+    const { fake, daemon, rpc, advance, stepWallClock } = started;
+    for (let passed = 0; passed + SHELL_SYNC_TICK_MS < DISCONNECT_HOLD_MS; passed += SHELL_SYNC_TICK_MS) {
+      await tick(daemon);
+      expect(await report(rpc, passed ? "idle" : "working")).toMatchObject({ ok: false, error: { code: "not_connected" } });
+      advance(SHELL_SYNC_TICK_MS);
+    }
+    // The wait is counted on the clock that only moves forward: setting the time ahead does not end it.
+    stepWallClock(2 * DISCONNECT_HOLD_MS);
+    await tick(daemon);
+    expect(await report(rpc, "working")).toMatchObject({ ok: false });
+    expect(calls(fake)).toEqual([]);
+    expect(await listedByCloud(fake)).toEqual([]);
+    expect((await summary(rpc)).state).toBe("signed_out");
+    expect(loadDeviceAuth(env)).toBeDefined();
+  });
+
+  it.each<[string, (started: Awaited<ReturnType<typeof beingDisconnected>>) => Promise<unknown> | void]>([
+    ["the command says it is done", ({ rpc }) => rpc("disconnect")],
+    ["another sign-in is stored", ({ fake }) => void saveDeviceAuth(fake.issueDeviceSession(), env)],
+    ["thirty seconds pass without the command finishing", ({ advance }) => advance(1)],
+  ])("connects again on a sign-in that desktop disconnect did not remove once %s", async (_name, end) => {
+    const started = await beingDisconnected();
+    const { fake, daemon, rpc, advance } = started;
+    advance(DISCONNECT_HOLD_MS - 1);
+    await tick(daemon);
+    expect(await report(rpc, "idle")).toMatchObject({ ok: false });
+    expect(calls(fake)).toEqual([]);
+
+    await end(started);
+    await tick(daemon);
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    // Cloud is asked afresh before the sessions go out again.
+    expect(calls(fake)).toEqual([`GET ${WIDGETS} 200`, READ, DEVICE_PUSH]);
+  });
+
+  it.each<[string, FakeReply]>([
+    ["a server error", { status: 503, body: { error: "unavailable" } }],
+    ["an answer that cannot be read", { status: 200, text: "<html>" }],
+  ])("a disconnect sends again a withdrawal that met %s, while the sign-in can still send it", async (_name, failure) => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    const pushed: string[] = [];
+    let failing = true;
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      pushed.push(count ? "sessions" : "empty");
+      // Cloud takes the sessions without saying member, then fails the empty list that replaces them.
+      if (count) return { status: 200, body: { accepted: count } };
+      return failing ? failure : { status: 200, body: { accepted: 0 } };
+    });
+    expect((await publish(rpc)).cloudError).toContain(CONTRADICTED);
+    expect(pushed).toEqual(["sessions", "empty"]);
+
+    failing = false;
+    await rpc("disconnect", { withdraw: true });
+    expect(pushed).toEqual(["sessions", "empty", "empty"]);
   });
 
   it("tries a withdrawal that Cloud fails to take a few times, further apart, then leaves it to the lease", async () => {

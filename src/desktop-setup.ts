@@ -33,9 +33,9 @@ export type DesktopIo = Pick<ConsentIo, "ask" | "out" | "stdin" | "stdout" | "en
     /** How the apps' registered command is chosen: `devCommand` from an
      * interactive `desktop setup --dev-command`, and fakes in tests. */
     agentCommand?: AgentCommandOptions;
-    /** How long `disconnect` waits for the shell service to withdraw session
-     * presence, in milliseconds (tests). */
-    withdrawWaitMs?: number };
+    /** The signal that ends `disconnect`'s wait for the shell service to
+     * withdraw session presence (tests); a three-second timeout by default. */
+    withdrawWaitSignal?: () => AbortSignal };
 export const CLOUD_API = "https://api.mindgraph.cloud";
 
 export function record(value: unknown): Record<string, unknown> {

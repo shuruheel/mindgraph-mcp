@@ -36,6 +36,8 @@ export const LOCK_STALE_AGE_MS = REFRESH_TIMEOUT_MS + 5_000;
 /** How long a caller waits for another process's refresh. Longer than the
  * refresh timeout, so a slow but successful refresh is not cut off. */
 export const LOCK_WAIT_MS = 25_000;
+/** How long a disconnect waits for the revocation endpoint's answer. */
+export const REVOKE_TIMEOUT_MS = 8_000;
 
 export interface DeviceAuthRecord {
   v: 1;
@@ -1189,7 +1191,7 @@ async function revokeStored(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Prom
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body,
       redirect: "error",
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
     });
     if (res.ok) {
       remoteRevoked = true;
