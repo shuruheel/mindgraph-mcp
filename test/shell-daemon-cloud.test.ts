@@ -10,6 +10,7 @@ import {
   DEVICE_ROUTE_RECHECK_MS,
   MANAGEMENT_DENIED_MESSAGE,
   PRESENCE_ACTIVE_WINDOW_MS,
+  PRESENCE_ANSWER_UNREADABLE_TEXT,
   PRESENCE_CHECKING_TEXT,
   PRESENCE_CONTRADICTED_TEXT,
   PRESENCE_HELD_TEXT,
@@ -17,6 +18,7 @@ import {
   PRESENCE_PUBLISHED_TEXT,
   PRESENCE_RENEW_MIN_MS,
   PRESENCE_SERVICE_STOPPED_TEXT,
+  PRESENCE_UNREADABLE_LIMIT,
   PRESENCE_UNSTATED_TEXT,
   PRESENCE_VISIBILITY_RECHECK_MS,
   PRESENCE_WITHDRAW_ATTEMPTS,
@@ -560,6 +562,7 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
   const DEVICE_PUSH = `PUT ${DEVICE_PRESENCE} 200`;
   const HELD = "held until MindGraph Cloud keeps it private";
   const CONTRADICTED = "without saying that it keeps it private";
+  const UNREADABLE = "could not be read";
   const ASKED_LATER = "it is asked again later";
   const MEMBER_READ: FakeReply = {
     status: 200,
@@ -726,6 +729,30 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
 
     answer = MEMBER_READ;
     advance(PRESENCE_VISIBILITY_RECHECK_MS + 1);
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(calls(fake).slice(1)).toEqual([READ, DEVICE_PUSH]);
+  });
+
+  it.each<[string, FakeReply]>([
+    ["400", { status: 400, body: { error: "bad request" } }],
+    ["401", { status: 401, body: { error: "unauthorized" } }],
+    ["a 403 that is neither the management nor the viewer denial", { status: 403, body: { error: "forbidden" } }],
+    ["409", { status: 409, body: { error: "conflict" } }],
+    ["a 429 that is not the monthly limit", { status: 429, body: { error: "slow down" } }],
+  ])("a server that answers the read with %s gets no presence, and is asked again an hour later, not every minute", async (_name, refusal) => {
+    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    let answer = refusal;
+    fake.route("GET", MEMBER_PRESENCE, () => answer);
+    expect((await publish(rpc)).cloudError).toContain(HELD);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "not_private" });
+    for (let minute = 0; minute < 59; minute += 1) {
+      advance(SHELL_MIN_POLL_MS);
+      await publish(rpc, minute % 2 ? "working" : "idle");
+    }
+    expect(calls(fake)).toEqual([`GET ${MEMBER_PRESENCE} ${refusal.status}`]);
+
+    answer = MEMBER_READ;
+    advance(SHELL_MIN_POLL_MS + 1);
     expect((await publish(rpc)).cloudSynced).toBe(true);
     expect(calls(fake).slice(1)).toEqual([READ, DEVICE_PUSH]);
   });
@@ -1030,26 +1057,161 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(pushed).toEqual([1, 0, 1, 1]);
   });
 
-  it("counts a push whose answer could not be read as a failed push, not as an answer that says nothing", async () => {
-    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+  /** How a 200 to a push can fail to be an answer: the fake's reply, or a body that breaks off as it arrives. */
+  type Unreadable = FakeReply | "cut";
+  const UNREADABLE_ANSWERS: [string, Unreadable][] = [
+    ["an empty body", { text: "" }],
+    ["a body that is not JSON", { text: "<html>bad gateway</html>" }],
+    ["a JSON array", { text: "[]" }],
+    ["a JSON string", { text: JSON.stringify("member") }],
+    ["JSON null", { text: "null" }],
+    ["a body that breaks off before it arrives", "cut"],
+  ];
+
+  /**
+   * Answer the device push with `answer(sessions)`: a reply, "cut" for a 200
+   * whose body breaks off, or nothing for the fake's own answer. Returns the
+   * number of sessions in each push.
+   */
+  function answerPushes(fake: CloudRulesFake, answer: (sessions: number) => Unreadable | undefined): number[] {
+    const pushed: number[] = [];
+    const ok = (count: number): FakeReply => ({ status: 200, body: { accepted: count, presence_visibility: "member" } });
+    let cut = false;
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      pushed.push(count);
+      const reply = answer(count);
+      cut = reply === "cut";
+      return reply === undefined || reply === "cut" ? ok(count) : { status: 200, ...reply };
+    });
     const realFetch = globalThis.fetch;
-    let cut = true;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const response = await realFetch(input, init);
-      if (!cut || init?.method !== "PUT") return response;
-      cut = false;
-      // The status arrives, and the connection drops before the body does.
+      if (init?.method !== "PUT" || !cut) return response;
       const body = new ReadableStream({ start: (controller) => controller.error(new TypeError("terminated")) });
       return new Response(body, { status: response.status });
     });
+    return pushed;
+  }
+
+  it.each(UNREADABLE_ANSWERS)("counts a push answered 200 with %s as a failed push that backs off, not as a contradiction", async (_name, unreadable) => {
+    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    let answers = 0;
+    const pushed = answerPushes(fake, () => ((answers += 1) === 1 ? unreadable : undefined));
+
     const first = await publish(rpc);
     expect(first.cloudSynced).toBe(false);
+    expect(first.cloudError).toContain(UNREADABLE);
     expect(first.cloudError).not.toContain(CONTRADICTED);
-    expect((await summary(rpc)).presence).toMatchObject({ state: "published" });
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "retrying" });
 
-    // The next publish sends the sessions again, and that answer is read.
+    // It waits as after a server error, then sends the sessions again; nothing is withdrawn or asked.
+    advance(SHELL_MIN_POLL_MS - 1_000);
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(false);
+    expect(pushed).toEqual([1]);
+    advance(1_000);
     expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(pushed).toEqual([1, 1]);
     expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "published" });
+  });
+
+  /** Publish until the push that the backoff after `failures` failed pushes lets through. */
+  async function publishAfterBackoff(started: Started, failures: number, state = "working"): Promise<ShellPublishPresenceResult> {
+    started.advance(SHELL_MIN_POLL_MS * 2 ** Math.max(0, failures - 1));
+    return publish(started.rpc, state);
+  }
+
+  it("withdraws and holds a sign-in for an hour after three push answers in a row that could not be read, then asks again", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const { fake, rpc, advance, lines } = started;
+    let readable = false;
+    const pushed = answerPushes(fake, (sessions) => (sessions && !readable ? { text: "" } : undefined));
+    expect(PRESENCE_UNREADABLE_LIMIT).toBe(3);
+
+    await publish(rpc);
+    await publishAfterBackoff(started, 1, "idle");
+    expect(pushed).toEqual([1, 1]);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "retrying" });
+    const third = await publishAfterBackoff(started, 2);
+    // The third is followed by the empty list that replaces what Cloud may hold.
+    expect(pushed).toEqual([1, 1, 1, 0]);
+    expect(third.cloudError).toContain(UNREADABLE);
+    expect(third.cloudError).not.toContain(CONTRADICTED);
+    expect((await summary(rpc)).presence).toEqual({ state: "held", reason: "answer_unreadable", confirmedAt: null });
+    expect(await desktop("status")).toContain(PRESENCE_ANSWER_UNREADABLE_TEXT);
+    expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "held", presenceReason: "answer_unreadable" });
+    expect(lines.filter((line) => line.includes("could not be read 3 times in a row"))).toHaveLength(1);
+
+    // Held for the hour: nothing is sent and nothing is asked.
+    fake.clearRequests();
+    advance(PRESENCE_VISIBILITY_RECHECK_MS - 5 * SHELL_MIN_POLL_MS);
+    expect((await publish(rpc, "idle")).cloudError).toContain(UNREADABLE);
+    await ticks(started, 4 * SHELL_MIN_POLL_MS);
+    expect(calls(fake)).toEqual([]);
+
+    // Then Cloud is asked again. One more answer that cannot be read holds it for another hour.
+    advance(SHELL_MIN_POLL_MS + 1);
+    expect((await publish(rpc)).cloudError).toContain(UNREADABLE);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
+    expect(pushed).toEqual([1, 1, 1, 0, 1, 0]);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "answer_unreadable" });
+
+    // And an answer that can be read lifts it.
+    readable = true;
+    advance(PRESENCE_VISIBILITY_RECHECK_MS + 1);
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "published" });
+  });
+
+  it("starts counting again after a push answer that can be read", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const answers: (Unreadable | undefined)[] = [{ text: "" }, { text: "" }, undefined, { text: "" }, { text: "" }];
+    const pushed = answerPushes(started.fake, () => answers.shift());
+
+    await publish(started.rpc);
+    await publishAfterBackoff(started, 1, "idle");
+    expect((await publishAfterBackoff(started, 2)).cloudSynced).toBe(true);
+    await publish(started.rpc, "idle");
+    await publishAfterBackoff(started, 1);
+    // Two before the readable answer and two after it: no three in a row, so no hold and no empty list.
+    expect(pushed).toEqual([1, 1, 1, 1, 1]);
+    expect((await summary(started.rpc)).presence).toMatchObject({ state: "held", reason: "retrying" });
+
+    expect((await publishAfterBackoff(started, 2, "idle")).cloudSynced).toBe(true);
+    expect((await summary(started.rpc)).presence).toMatchObject({ state: "published" });
+  });
+
+  it("does not count a contradiction as an answer that could not be read, nor the other way round", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const answers: Unreadable[] = [{ text: "" }, { text: "" }, { body: { accepted: 1 } }];
+    const pushed = answerPushes(started.fake, (sessions) => (sessions ? answers.shift() : undefined));
+    await publish(started.rpc);
+    await publishAfterBackoff(started, 1, "idle");
+    // An object that names no visibility is the contradiction, whatever came before it.
+    expect((await publishAfterBackoff(started, 2)).cloudError).toContain(CONTRADICTED);
+    expect(pushed).toEqual([1, 1, 1, 0]);
+    expect((await summary(started.rpc)).presence).toMatchObject({ state: "held", reason: "contradicted" });
+  });
+
+  it("tries a withdrawal whose answer could not be read again like one that met a server error", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    // Cloud takes the sessions without saying member, then answers every empty list with a body that is not JSON.
+    const pushed = answerPushes(started.fake, (sessions) => (sessions ? { body: { accepted: sessions } } : { text: "ok" }));
+    await publish(started.rpc);
+    await ticks(started, 60 * SHELL_MIN_POLL_MS);
+    expect(pushed).toEqual([1, 0, 0, 0]);
+    expect(started.lines.filter((line) => line.includes("presence withdrawal"))).toHaveLength(1);
+  });
+
+  it("a disconnect withdraws what a push with an answer that could not be read may have left with Cloud", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const pushed = answerPushes(started.fake, (sessions) => (sessions ? { text: "" } : undefined));
+    await publish(started.rpc);
+    expect(pushed).toEqual([1]);
+    await started.rpc("disconnect");
+    await started.daemon.renewPresenceIfDue();
+    expect(pushed).toEqual([1, 0]);
   });
 
   it("renews the presence of a publisher that reported once and went quiet, inside Cloud's lease", async () => {
@@ -1543,6 +1705,8 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(PRESENCE_PUBLISHED_TEXT).toContain("visible to you (and to your organization's owners and admins)");
     expect(held("not_private")).toBe(PRESENCE_HELD_TEXT);
     expect(held("contradicted")).toBe(PRESENCE_CONTRADICTED_TEXT);
+    expect(held("answer_unreadable")).toBe(PRESENCE_ANSWER_UNREADABLE_TEXT);
+    expect(PRESENCE_ANSWER_UNREADABLE_TEXT).toContain("could not be read");
     // It names the one thing that always lifts the hold.
     expect(PRESENCE_CONTRADICTED_TEXT).toContain("until the service is restarted with systemctl --user restart mindgraph-shell.service");
     expect(PRESENCE_CONTRADICTED_TEXT).not.toMatch(/sign in/i);

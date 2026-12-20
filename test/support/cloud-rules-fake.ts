@@ -282,6 +282,8 @@ export interface FakeRequest {
 export interface FakeReply {
   status?: number;
   body?: unknown;
+  /** A body sent as written, in place of `body`; it may be empty or not JSON. */
+  text?: string;
   headers?: Record<string, string>;
 }
 
@@ -1179,6 +1181,7 @@ export class CloudRulesFake {
     );
     if (!match) return undefined;
     const answer = await match.handler(request);
+    if (answer.text !== undefined) return { status: answer.status ?? 200, text: answer.text, headers: answer.headers };
     return { status: answer.status ?? 200, body: answer.body ?? {}, headers: answer.headers };
   }
 

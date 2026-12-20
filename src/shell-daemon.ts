@@ -194,6 +194,7 @@ export type ShellPresenceHoldReason =
   | "checking"
   | "not_private"
   | "contradicted"
+  | "answer_unreadable"
   | "needs_sign_in"
   | "limit_reached"
   | "refused"
@@ -658,6 +659,9 @@ export const PRESENCE_RENEW_MIN_MS = 30_000;
 /** How many times in all the daemon sends the empty list that replaces what
  * Cloud holds, when Cloud fails to take it. */
 export const PRESENCE_WITHDRAW_ATTEMPTS = 3;
+/** After this many push answers in a row that could not be read, presence is
+ * withdrawn and the sign-in held for `PRESENCE_VISIBILITY_RECHECK_MS`. */
+export const PRESENCE_UNREADABLE_LIMIT = 3;
 /** The bar panel polls every 15 s while open; it counts as open this long after its last poll. */
 export const PANEL_OPEN_TTL_MS = 45_000;
 /** A published coding session counts as active this long (Cloud keeps presence rows 600 s). */
@@ -723,11 +727,21 @@ export class ShellHttpError extends Error {
   }
 }
 
-async function responseBody(response: Response): Promise<Record<string, unknown>> {
-  return parsedBody(await response.text().catch(() => ""));
+/**
+ * Cloud answered a presence push with a success whose body is no JSON
+ * object: it broke off, is empty, is not JSON or is some other JSON value.
+ * Cloud may have taken the sessions, and said nothing about who can read
+ * them.
+ */
+class PresenceAnswerUnreadableError extends Error {
+  constructor(status: number) {
+    super(`Session presence sync failed: MindGraph Cloud's answer (HTTP ${status}) could not be read.`);
+    this.name = "PresenceAnswerUnreadableError";
+  }
 }
 
-function parsedBody(text: string): Record<string, unknown> {
+async function responseBody(response: Response): Promise<Record<string, unknown>> {
+  const text = await response.text().catch(() => "");
   if (!text) return {};
   try {
     const parsed = JSON.parse(text) as unknown;
@@ -773,6 +787,8 @@ export function classifyShellError(error: unknown): ShellSyncErrorKind {
     return error.status >= 500 ? "server" : "http";
   }
   if (error instanceof ShellRpcStatusError && error.code === "quota_exceeded") return "limit_reached";
+  // Backs off and is tried again like a server failure.
+  if (error instanceof PresenceAnswerUnreadableError) return "server";
   if (isNetworkError(error)) return "network";
   return "other";
 }
@@ -1015,8 +1031,15 @@ async function defaultPushPresence(
     headers["X-MindGraph-Org"] = auth.orgId;
   }
   const ack = async (accepted: Response): Promise<ShellPresenceAck> => {
-    // A body that does not arrive is a failed push, not an answer that names no visibility.
-    const body = parsedBody(await accepted.text());
+    // Only a JSON object is an answer. Anything else is a failed push, not
+    // an answer that names no visibility.
+    let body: unknown;
+    try {
+      body = JSON.parse(await accepted.text());
+    } catch {
+      body = undefined;
+    }
+    if (!isRecord(body)) throw new PresenceAnswerUnreadableError(accepted.status);
     const said = body.presence_visibility;
     // The lease by the answer's own two times, so this machine's clock and Cloud's need not agree.
     const time = (value: unknown): number => (typeof value === "string" ? Date.parse(value) : NaN);
@@ -1396,6 +1419,8 @@ export const PRESENCE_SERVICE_STOPPED_TEXT =
 /** Cloud is not asked again on this sign-in: its read would say the same, and the sessions would go out again. */
 export const PRESENCE_CONTRADICTED_TEXT =
   "Session presence: held, because MindGraph Cloud took it without saying that it keeps it private, after saying so when asked; it stays held until the service is restarted with systemctl --user restart mindgraph-shell.service";
+export const PRESENCE_ANSWER_UNREADABLE_TEXT =
+  "Session presence: held for an hour, because MindGraph Cloud's answers when it took presence could not be read; Cloud is asked again after that";
 /** For a running service that answers without saying, as one from before an upgrade does. */
 export const PRESENCE_UNSTATED_TEXT =
   "Session presence: unknown, because the running MindGraph shell service did not say; if MindGraph was just upgraded, restart it with systemctl --user restart mindgraph-shell.service";
@@ -1408,6 +1433,8 @@ export function presenceStatusText(status: ShellPresenceStatus): string {
       return PRESENCE_HELD_TEXT;
     case "contradicted":
       return PRESENCE_CONTRADICTED_TEXT;
+    case "answer_unreadable":
+      return PRESENCE_ANSWER_UNREADABLE_TEXT;
     case "needs_sign_in":
       return `Session presence: not sent. ${SIGN_IN_AGAIN_TEXT}`;
     case "limit_reached":
@@ -1432,6 +1459,8 @@ type PresenceVisibility =
   | { state: "unknown" }
   | { state: "member"; confirmedAt: number; connection: string }
   | { state: "not_member"; why: Exclude<PresenceVisibilityAnswer, "member">; recheckAt: number }
+  // Cloud's answers to pushes could not be read `PRESENCE_UNREADABLE_LIMIT` times in a row.
+  | { state: "answer_unreadable"; recheckAt: number }
   | { state: "unreadable"; recheckAt: number };
 
 /** A moment on the wall clock and on the clock that only moves forward. */
@@ -1441,6 +1470,8 @@ const PRESENCE_NOT_PRIVATE_HOLD =
   "Session presence was not sent: it is held until MindGraph Cloud keeps it private to you.";
 const PRESENCE_CONTRADICTED_HOLD =
   "Session presence was not sent: MindGraph Cloud took it without saying that it keeps it private to you, after saying so when asked. It is held until the MindGraph shell service restarts.";
+const PRESENCE_ANSWER_UNREADABLE_HOLD =
+  "Session presence was not sent: MindGraph Cloud's answers when it took presence could not be read. It is held for an hour, then Cloud is asked again.";
 
 const PRESENCE_NOT_MEMBER_DETAIL: Record<Exclude<PresenceVisibilityAnswer, "member">, string> = {
   absent: "its answer names no presence visibility",
@@ -1579,6 +1610,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   // them while this service runs, and they are not asked again: the read
   // would say the same and the sessions would go out once more.
   const presenceContradicted = new Set<string>();
+  // How many push answers in a row could not be read, by sign-in. Cloud may
+  // hold the sessions of such a push.
+  const unreadableAnswers = new Map<string, number>();
 
   function feedSupport(status: DesktopConnectionStatus): ShellFeedSupport {
     if (feedUnsupported && feedUnsupported.baseUrl === status.baseUrl) return "unsupported";
@@ -1722,12 +1756,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   }
 
   /** Whether Cloud said, on this connection, that presence is visible to its member only. */
-  function presenceVisibleNow(): "member" | "not_member" | "contradicted" | "checking" {
+  function presenceVisibleNow(): "member" | "not_member" | "contradicted" | "answer_unreadable" | "checking" {
     if (opts.presencePrivate) return opts.presencePrivate() ? "member" : "not_member";
     if (connectionKey !== undefined && presenceContradicted.has(connectionKey)) return "contradicted";
     // What one connection's Cloud said does not carry over to another.
     if (visibility.state === "member") return visibility.connection === connectionKey ? "member" : "checking";
-    return visibility.state === "not_member" ? "not_member" : "checking";
+    return visibility.state === "not_member" || visibility.state === "answer_unreadable" ? visibility.state : "checking";
   }
 
   /** Stop sending presence to a Cloud that did not say it is visible to its member only. */
@@ -1752,6 +1786,28 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   }
 
   /**
+   * Count a push answer that could not be read. Cloud may have taken the
+   * sessions and did not say who can read them: after
+   * `PRESENCE_UNREADABLE_LIMIT` in a row, replace what it may hold with an
+   * empty list and hold the sign-in for an hour, after which Cloud is asked
+   * again. An answer that can be read starts the count again.
+   */
+  async function unreadableAnswer(signIn: string, t: number): Promise<void> {
+    const inARow = (unreadableAnswers.get(signIn) ?? 0) + 1;
+    unreadableAnswers.set(signIn, inARow);
+    if (inARow < PRESENCE_UNREADABLE_LIMIT) return;
+    if (sent?.signIn === signIn) sent = undefined;
+    if (!disconnected && connectionKey === signIn) {
+      visibility = { state: "answer_unreadable", recheckAt: t + PRESENCE_VISIBILITY_RECHECK_MS };
+    }
+    note(
+      "presence visibility",
+      `MindGraph Cloud's answer to session presence could not be read ${PRESENCE_UNREADABLE_LIMIT} times in a row, so it did not say who can read it; presence is withdrawn, held, and asked about again in an hour.`,
+    );
+    await withdrawPresence(signIn);
+  }
+
+  /**
    * Ask Cloud who can read presence, when that is not known and asking is
    * due. Only called with presence to send; never while the sign-in, the
    * quota, a refusal or a backoff holds calls back, and never on a sign-in
@@ -1762,7 +1818,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (opts.presencePrivate || askedOn === undefined) return;
     const known = presenceVisibleNow();
     if (known === "member" || known === "contradicted") return;
-    if ((visibility.state === "not_member" || visibility.state === "unreadable") && visibility.recheckAt > t) return;
+    if ("recheckAt" in visibility && visibility.recheckAt > t) return;
     if (backgroundBlock() || presenceRefusedUntil > t || presenceRetry.retryAt > t) return;
     // The answer counts only for the connection that was asked: not after a
     // disconnect, and not for a sign-in that replaced it meanwhile.
@@ -1783,9 +1839,16 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         );
         return;
       }
-      if (cloudFailure("presence", error) === "server") {
+      const kind = cloudFailure("presence", error);
+      if (kind === "server") {
         presenceRetry.failures += 1;
         presenceRetry.retryAt = t + shellBackoffMs(presenceRetry.failures);
+      }
+      // A refusal that is no server failure will not change by the minute:
+      // it is an answer that names no visibility.
+      if (error instanceof ShellHttpError && (kind === "http" || kind === "denied")) {
+        holdForVisibility("absent", t);
+        return;
       }
       visibility = { state: "unreadable", recheckAt: Math.max(presenceRetry.retryAt, t + SHELL_MIN_POLL_MS) };
       return;
@@ -1812,6 +1875,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     const visible = presenceVisibleNow();
     if (visible === "not_member") return PRESENCE_NOT_PRIVATE_HOLD;
     if (visible === "contradicted") return PRESENCE_CONTRADICTED_HOLD;
+    if (visible === "answer_unreadable") return PRESENCE_ANSWER_UNREADABLE_HOLD;
     if (presenceRefusedUntil > t) {
       return "Session presence was not sent: MindGraph Cloud does not permit this member to publish it.";
     }
@@ -1831,7 +1895,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (blocked) return held(blocked);
     const visible = presenceVisibleNow();
     if (visible === "not_member") return held("not_private");
-    if (visible === "contradicted") return held("contradicted");
+    if (visible === "contradicted" || visible === "answer_unreadable") return held(visible);
     if (presenceRefusedUntil > t) return held("refused");
     if (visible === "checking") return held("checking");
     if (presenceRetry.retryAt > t) return held("retrying");
@@ -1895,8 +1959,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   }
 
   function clearOnDisconnect(): void {
-    // Cloud may hold sessions from a push still going out, or from the last one it took.
-    const withdrawFrom = disconnected ? undefined : (pushingOn ?? (sent && sent.count > 0 ? sent.signIn : undefined));
+    // Cloud may hold sessions from a push still going out, from the last one
+    // it took, or from one whose answer could not be read.
+    const unread = connectionKey !== undefined && unreadableAnswers.has(connectionKey) ? connectionKey : undefined;
+    const withdrawFrom = disconnected
+      ? undefined
+      : (pushingOn ?? (sent && sent.count > 0 ? sent.signIn : undefined) ?? unread);
     disconnected = true;
     snapshot = undefined;
     feedUnsupported = undefined;
@@ -2004,6 +2072,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (renewal) renewalTried = sentAt;
     try {
       const ack = await pushPresence(clonePresenceRecords(records), signIn);
+      unreadableAnswers.delete(signIn);
       const said = ack ? ack.presenceVisibility : null;
       if (!opts.presencePrivate && said !== PRESENCE_VISIBILITY_MEMBER) {
         // Cloud took the push without saying that other members cannot read
@@ -2033,6 +2102,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         presenceRetry.failures += 1;
         presenceRetry.retryAt = t + shellBackoffMs(presenceRetry.failures);
       }
+      if (error instanceof PresenceAnswerUnreadableError) await unreadableAnswer(signIn, t);
       return {
         synced: false,
         error:
