@@ -11,6 +11,7 @@ import {
   desktopSignInKey,
   desktopSignInRequired,
   deviceAuthPath,
+  deviceAuthStatePath,
   getValidDesktopToken,
   loadDeviceAuth,
   revokeDeviceAuth,
@@ -146,31 +147,31 @@ describe("Multi-process device auth store", () => {
     });
   });
 
-  it("tells sign-ins apart by server, organization, account and grant, and API keys by a hash that is not the key", async () => {
-    const grant = { authMode: "device_grant" as const, baseUrl: "http://127.0.0.1:18900", orgId: "org_demo", accountId: "usr_123", grantId: "grant_abc" };
-    const key = desktopSignInKey(grant);
-    // The same server however its URL is written; a named grant needs no credential to tell it apart.
-    expect(desktopSignInKey({ ...grant, baseUrl: "HTTP://127.0.0.1:18900/", credential: "atk_initial" })).toBe(key);
+  it("tells browser sign-ins apart by server, organization, account and local id, and API keys by a hash that is not the key", async () => {
+    const browser = { authMode: "device_grant" as const, baseUrl: "http://127.0.0.1:18900", orgId: "org_demo", accountId: "usr_123", signInId: "sign-in-one" };
+    const key = desktopSignInKey(browser);
+    // The same server however its URL is written. Neither the grant nor the
+    // token, which is renewed every hour, is part of it.
+    expect(desktopSignInKey({ ...browser, baseUrl: "HTTP://127.0.0.1:18900/", credential: "atk_initial" })).toBe(key);
+    const renewed = { ...browser, grantId: "grant_def", credential: "atk_next" };
+    expect(desktopSignInKey(renewed)).toBe(key);
     for (const other of [
       { baseUrl: "http://127.0.0.1:18901" },
       { orgId: "org_other" },
       { accountId: "usr_456" },
-      { grantId: "grant_def" },
+      { signInId: "sign-in-two" },
       { authMode: "api_key" as const },
     ]) {
-      expect(desktopSignInKey({ ...grant, ...other }), JSON.stringify(other)).not.toBe(key);
+      expect(desktopSignInKey({ ...browser, ...other }), JSON.stringify(other)).not.toBe(key);
     }
+    // Two sign-ins that name no organization, account or grant are still two.
+    const bare = { authMode: "device_grant" as const, baseUrl: browser.baseUrl };
+    expect(desktopSignInKey({ ...bare, signInId: "sign-in-one" })).not.toBe(desktopSignInKey({ ...bare, signInId: "sign-in-two" }));
 
     const apiKey = { authMode: "api_key" as const, baseUrl: "http://127.0.0.1:18900", orgId: "org_demo" };
     const first = desktopSignInKey({ ...apiKey, credential: "mg_legacy_key" });
     expect(first).not.toBe(desktopSignInKey({ ...apiKey, credential: "mg_other_key" }));
     expect(first).not.toContain("mg_legacy_key");
-    // A browser sign-in is never told apart by its token, which is renewed every hour:
-    // one whose record names no grant is told apart by its account alone.
-    const { grantId: _grantId, ...unnamed } = grant;
-    expect(desktopSignInKey({ ...unnamed, credential: "atk_initial" })).toBe(desktopSignInKey({ ...unnamed, credential: "atk_next" }));
-    expect(desktopSignInKey({ ...unnamed, credential: "atk_initial" })).toBe(desktopSignInKey(unnamed));
-    expect(desktopSignInKey({ ...unnamed, accountId: "usr_456" })).not.toBe(desktopSignInKey(unnamed));
 
     // The stored sign-in and the token a call goes out with give the same key.
     expect(desktopSignIn(env)).toEqual({ status: { connected: false, authMode: "none" }, key: undefined });
@@ -180,10 +181,67 @@ describe("Multi-process device auth store", () => {
     expect(desktopSignInKey({ ...withKey!, credential: withKey!.token })).toBe(first);
     expect(JSON.stringify(desktopConnectionStatus(env))).not.toContain("mg_legacy_key");
 
-    saveDeviceAuth(makeRecord(), env);
-    const withGrant = await getValidDesktopToken(env);
+    saveDeviceAuth(makeRecord({ signInId: "sign-in-one" }), env);
+    const withId = await getValidDesktopToken(env);
     expect(desktopSignIn(env)).toEqual({ status: desktopConnectionStatus(env), key });
-    expect(desktopSignInKey({ ...withGrant!, credential: withGrant!.token })).toBe(key);
+    expect(desktopSignInKey({ ...withId!, credential: withId!.token })).toBe(key);
+    // The local id is in the key and not in the status, which is printed.
+    expect(JSON.stringify(desktopConnectionStatus(env))).not.toContain("sign-in-one");
+  });
+
+  it("gives a record written without a local id one, once, and a renewal keeps it", async () => {
+    saveDeviceAuth(makeRecord(), env);
+    // Neither reading the status nor a read that may not refresh writes anything.
+    desktopSignIn(env);
+    expect((await getValidDesktopToken(env, { refresh: "never" }))?.signInId).toBeUndefined();
+    expect(loadDeviceAuth(env)?.signInId).toBeUndefined();
+
+    const first = await getValidDesktopToken(env);
+    const id = loadDeviceAuth(env)?.signInId;
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(first).toMatchObject({ token: "atk_initial", signInId: id });
+    const written = fs.statSync(deviceAuthPath(env));
+    expect((await getValidDesktopToken(env))?.signInId).toBe(id);
+    expect(fs.statSync(deviceAuthPath(env))).toMatchObject({ ino: written.ino, mtimeMs: written.mtimeMs });
+
+    saveDeviceAuth({ ...loadDeviceAuth(env)!, expiresAt: Date.now() - 1_000 }, env);
+    const renewed = await getValidDesktopToken(env, {
+      refresh: async () => ({ accessToken: "atk_next", refreshToken: "rtk_next", expiresAt: Date.now() + 3_600_000 }),
+    });
+    expect(renewed).toMatchObject({ token: "atk_next", signInId: id });
+    expect(loadDeviceAuth(env)).toMatchObject({ accessToken: "atk_next", refreshToken: "rtk_next", signInId: id });
+  });
+
+  it("gives an expired record without a local id one before it renews it, and keeps a recorded refusal", async () => {
+    saveDeviceAuth(makeRecord({ expiresAt: Date.now() - 1_000 }), env);
+    const renewed = await getValidDesktopToken(env, {
+      refresh: async (current) => {
+        expect(current.signInId).toBeTruthy();
+        return { accessToken: "atk_next", expiresAt: Date.now() + 3_600_000 };
+      },
+    });
+    expect(renewed?.signInId).toBe(loadDeviceAuth(env)?.signInId);
+
+    // A refusal recorded against the file, as an earlier version leaves it,
+    // still holds once writing the id has changed the file.
+    saveDeviceAuth(makeRecord(), env);
+    const { mtimeMs, size, ino } = fs.statSync(deviceAuthPath(env));
+    const refusal = { at: new Date().toISOString(), reason: "invalid_grant", file: { mtimeMs, size, ino } };
+    fs.writeFileSync(deviceAuthStatePath(env), JSON.stringify({ needsSignIn: refusal }), { mode: 0o600 });
+    expect(desktopSignInRequired(env)).toMatchObject({ reason: "invalid_grant" });
+    expect((await getValidDesktopToken(env))?.signInId).toBeTruthy();
+    expect(desktopSignInRequired(env)).toMatchObject({ reason: "invalid_grant", at: Date.parse(refusal.at) });
+  });
+
+  it.skipIf(process.getuid?.() === 0)("still gives the token of a record without a local id in a store that cannot be written", async () => {
+    saveDeviceAuth(makeRecord(), env);
+    fs.chmodSync(env.MINDGRAPH_HOME!, 0o500);
+    try {
+      expect(await getValidDesktopToken(env)).toMatchObject({ token: "atk_initial", signInId: undefined });
+    } finally {
+      fs.chmodSync(env.MINDGRAPH_HOME!, 0o700);
+    }
+    expect(loadDeviceAuth(env)?.signInId).toBeUndefined();
   });
 
   it("revokes remotely via RFC 7009 and clears locally, or clears locally when offline", async () => {

@@ -173,6 +173,7 @@ describe("browserDeviceSignIn", () => {
         orgId: "org_demo",
         accountId: "usr_42",
         grantId: "grant_xyz",
+        signInId: expect.stringMatching(/^[0-9a-f-]{36}$/),
         clientId: DEFAULT_DEVICE_CLIENT_ID,
         accessToken,
         refreshToken,
@@ -205,6 +206,8 @@ describe("browserDeviceSignIn", () => {
       expect(allOut).not.toContain(accessToken);
       expect(allOut).not.toContain(refreshToken);
       expect(openedUrls[0]).not.toContain(verifier);
+      // The sign-in's local id is made here and sent nowhere.
+      expect(JSON.stringify([seenRequests, openedUrls, output])).not.toContain(record.signInId);
       expect(consoleSpy).not.toHaveBeenCalled();
       expect(consoleErrSpy).not.toHaveBeenCalled();
     } finally {

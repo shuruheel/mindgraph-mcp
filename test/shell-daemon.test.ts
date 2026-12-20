@@ -50,6 +50,7 @@ function makeDeviceAuth(overrides: Partial<DeviceAuthRecord> = {}): DeviceAuthRe
     orgId: "org_demo",
     accountId: "usr_me",
     grantId: "grant_1",
+    signInId: "sign-in-1",
     clientId: "mindgraph-omarchy",
     accessToken: "atk_demo",
     refreshToken: "rtk_demo",

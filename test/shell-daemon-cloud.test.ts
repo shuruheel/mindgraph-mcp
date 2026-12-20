@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SHELL_SYNC_TICK_MS, runDesktop } from "../src/desktop.js";
 import type { DesktopIo } from "../src/desktop-setup.js";
-import { SIGN_IN_AGAIN_TEXT, clearDeviceAuth, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
+import { SIGN_IN_AGAIN_TEXT, clearDeviceAuth, desktopSignIn, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
 import {
   DEVICE_ROUTE_RECHECK_MS,
   MANAGEMENT_DENIED_MESSAGE,
@@ -1393,17 +1393,8 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     const asked = fake.issueDeviceSession();
     saveDeviceAuth(asked, env);
     // The service still sees the asked sign-in; the file changes before the renewal goes out.
-    const started = await startDaemon({
-      presencePrivate: undefined,
-      getConnectionStatus: () => ({
-        connected: true,
-        authMode: "device_grant",
-        baseUrl: asked.baseUrl,
-        orgId: asked.orgId,
-        accountId: asked.accountId,
-        grantId: asked.grantId,
-      }),
-    });
+    const seen = desktopSignIn(env);
+    const started = await startDaemon({ presencePrivate: undefined, readSignIn: () => seen });
     await publish(started.rpc);
     saveDeviceAuth(anotherMember(fake), env);
     await ticks(started, 8 * 60_000);
@@ -1660,17 +1651,8 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     saveDeviceAuth(asked, env);
     const other = await startFake({ allowlist: "device-sessions" });
     // The service last saw the asked sign-in; the file changes once Cloud has answered.
-    const { rpc } = await startDaemon({
-      presencePrivate: undefined,
-      getConnectionStatus: () => ({
-        connected: true,
-        authMode: "device_grant",
-        baseUrl: asked.baseUrl,
-        orgId: asked.orgId,
-        accountId: asked.accountId,
-        grantId: asked.grantId,
-      }),
-    });
+    const seen = desktopSignIn(env);
+    const { rpc } = await startDaemon({ presencePrivate: undefined, readSignIn: () => seen });
     fake.route("GET", MEMBER_PRESENCE, () => {
       saveDeviceAuth(other.issueDeviceSession(), env);
       return MEMBER_READ;
@@ -1690,19 +1672,9 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(other).toMatchObject({ baseUrl: asked.baseUrl, orgId: asked.orgId });
     saveDeviceAuth(asked, env);
     // The service last saw the asked sign-in; the file changes once Cloud has answered.
-    let seen = asked;
+    let seen = desktopSignIn(env);
     let onRead = () => void saveDeviceAuth(other, env);
-    const { rpc } = await startDaemon({
-      presencePrivate: undefined,
-      getConnectionStatus: () => ({
-        connected: true,
-        authMode: "device_grant",
-        baseUrl: seen.baseUrl,
-        orgId: seen.orgId,
-        accountId: seen.accountId,
-        grantId: seen.grantId,
-      }),
-    });
+    const { rpc } = await startDaemon({ presencePrivate: undefined, readSignIn: () => seen });
     const requests: string[] = [];
     fake.route("GET", MEMBER_PRESENCE, (request) => {
       requests.push(`GET as ${madeAs(request)}`);
@@ -1720,21 +1692,21 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(res.cloudError).toContain("sign-in changed");
 
     // Once the service sees the new sign-in, Cloud is asked as that member before anything is sent.
-    seen = other;
+    seen = desktopSignIn(env);
     onRead = () => {};
     expect((await publish(rpc)).cloudSynced).toBe(true);
     expect(requests).toEqual([`GET as ${asked.accountId}`, `GET as ${other.accountId}`, `PUT as ${other.accountId}`]);
   });
 
-  it("asks again after a new sign-in of the same account, which is another grant", async () => {
+  it("asks again after a new sign-in of the same account, also on the same grant", async () => {
     const { fake, rpc } = await asking({ presenceVisibility: "member" });
     expect((await publish(rpc, "working")).cloudSynced).toBe(true);
     const before = loadDeviceAuth(env)!;
 
-    fake.deactivateGrant();
+    // Only its local id tells the new sign-in from the one before it.
     const again = fake.issueDeviceSession();
-    expect(again).toMatchObject({ baseUrl: before.baseUrl, orgId: before.orgId, accountId: before.accountId });
-    expect(again.grantId).not.toBe(before.grantId);
+    expect(again).toMatchObject({ baseUrl: before.baseUrl, orgId: before.orgId, accountId: before.accountId, grantId: before.grantId });
+    expect(again.signInId).not.toBe(before.signInId);
     saveDeviceAuth(again, env);
     fake.clearRequests();
     expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
@@ -1782,6 +1754,111 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     }
   });
 
+  it("asks afresh, and sends nothing on the old answer, when a sign-in that names no grant and no account is replaced by another like it", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    // Neither record names a grant or an account: only their local ids tell them apart.
+    const bare = ({ grantId: _grantId, accountId: _accountId, ...record }: DeviceAuthRecord): DeviceAuthRecord => record;
+    const first = bare(fake.issueDeviceSession());
+    const second = bare(anotherMember(fake));
+    expect(second).toMatchObject({ baseUrl: first.baseUrl, orgId: first.orgId });
+    const who = (request: FakeRequest) => (madeAs(request) === fake.account.sub ? "first" : "second");
+    const requests: string[] = [];
+    // Cloud says member to the first, and names no visibility to the second.
+    fake.route("GET", MEMBER_PRESENCE, (request) => {
+      requests.push(`GET as the ${who(request)}`);
+      return who(request) === "first" ? MEMBER_READ : { status: 200, body: { updated_at: null, sessions: [] } };
+    });
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      requests.push(`PUT as the ${who(request)}`);
+      return { status: 200, body: { accepted: 1, presence_visibility: "member" } };
+    });
+    saveDeviceAuth(first, env);
+    const { rpc } = await startDaemon({ presencePrivate: undefined });
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    expect(requests).toEqual(["GET as the first", "PUT as the first"]);
+
+    // The second signs in while the service runs: the record is replaced and nothing tells the service.
+    saveDeviceAuth(second, env);
+    const res = await publish(rpc, "idle");
+    expect(requests.slice(2)).toEqual(["GET as the second"]);
+    expect(res.cloudSynced).toBe(false);
+    expect(res.cloudError).toContain(HELD);
+  });
+
+  /** A signed-in desktop whose record has no local id, as an earlier version stored it. */
+  function olderSignIn(fake: CloudRulesFake): void {
+    const { signInId: _signInId, ...record } = fake.issueDeviceSession();
+    saveDeviceAuth(record, env);
+  }
+
+  it("asks and sends nothing on a sign-in whose record has no local id until it has been given one", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    olderSignIn(fake);
+    const { rpc } = await startDaemon({ presencePrivate: undefined });
+    // The first report meets the record as it was stored: it is given its id, and nothing goes out without one.
+    expect((await publish(rpc, "working")).cloudSynced).toBe(false);
+    expect(calls(fake)).toEqual([]);
+    expect(loadDeviceAuth(env)?.signInId).toBeTruthy();
+
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("asks and sends nothing on a sign-in whose record has no local id and cannot be given one", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    olderSignIn(fake);
+    const { rpc } = await startDaemon({ presencePrivate: undefined });
+    // The record cannot be rewritten: its folder takes no new file.
+    fs.chmodSync(env.MINDGRAPH_HOME!, 0o500);
+    try {
+      for (const state of ["working", "idle"]) {
+        expect((await publish(rpc, state)).cloudSynced).toBe(false);
+      }
+    } finally {
+      fs.chmodSync(env.MINDGRAPH_HOME!, 0o700);
+    }
+    expect(calls(fake)).toEqual([]);
+    expect(loadDeviceAuth(env)?.signInId).toBeUndefined();
+  });
+
+  it("keeps a sign-in's local id on this machine: it is in no request, log line, answer or printed status", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const { fake, daemon, rpc, lines } = started;
+    const id = loadDeviceAuth(env)!.signInId!;
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    // Every request this process makes, whole: where it goes, its headers and its body.
+    const sent: string[] = [];
+    const send = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      sent.push(JSON.stringify([request.url, [...request.headers], await request.clone().text()]));
+      return send(request);
+    });
+
+    await daemon.syncNow();
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    await renewToken(started);
+    await ticks(started, PRESENCE_LEASE_RENEW_MS);
+    const answers = [await rpc("ping"), await rpc("get_summary"), await rpc("get_session_presence")];
+    // The sign-in's own record is the one file that holds it.
+    const stored = storedText("device-auth.json");
+    const printed = [
+      ...(await desktop("status")),
+      ...(await desktop("status", "--json")),
+      ...(await desktop("doctor")),
+      ...(await desktop("doctor", "--json")),
+      await disconnectFromCli(),
+    ];
+    expect(calls(fake)).toEqual(expect.arrayContaining([READ, DEVICE_PUSH, `GET ${WIDGETS} 200`, `POST ${CLOUD_RULES.token.token_endpoint} 200`, REVOKED]));
+    // The capture holds headers and bodies: the bearer token and the renewal's form are in it.
+    expect(sent.length).toBeGreaterThanOrEqual(fake.requests.length);
+    expect(sent.join("\n")).toContain("Bearer ");
+    expect(sent.join("\n")).toContain("grant_type=refresh_token");
+    for (const text of [...sent, ...lines, JSON.stringify(answers), ...printed, stored, storedText("device-auth.json")]) {
+      expect(text).not.toContain(id);
+    }
+  });
+
   /** A browser sign-in whose stored record names no grant, as an older sign-in's does. */
   function withoutGrant(fake: CloudRulesFake): DeviceAuthRecord {
     const { grantId: _grantId, ...record } = fake.issueDeviceSession();
@@ -1796,6 +1873,9 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     const after = loadDeviceAuth(env)!;
     expect(after.accessToken).not.toBe(before.accessToken);
     expect(after.grantId).toBe(before.grantId);
+    // A renewal is the same sign-in: it keeps its local id.
+    expect(before.signInId).toBeTruthy();
+    expect(after.signInId).toBe(before.signInId);
   }
 
   it("keeps what Cloud said to a sign-in whose record names no grant when its access token is renewed", async () => {

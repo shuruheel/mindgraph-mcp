@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { defaultDeviceLabel, type DeviceAuthRecord } from "./device-auth.js";
+import { defaultDeviceLabel, newSignInId, type DeviceAuthRecord } from "./device-auth.js";
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { assertEvalBaseUrl, EvalLoopbackError, isLoopbackUrl } from "./eval-guard.js";
 
@@ -416,6 +416,8 @@ export async function browserDeviceSignIn(
     ...(orgId ? { orgId } : {}),
     ...(accountId ? { accountId } : {}),
     ...(grantId ? { grantId } : {}),
+    // Every sign-in gets its own, also one of the same account on the same grant.
+    signInId: newSignInId(),
     clientId,
     accessToken,
     ...(refreshToken ? { refreshToken } : {}),

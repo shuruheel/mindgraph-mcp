@@ -44,6 +44,13 @@ export interface DeviceAuthRecord {
   orgId?: string;
   accountId?: string;
   grantId?: string;
+  /**
+   * A random id of this sign-in, made on this machine when the sign-in was
+   * written and kept when its tokens are renewed. A new sign-in has a new
+   * one, also for the same account. It tells two sign-ins apart and goes
+   * nowhere else: into no request, log or printed status.
+   */
+  signInId?: string;
   clientId: string;
   accessToken: string;
   refreshToken?: string;
@@ -377,20 +384,50 @@ export function clearDeviceAuth(env: NodeJS.ProcessEnv = process.env): boolean {
   return existed;
 }
 
+/** The local id of a new browser sign-in (`DeviceAuthRecord.signInId`). */
+export function newSignInId(): string {
+  return crypto.randomUUID();
+}
+
+function signInIdOf(record: DeviceAuthRecord): string | undefined {
+  return typeof record.signInId === "string" && record.signInId ? record.signInId : undefined;
+}
+
 /**
- * What tells one sign-in from another: the server, the organization, the
- * account and the grant. A browser sign-in whose record names no grant is
- * told apart by its account alone, never by its access token: a renewed
- * token is the same sign-in. An API key names no account, so it is told
- * apart by a SHA-256 of the key, never by the key itself. For comparing in
- * memory: it belongs in no log, answer or file.
+ * Give the stored browser sign-in a local id when it has none, as a record
+ * written by an earlier version does, and return the stored record. Called
+ * holding the token lock, and reads the file itself, so two processes never
+ * give one sign-in two ids. A refusal recorded against the file moves with
+ * it. A store that cannot be written leaves the record as it is.
+ */
+function identified(env: NodeJS.ProcessEnv): DeviceAuthRecord | undefined {
+  const latest = loadDeviceAuth(env);
+  if (!latest || signInIdOf(latest)) return latest;
+  const refused = desktopSignInRequired(env);
+  const updated: DeviceAuthRecord = { ...latest, signInId: newSignInId() };
+  try {
+    const stamp = fileStamp(saveDeviceAuth(updated, env));
+    if (refused && stamp) persistSignInRequired(env, refused.reason, stamp, refused.at);
+  } catch {
+    return latest;
+  }
+  return updated;
+}
+
+/**
+ * What tells one sign-in from another. A browser sign-in: the server, the
+ * organization, the account and the sign-in's local id (`signInId`), which a
+ * renewal keeps and a new sign-in never shares; not its grant, and never its
+ * access token. An API key names no account, so it is told apart by a
+ * SHA-256 of the key, never by the key itself. For comparing in memory: it
+ * belongs in no log, answer or file.
  */
 export function desktopSignInKey(signIn: {
   authMode: DesktopConnectionStatus["authMode"];
   baseUrl?: string;
   orgId?: string;
   accountId?: string;
-  grantId?: string;
+  signInId?: string;
   /** The API key or access token the sign-in sends. */
   credential?: string;
 }): string {
@@ -400,7 +437,7 @@ export function desktopSignInKey(signIn: {
     normalizeBaseUrl(signIn.baseUrl ?? ""),
     signIn.orgId ?? "",
     signIn.accountId ?? "",
-    signIn.grantId ?? "",
+    signIn.authMode === "device_grant" ? (signIn.signInId ?? "") : "",
     byCredential && signIn.credential ? crypto.createHash("sha256").update(signIn.credential).digest("hex") : "",
   ]);
 }
@@ -426,7 +463,8 @@ export function desktopSignIn(
       expiresAt: device.expiresAt,
       ...(needsSignIn ? { needsSignIn } : {}),
     };
-    return { status, key: desktopSignInKey({ ...status, credential: device.accessToken }) };
+    // The local id is in the key and not in the status, which is printed.
+    return { status, key: desktopSignInKey({ ...status, signInId: signInIdOf(device) }) };
   }
   const hook = loadHookEnv(mindgraphConfigDir(env).dir);
   if (hook.apiKey) {
@@ -943,8 +981,15 @@ export async function defaultRefreshGrant(
  *   changes (see `desktopSignInRequired`).
  * - SIGTERM, SIGINT and SIGHUP during a refresh wait until it has settled and
  *   the rotated pair is saved.
- * - The account and grant are those of the record the token was read from,
- *   which may not be the one an earlier read of the file saw.
+ * - The account, grant and local sign-in id are those of the record the
+ *   token was read from, which may not be the one an earlier read of the
+ *   file saw. A browser record with no local id is given one first, under
+ *   the lock (not with `refresh: "never"`, nor in a store that cannot be
+ *   written). The id is for telling sign-ins apart: never send, log or
+ *   print it.
+ * - A refresh saves its new pair only while the stored record is still the
+ *   sign-in it refreshed: after a disconnect or another sign-in the pair is
+ *   dropped, so a removed sign-in is not written back.
  */
 export async function getValidDesktopToken(
   env: NodeJS.ProcessEnv = process.env,
@@ -962,12 +1007,30 @@ export async function getValidDesktopToken(
     monotonic?: MonotonicClock;
   } = {},
 ): Promise<
-  | { token: string; authMode: "device_grant" | "api_key"; baseUrl: string; orgId?: string; accountId?: string; grantId?: string }
+  | {
+      token: string;
+      authMode: "device_grant" | "api_key";
+      baseUrl: string;
+      orgId?: string;
+      accountId?: string;
+      grantId?: string;
+      signInId?: string;
+    }
   | undefined
 > {
   const now = opts.now ?? (() => Date.now());
   const skewMs = opts.skewMs ?? REFRESH_SKEW_MS;
-  const current = loadDeviceAuth(env);
+  const lock: TokenLockOptions = { staleAgeMs: opts.staleLockMs, waitMs: opts.lockWaitMs, monotonic: opts.monotonic };
+  let current = loadDeviceAuth(env);
+  if (current && !signInIdOf(current) && opts.refresh !== "never") {
+    try {
+      current = await withTokenLock(env, async () => identified(env), lock);
+    } catch (error) {
+      if (error instanceof DesktopCredentialError) throw error;
+      // The lock cannot be made in a store that cannot be written: the token
+      // still works, for a call that need not tell sign-ins apart.
+    }
+  }
 
   if (!current) {
     const hook = loadHookEnv(mindgraphConfigDir(env).dir);
@@ -987,6 +1050,7 @@ export async function getValidDesktopToken(
     orgId: record.orgId,
     accountId: record.accountId,
     grantId: record.grantId,
+    signInId: signInIdOf(record),
   });
 
   if (current.expiresAt - now() > skewMs) return usable(current);
@@ -1004,6 +1068,8 @@ export async function getValidDesktopToken(
       async () => {
         const file = deviceAuthPath(env);
         for (let attempt = 0; ; attempt += 1) {
+          // Another sign-in may have been stored meanwhile, by a version that gives it no local id.
+          identified(env);
           // Double-check after acquiring lock: another process may have just rotated it.
           const stamp = fileStamp(file);
           const latest = loadDeviceAuth(env);
@@ -1036,6 +1102,17 @@ export async function getValidDesktopToken(
             }
             throw error;
           }
+          // A disconnect or another sign-in may have replaced the record while
+          // the token endpoint answered. The new pair belongs to a sign-in
+          // that is no longer the stored one: it is dropped, not saved.
+          const stored = loadDeviceAuth(env);
+          if (!stored) {
+            throw new DesktopCredentialError("needs_sign_in", "MindGraph was disconnected while refreshing credentials.");
+          }
+          if (signInIdOf(stored) !== signInIdOf(latest)) {
+            if (attempt === 0) continue;
+            throw new DesktopCredentialError("unreachable", "MindGraph's sign-in changed while refreshing credentials.");
+          }
           const updated: DeviceAuthRecord = {
             ...latest,
             accessToken: next.accessToken,
@@ -1048,7 +1125,7 @@ export async function getValidDesktopToken(
           return updated;
         }
       },
-      { staleAgeMs: opts.staleLockMs, waitMs: opts.lockWaitMs, monotonic: opts.monotonic },
+      lock,
     );
   } finally {
     // After the rotated pair is saved and the lock released: an exit signal
@@ -1063,11 +1140,34 @@ export async function getValidDesktopToken(
  * Best-effort RFC 7009 remote grant revocation followed by guaranteed local
  * device-auth deletion. Offline failures still clear local state immediately
  * and report `pendingRemoteRevocation: true`.
+ *
+ * It holds the token lock from reading the record to removing it, so a
+ * renewal in flight saves its pair first and that pair's token is the one
+ * revoked. When the lock cannot be had the sign-in is removed all the same:
+ * the renewal that holds it then finds the record gone and drops its pair.
  */
 export async function revokeDeviceAuth(
   env: NodeJS.ProcessEnv = process.env,
   fetchFn: typeof fetch = fetch,
+  lock: TokenLockOptions = {},
 ): Promise<RevokeResult> {
+  let locked = false;
+  try {
+    return await withTokenLock(
+      env,
+      () => {
+        locked = true;
+        return revokeStored(env, fetchFn);
+      },
+      lock,
+    );
+  } catch (error) {
+    if (locked) throw error;
+    return revokeStored(env, fetchFn);
+  }
+}
+
+async function revokeStored(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promise<RevokeResult> {
   const current = loadDeviceAuth(env);
   if (!current) {
     return { localCleared: false, remoteRevoked: false, pendingRemoteRevocation: false };

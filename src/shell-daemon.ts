@@ -448,6 +448,8 @@ export interface ShellDaemonOptions {
   /** Ask `syncIfDue` on this interval; 0 (the default) leaves it to the caller. */
   pollIntervalMs?: number;
   getConnectionStatus?: () => DesktopConnectionStatus;
+  /** The stored sign-in and its key (tests); `desktopSignIn` by default. */
+  readSignIn?: () => { status: DesktopConnectionStatus; key: string | undefined };
   /** Clock for the cadence, backoff and pauses (tests). */
   now?: () => number;
   /** Clock that only moves forward, in milliseconds, for how long ago
@@ -998,16 +1000,19 @@ type DesktopToken = NonNullable<Awaited<ReturnType<typeof getValidDesktopToken>>
 /**
  * The token a presence call goes out with, when it belongs to the sign-in
  * Cloud was asked on. The sign-in is read from disk again here and may have
- * been replaced since, by another server, organization, account, grant or
- * API key. What Cloud said about presence holds for the sign-in it said it
- * to, so a call on any other is not made.
+ * been replaced since, by another server, organization or account, by
+ * another sign-in of the same account, or by another API key. What Cloud
+ * said about presence holds for the sign-in it said it to, so a call on any
+ * other is not made; nor on a browser sign-in whose record has no local id,
+ * which cannot be told from the one before it.
  */
 async function presenceToken(env: NodeJS.ProcessEnv, askedOn: string | undefined): Promise<DesktopToken> {
   const auth = await getValidDesktopToken(env);
   if (!auth) {
     throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
   }
-  if (askedOn !== undefined && desktopSignInKey({ ...auth, credential: auth.token }) !== askedOn) {
+  const told = auth.authMode !== "device_grant" || auth.signInId !== undefined;
+  if (askedOn !== undefined && (!told || desktopSignInKey({ ...auth, credential: auth.token }) !== askedOn)) {
     throw new ShellRpcStatusError(
       "not_connected",
       "MindGraph's sign-in changed during presence sync; nothing was sent.",
@@ -1542,8 +1547,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const notify: BlockerNotifier = opts.notify ?? defaultNotifyBlocker;
   const checkQuietMode: QuietModeCheck = opts.quietMode ?? (() => false);
   // The stored sign-in and its key, from one read. A status handed in by a
-  // test carries no credential, so its key names the account and grant only.
+  // test carries no credential and no local id, so its key names the account only.
   const readSignIn = (): { status: DesktopConnectionStatus; key: string | undefined } => {
+    if (opts.readSignIn) return opts.readSignIn();
     if (!opts.getConnectionStatus) return desktopSignIn(env);
     const status = opts.getConnectionStatus();
     return { status, key: status.connected ? desktopSignInKey(status) : undefined };
@@ -1587,7 +1593,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
   // The daemon owns the cadence of every background call to Cloud.
   // The key of the sign-in last read from disk (`desktopSignInKey`). It
-  // holds a hash of an API key: never log it, answer with it or store it.
+  // holds a browser sign-in's local id or a hash of an API key: never log
+  // it, answer with it or store it.
   let connectionKey: string | undefined;
   let quotaPausedUntil = 0;
   let presenceUpdatedAtMs = 0;

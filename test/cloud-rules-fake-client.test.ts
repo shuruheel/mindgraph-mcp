@@ -66,6 +66,28 @@ describe("the desktop client against the cloud-rules fake", () => {
     expect(fake.requests.filter((r) => r.path === "/oauth/token").map((r) => r.action)).toEqual(["authorization_code"]);
   });
 
+  it("gives every browser sign-in its own local id, also one of the same account on the same grant", async () => {
+    const fake = await startFake();
+    const signIn = () =>
+      browserDeviceSignIn({
+        dashboard: fake.baseUrl,
+        env: {},
+        deviceId: "test-device-1",
+        deviceLabel: "test machine",
+        openUrl: (url) => {
+          void fetch(url);
+        },
+        pollIntervalMs: 5,
+        timeoutMs: 5_000,
+      });
+    const first = await signIn();
+    const second = await signIn();
+    expect(second).toMatchObject({ baseUrl: first.baseUrl, orgId: first.orgId, accountId: first.accountId, grantId: first.grantId });
+    expect(first.signInId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(second.signInId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(second.signInId).not.toBe(first.signInId);
+  });
+
   it("refreshes an expiring record through getValidDesktopToken with one token call", async () => {
     const fake = await startFake();
     const record = fake.issueDeviceSession();

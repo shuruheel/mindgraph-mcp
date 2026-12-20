@@ -553,6 +553,7 @@ export class CloudRulesFake {
       orgId: grant.org,
       accountId: grant.sub,
       grantId: grant.id,
+      signInId: crypto.randomUUID(),
       clientId: CLOUD_RULES.token.client_id,
       accessToken: String(response.access_token),
       refreshToken: String(response.refresh_token),
