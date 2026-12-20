@@ -469,8 +469,8 @@ export interface ShellDaemonOptions {
   /** Asks Cloud, on the sign-in with the key `askedOn`, who can read session
    * presence (tests); see `defaultReadPresenceVisibility`. */
   readPresenceVisibility?: (askedOn?: string) => Promise<PresenceVisibilityAnswer>;
-  /** The signal that ends a read of who can read presence when it takes too
-   * long (tests); a ten-second timeout by default. */
+  /** A signal that ends a read of who can read presence sooner than its ten
+   * seconds (tests). The read ends on whichever comes first. */
   presenceReadSignal?: () => AbortSignal;
   /** Re-checks one recognised repository for the hooks (tests); see
    * `refreshRecognitionsIfDue`. */
@@ -1147,6 +1147,18 @@ function stripCwdFromObject(value: unknown, depth = 0): Record<string, unknown> 
   return out;
 }
 
+/** A signal that ends when either of two does, with that one's reason. */
+function eitherSignal(a: AbortSignal, b: AbortSignal): AbortSignal {
+  // `AbortSignal.any` came with Node 20.3; 20.0 to 20.2 are still supported.
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([a, b]);
+  const either = new AbortController();
+  for (const signal of [a, b]) {
+    if (signal.aborted) either.abort(signal.reason);
+    else signal.addEventListener("abort", () => either.abort(signal.reason), { once: true });
+  }
+  return either.signal;
+}
+
 async function authedCloudJsonRequest(
   env: NodeJS.ProcessEnv,
   method: "GET" | "POST" | "PATCH",
@@ -1154,7 +1166,7 @@ async function authedCloudJsonRequest(
   body?: unknown,
   /** The token to call with, when the caller has already read it. */
   token?: DesktopToken,
-  /** Ends the call when it takes too long; a ten-second timeout by default. */
+  /** Ends the call sooner than its ten seconds; it never lets it run longer. */
   signal?: AbortSignal,
 ): Promise<{ status: number; data: Record<string, unknown> }> {
   const auth = token ?? (await getValidDesktopToken(env));
@@ -1170,12 +1182,13 @@ async function authedCloudJsonRequest(
   if (auth.orgId) {
     headers["X-MindGraph-Org"] = auth.orgId;
   }
+  const timeout = AbortSignal.timeout(10_000);
   const response = await fetch(new URL(`${base}${pathAndQuery}`), {
     method,
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     redirect: "error",
-    signal: signal ?? AbortSignal.timeout(10_000),
+    signal: signal ? eitherSignal(signal, timeout) : timeout,
   });
   const text = await response.text().catch(() => "");
   let parsed: Record<string, unknown> = {};

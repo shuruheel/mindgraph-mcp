@@ -853,6 +853,55 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(pushes()).toBe(1);
   });
 
+  describe.each<[string, boolean]>([
+    ["", true],
+    [", also where AbortSignal.any is missing", false],
+  ])("a read with a signal of its own%s", (_name, native) => {
+    const any = AbortSignal.any;
+    beforeEach(() => {
+      if (!native) (AbortSignal as { any?: unknown }).any = undefined;
+    });
+    afterEach(() => {
+      AbortSignal.any = any;
+    });
+    const TIMED_OUT = () => new DOMException("The operation was aborted due to timeout", "TimeoutError");
+
+    /** A read whose ten seconds the test ends, in place of a clock. */
+    function tenSeconds(): AbortController {
+      const ten = new AbortController();
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => (ms === 10_000 ? ten.signal : timeout(ms)));
+      return ten;
+    }
+
+    it("still gives up when its ten seconds are over, though its own signal never ends", async () => {
+      const ten = tenSeconds();
+      const { fake, rpc } = await asking({ presenceVisibility: "member" }, { presenceReadSignal: () => new AbortController().signal });
+      fake.route("GET", MEMBER_PRESENCE, () => {
+        ten.abort(TIMED_OUT());
+        return MEMBER_READ;
+      });
+      const res = await publish(rpc);
+      expect(res.cloudSynced).toBe(false);
+      expect(res.cloudError).toContain(ASKED_LATER);
+      expect(fake.count((r) => r.method === "PUT")).toBe(0);
+    });
+
+    it("gives up when its own signal ends before the ten seconds", async () => {
+      tenSeconds();
+      const own = new AbortController();
+      const { fake, rpc } = await asking({ presenceVisibility: "member" }, { presenceReadSignal: () => own.signal });
+      fake.route("GET", MEMBER_PRESENCE, () => {
+        own.abort(TIMED_OUT());
+        return MEMBER_READ;
+      });
+      const res = await publish(rpc);
+      expect(res.cloudSynced).toBe(false);
+      expect(res.cloudError).toContain(ASKED_LATER);
+      expect(fake.count((r) => r.method === "PUT")).toBe(0);
+    });
+  });
+
   it("a Cloud that stops saying member on a push gets an empty list in place of what it held, and nothing more on that sign-in", async () => {
     const { fake, rpc, advance, lines } = await asking({ presenceVisibility: "member" });
     expect((await publish(rpc, "working")).cloudSynced).toBe(true);
