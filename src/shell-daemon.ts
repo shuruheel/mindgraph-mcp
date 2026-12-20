@@ -1152,10 +1152,19 @@ function eitherSignal(a: AbortSignal, b: AbortSignal): AbortSignal {
   // `AbortSignal.any` came with Node 20.3; 20.0 to 20.2 are still supported.
   if (typeof AbortSignal.any === "function") return AbortSignal.any([a, b]);
   const either = new AbortController();
-  for (const signal of [a, b]) {
-    if (signal.aborted) either.abort(signal.reason);
-    else signal.addEventListener("abort", () => either.abort(signal.reason), { once: true });
+  const ended = [a, b].find((signal) => signal.aborted);
+  if (ended) {
+    either.abort(ended.reason);
+    return either.signal;
   }
+  // The first to end takes both listeners away: the other signal may live on.
+  const end = (event: Event) => {
+    a.removeEventListener("abort", end);
+    b.removeEventListener("abort", end);
+    either.abort((event.target as AbortSignal).reason);
+  };
+  a.addEventListener("abort", end);
+  b.addEventListener("abort", end);
   return either.signal;
 }
 

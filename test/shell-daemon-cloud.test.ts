@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -876,7 +877,8 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
 
     it("still gives up when its ten seconds are over, though its own signal never ends", async () => {
       const ten = tenSeconds();
-      const { fake, rpc } = await asking({ presenceVisibility: "member" }, { presenceReadSignal: () => new AbortController().signal });
+      const own = new AbortController();
+      const { fake, rpc } = await asking({ presenceVisibility: "member" }, { presenceReadSignal: () => own.signal });
       fake.route("GET", MEMBER_PRESENCE, () => {
         ten.abort(TIMED_OUT());
         return MEMBER_READ;
@@ -885,10 +887,12 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
       expect(res.cloudSynced).toBe(false);
       expect(res.cloudError).toContain(ASKED_LATER);
       expect(fake.count((r) => r.method === "PUT")).toBe(0);
+      // Its own signal may live on: the read leaves nothing listening on it.
+      expect(getEventListeners(own.signal, "abort")).toEqual([]);
     });
 
     it("gives up when its own signal ends before the ten seconds", async () => {
-      tenSeconds();
+      const ten = tenSeconds();
       const own = new AbortController();
       const { fake, rpc } = await asking({ presenceVisibility: "member" }, { presenceReadSignal: () => own.signal });
       fake.route("GET", MEMBER_PRESENCE, () => {
@@ -899,6 +903,16 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
       expect(res.cloudSynced).toBe(false);
       expect(res.cloudError).toContain(ASKED_LATER);
       expect(fake.count((r) => r.method === "PUT")).toBe(0);
+      expect(getEventListeners(ten.signal, "abort")).toEqual([]);
+    });
+
+    it("leaves nothing listening on its own signal once the ten seconds of an answered read are over", async () => {
+      const ten = tenSeconds();
+      const own = new AbortController();
+      const { rpc } = await asking({ presenceVisibility: "member" }, { presenceReadSignal: () => own.signal });
+      expect((await publish(rpc)).cloudSynced).toBe(true);
+      ten.abort(TIMED_OUT());
+      expect(getEventListeners(own.signal, "abort")).toEqual([]);
     });
   });
 
