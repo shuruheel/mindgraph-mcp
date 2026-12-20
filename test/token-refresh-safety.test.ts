@@ -563,6 +563,34 @@ describe("a renewal while the sign-in is removed or replaced", () => {
     expect(loadDeviceAuth(env)).toBeUndefined();
   });
 
+  it("a renewal that starts while a disconnect is revoking waits for it, then makes no token call", async () => {
+    const before = expiredSession();
+    let answer!: (response: Response) => void;
+    let sent!: () => void;
+    const out = new Promise<void>((resolve) => (sent = resolve));
+    const tokens: Array<string | null> = [];
+    const revoke = revokeDeviceAuth(env, ((_url: unknown, init?: RequestInit) => {
+      tokens.push(new URLSearchParams(String(init?.body)).get("token"));
+      sent();
+      return new Promise<Response>((resolve) => (answer = resolve));
+    }) as typeof fetch);
+    await out;
+    let renewals = 0;
+    const renewal = getValidDesktopToken(env, {
+      refresh: async () => {
+        renewals += 1;
+        return { accessToken: "atk_renewed", refreshToken: "rtk_renewed", expiresAt: Date.now() + 3_600_000 };
+      },
+    });
+    answer(new Response("", { status: 200 }));
+    expect(await revoke).toMatchObject({ localCleared: true, remoteRevoked: true });
+    await expect(renewal).rejects.toMatchObject({ code: "needs_sign_in" });
+    // No pair was made that the disconnect did not revoke.
+    expect(renewals).toBe(0);
+    expect(tokens).toEqual([before.refreshToken]);
+    expect(loadDeviceAuth(env)).toBeUndefined();
+  });
+
   it("a renewal that comes back after another sign-in was stored drops its pair and gives that sign-in's token", async () => {
     expiredSession();
     const { renewal, out, answer } = renewalInFlight();
