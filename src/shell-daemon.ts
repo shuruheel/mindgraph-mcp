@@ -2850,6 +2850,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
         case "disconnect": {
           clearOnDisconnect();
+          // A caller about to remove the sign-in asks to be answered only
+          // once the withdrawal has gone out with it, or been given up.
+          if (params.withdraw === true) await presenceQueue.catch(() => undefined);
           return { id, ok: true, result: { disconnected: true } };
         }
 

@@ -979,6 +979,65 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(requests.slice(5)).toEqual([`GET as ${them}`, `PUT 1 as ${them}`]);
   });
 
+  /** What `mindgraph-mcp desktop disconnect` prints when its question is answered yes at a terminal. */
+  async function disconnectFromCli(extra: Partial<DesktopIo> = {}): Promise<string> {
+    const shown: string[] = [];
+    await runDesktop(["disconnect"], {
+      cwd: tmp,
+      env,
+      stdin: { isTTY: true },
+      stdout: { isTTY: true },
+      out: (line) => shown.push(line),
+      ask: async () => "y",
+      ...extra,
+    });
+    return shown.join("\n");
+  }
+  const REVOKED = `POST ${CLOUD_RULES.token.revocation_endpoint} 200`;
+
+  it("desktop disconnect has the service withdraw presence before it revokes and removes the sign-in", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    await publish(rpc);
+    expect(await listedByCloud(fake)).toHaveLength(1);
+    fake.clearRequests();
+
+    expect(await disconnectFromCli()).toContain("revoked device access remotely");
+    // The empty list goes out while the sign-in can still send it.
+    expect(calls(fake)).toEqual([DEVICE_PUSH, REVOKED]);
+    expect(await listedByCloud(fake)).toEqual([]);
+    expect(loadDeviceAuth(env)).toBeUndefined();
+    expect((await summary(rpc)).state).toBe("signed_out");
+  });
+
+  it("desktop disconnect does not wait for a service that takes too long to withdraw, and still disconnects", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    await publish(rpc);
+    let answer = (): void => {};
+    const late = new Promise<void>((resolve) => (answer = resolve));
+    fake.route("PUT", DEVICE_PRESENCE, async () => {
+      await late;
+      return { status: 200, body: { accepted: 0, presence_visibility: "member" } };
+    });
+    fake.clearRequests();
+
+    expect(await disconnectFromCli({ withdrawWaitMs: 50 })).toContain("revoked device access remotely");
+    // The empty list was sent and is still unanswered when the sign-in is revoked.
+    expect(calls(fake)).toEqual([`PUT ${DEVICE_PRESENCE} 0`, REVOKED]);
+    expect(loadDeviceAuth(env)).toBeUndefined();
+    answer();
+    expect((await summary(rpc)).state).toBe("signed_out");
+  });
+
+  it("desktop disconnect works with no service running", async () => {
+    const { fake, daemon, rpc } = await asking({ presenceVisibility: "member" });
+    await publish(rpc);
+    await daemon.stop();
+    fake.clearRequests();
+    expect(await disconnectFromCli()).toContain("revoked device access remotely");
+    expect(calls(fake)).toEqual([REVOKED]);
+    expect(loadDeviceAuth(env)).toBeUndefined();
+  });
+
   it("tries a withdrawal that Cloud fails to take a few times, further apart, then leaves it to the lease", async () => {
     const { fake, rpc, advance, lines } = await asking({ presenceVisibility: "member" });
     const pushed: string[] = [];

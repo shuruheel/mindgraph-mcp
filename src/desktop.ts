@@ -287,6 +287,9 @@ async function recall(io: DesktopIo, client: MindGraph, repo: PinnedRepository):
   io.out(display(renderContext(result, 6000) ?? "No matching records in this Space."));
 }
 
+/** How long `desktop disconnect` waits for the shell service to withdraw session presence. */
+const DISCONNECT_WITHDRAW_WAIT_MS = 3_000;
+
 async function disconnectDesktop(io: DesktopIo): Promise<void> {
   humanSetup(io);
   const status = desktopConnectionStatus(io.env, CLOUD_API);
@@ -300,6 +303,18 @@ async function disconnectDesktop(io: DesktopIo): Promise<void> {
     return;
   }
   checkConnection(io, saved);
+  // Session presence can only be withdrawn with the sign-in that sent it, so
+  // the shell service does that first. One that is not running or takes too
+  // long is not waited for: Cloud then drops the sessions when their lease ends.
+  try {
+    await queryShellDaemon(
+      shellSocketPath(io.env),
+      { id: "withdraw", method: "disconnect", params: { withdraw: true } },
+      io.withdrawWaitMs ?? DISCONNECT_WITHDRAW_WAIT_MS,
+    );
+  } catch {
+    // Not running, or not done in time.
+  }
   const revoked = await revokeDeviceAuth(io.env);
   const configDir = mindgraphConfigDir(io.env).dir;
   updateHookConfig(raw => {

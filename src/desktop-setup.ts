@@ -32,7 +32,10 @@ export type DesktopIo = Pick<ConsentIo, "ask" | "out" | "stdin" | "stdout" | "en
     choose?: (question: string, items: CheckboxItem[], footer?: string) => Promise<number[] | undefined>;
     /** How the apps' registered command is chosen: `devCommand` from an
      * interactive `desktop setup --dev-command`, and fakes in tests. */
-    agentCommand?: AgentCommandOptions };
+    agentCommand?: AgentCommandOptions;
+    /** How long `disconnect` waits for the shell service to withdraw session
+     * presence, in milliseconds (tests). */
+    withdrawWaitMs?: number };
 export const CLOUD_API = "https://api.mindgraph.cloud";
 
 export function record(value: unknown): Record<string, unknown> {
