@@ -695,10 +695,11 @@ describe("desktop doctor", () => {
     await runDesktop(["doctor", "--json"], desk);
     expect(desk.shown[0]).toBe(desk.shown[1]);
     const report = JSON.parse(desk.shown[0]);
-    expect(Object.keys(report)).toEqual(["v", "build", "register", "apps", "service", "signIn", "cwd", "hooks", "runner", "recognition", "presence"]);
+    expect(Object.keys(report)).toEqual(["v", "build", "register", "apps", "service", "signIn", "cwd", "hooks", "runner", "recognition", "presence", "presenceReason"]);
     expect(report.hooks.map((h: { harness: string; owned: number }) => [h.harness, h.owned])).toEqual([["claude-code", 0], ["codex", 0]]);
     expect(report.recognition).toEqual({ entries: 0 });
     expect(report.presence).toBe("held");
+    expect(report.presenceReason).toBe("signed_out");
     expect(report.register).toEqual({ command: packagedBin, error: null });
     const byApp = Object.fromEntries(report.apps.map((a: { app: string }) => [a.app, a]));
     expect(Object.keys(byApp.claude)).toEqual(["app", "where", "present", "canonical", "command", "args", "targetExists", "build", "issues"]);
@@ -723,7 +724,7 @@ describe("desktop doctor", () => {
     expect(desk.shown[0]).toMatch(/^MindGraph /);
     expect(desk.shown.join("\n")).toContain("Claude Code");
     expect(desk.shown.join("\n")).toContain("Sign-in: signed out");
-    expect(desk.shown).toContain("Session presence: held until MindGraph Cloud keeps it private");
+    expect(desk.shown).toContain("Session presence: not sent while MindGraph is signed out");
     expect(desk.shown).toContain("Session hooks (Codex): not installed");
   });
 });

@@ -178,13 +178,14 @@ export interface ShellCadenceTimings {
   activeMs: number;
   /** Work-feed interval otherwise. */
   idleMs: number;
-  /** Re-send unchanged session presence this often, so Cloud keeps listing it. */
+  /** Re-send unchanged session presence this often, so Cloud keeps listing
+   * it. Cloud drops a session 180 s after its last renewal. */
   keepaliveMs: number;
 }
 
 export const SHELL_CADENCES: Record<ShellCadence, ShellCadenceTimings> = {
   normal: { activeMs: 60_000, idleMs: 10 * 60_000, keepaliveMs: 60_000 },
-  slow: { activeMs: 5 * 60_000, idleMs: 30 * 60_000, keepaliveMs: 5 * 60_000 },
+  slow: { activeMs: 5 * 60_000, idleMs: 30 * 60_000, keepaliveMs: 2 * 60_000 },
 };
 
 const CADENCE_FILENAME = "shell-cadence.json";

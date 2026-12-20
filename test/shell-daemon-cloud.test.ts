@@ -7,19 +7,29 @@ import { SIGN_IN_AGAIN_TEXT, saveDeviceAuth } from "../src/device-auth.js";
 import {
   DEVICE_ROUTE_RECHECK_MS,
   MANAGEMENT_DENIED_MESSAGE,
+  PRESENCE_CHECKING_TEXT,
+  PRESENCE_HELD_TEXT,
+  PRESENCE_LEASE_RENEW_MS,
+  PRESENCE_PUBLISHED_TEXT,
+  PRESENCE_SERVICE_STOPPED_TEXT,
+  PRESENCE_VISIBILITY_RECHECK_MS,
   QUOTA_PAUSE_MS,
   SESSION_CONTROLS_UNAVAILABLE_TEXT,
+  SHELL_MIN_POLL_MS,
   createShellDaemon,
   isManagementDenied,
   isQuotaExceeded,
+  presenceStatusText,
   queryShellDaemon,
+  statesMemberPresence,
   type ShellDaemon,
   type ShellDaemonOptions,
+  type ShellPresenceHoldReason,
   type ShellPublishPresenceResult,
   type ShellSummaryResponse,
 } from "../src/shell-daemon.js";
 import { BAR_REMEDIES, barSyncTime, saveShellCadence, type OmarchyBarStatus } from "../src/shell-widgets.js";
-import { CLOUD_RULES, CloudRulesFake, fillTemplate, type CloudRulesFakeOptions } from "./support/cloud-rules-fake.js";
+import { CLOUD_RULES, CloudRulesFake, fillTemplate, type CloudRulesFakeOptions, type FakeReply } from "./support/cloud-rules-fake.js";
 import { tempDir } from "./fixtures/consent.js";
 
 // The shell daemon's default Cloud calls against the cloud-rules fake: the
@@ -61,7 +71,7 @@ async function startDaemon(extra: Partial<ShellDaemonOptions> = {}) {
   const clock = { t: Date.now() };
   const lines: string[] = [];
   const daemon = createShellDaemon({
-    // Cloud keeps presence private here (the default holds it).
+    // Cloud keeps presence visible to its member here (the default asks it first).
     presencePrivate: () => true,
     env,
     notify: () => {},
@@ -102,7 +112,8 @@ function calls(fake: CloudRulesFake): string[] {
   return fake.requests.map((r) => `${r.method} ${r.path} ${r.status}`);
 }
 
-async function barStatus(...flags: string[]): Promise<OmarchyBarStatus> {
+/** What a `mindgraph-mcp desktop ...` command prints. */
+async function desktop(...args: string[]): Promise<string[]> {
   const shown: string[] = [];
   const io: DesktopIo = {
     cwd: tmp,
@@ -112,8 +123,12 @@ async function barStatus(...flags: string[]): Promise<OmarchyBarStatus> {
     out: (line) => shown.push(line),
     ask: async () => "",
   };
-  await runDesktop(["bar-status", "--json", ...flags], io);
-  return JSON.parse(shown.at(-1)!) as OmarchyBarStatus;
+  await runDesktop(args, io);
+  return shown;
+}
+
+async function barStatus(...flags: string[]): Promise<OmarchyBarStatus> {
+  return JSON.parse((await desktop("bar-status", "--json", ...flags)).at(-1)!) as OmarchyBarStatus;
 }
 
 async function summary(rpc: Awaited<ReturnType<typeof startDaemon>>["rpc"]): Promise<ShellSummaryResponse> {
@@ -480,9 +495,12 @@ describe("the daemon's cadence", () => {
     expect(feeds()).toBe(3);
   });
 
-  it("slow cadence: 5 minutes active, 30 idle, and presence renewed every 5 minutes", async () => {
+  it("slow cadence: 5 minutes active, 30 idle, and presence renewed every 2 minutes, inside Cloud's lease", async () => {
     saveShellCadence("slow", env);
-    const { fake, daemon, rpc, advance } = await signedIn({ allowlist: "device-sessions" });
+    const { fake, daemon, rpc, advance } = await signedIn(
+      { allowlist: "device-sessions", presenceVisibility: "member" },
+      { presencePrivate: undefined },
+    );
     const feeds = () => fake.count((r) => r.path === WIDGETS);
     const pushes = () => fake.count((r) => r.path === DEVICE_PRESENCE);
     await daemon.syncIfDue();
@@ -498,16 +516,336 @@ describe("the daemon's cadence", () => {
     await rpc("publish_session_presence", { sessions: [session()] });
     expect(pushes()).toBe(1);
     expect(await daemon.syncIfDue()).toBeUndefined();
-    advance(4 * 60_000);
+    advance(PRESENCE_LEASE_RENEW_MS - 61_000);
     await rpc("publish_session_presence", { sessions: [session()] });
     expect(pushes()).toBe(2);
+    advance(3 * 60_000);
     await daemon.syncIfDue();
     expect(feeds()).toBe(3);
+    await rpc("publish_session_presence", { sessions: [session()] });
+    expect(pushes()).toBe(3);
 
     // Normal cadence renews unchanged presence every minute.
     saveShellCadence("normal", env);
     advance(61_000);
     await rpc("publish_session_presence", { sessions: [session()] });
-    expect(pushes()).toBe(3);
+    expect(pushes()).toBe(4);
+  });
+});
+
+describe("session presence goes only to a Cloud that keeps it visible to its member", () => {
+  const READ = `GET ${MEMBER_PRESENCE} 200`;
+  const DEVICE_PUSH = `PUT ${DEVICE_PRESENCE} 200`;
+  const HELD = "held until MindGraph Cloud keeps it private";
+  const ASKED_LATER = "it is asked again later";
+  const MEMBER_READ: FakeReply = {
+    status: 200,
+    body: { updated_at: null, sessions: [], presence_visibility: "member", scope: "member" },
+  };
+
+  /** A signed-in daemon that asks Cloud itself, as the service does. */
+  const asking = (options: CloudRulesFakeOptions = {}, extra: Partial<ShellDaemonOptions> = {}) =>
+    signedIn({ allowlist: "device-sessions", ...options }, { presencePrivate: undefined, ...extra });
+
+  type Rpc = Awaited<ReturnType<typeof startDaemon>>["rpc"];
+
+  async function publish(rpc: Rpc, state = "working"): Promise<ShellPublishPresenceResult> {
+    const res = await rpc<ShellPublishPresenceResult>("publish_session_presence", { sessions: [session(state)] });
+    if (!res.ok) throw new Error(res.error.message);
+    return res.result;
+  }
+
+  /** The sessions Cloud lists for this member. */
+  async function listedByCloud(fake: CloudRulesFake): Promise<unknown[]> {
+    const response = await fetch(`${fake.baseUrl}${MEMBER_PRESENCE}`, {
+      headers: { Authorization: `Bearer ${fake.issueDeviceSession().accessToken}` },
+    });
+    return ((await response.json()) as { sessions: unknown[] }).sessions;
+  }
+
+  it("recognises only an answer that says member, and member scope when the answer is a read", () => {
+    const read = { requireScope: true };
+    expect(statesMemberPresence({ presence_visibility: "member", scope: "member" }, read)).toBe(true);
+    for (const body of [
+      {},
+      { scope: "member" },
+      { presence_visibility: "member" },
+      { presence_visibility: "member", scope: "org" },
+      { presence_visibility: "org", scope: "member" },
+      { presence_visibility: "MEMBER", scope: "member" },
+      { presence_visibility: "", scope: "member" },
+      { presence_visibility: 1, scope: "member" },
+      { presence_visibility: null, scope: "member" },
+      null,
+      "member",
+      ["member"],
+    ]) {
+      expect(statesMemberPresence(body, read), JSON.stringify(body)).toBe(false);
+    }
+    // A push answer names no scope.
+    expect(statesMemberPresence({ presence_visibility: "member" }, { requireScope: false })).toBe(true);
+    expect(statesMemberPresence({ presence_visibility: "org" }, { requireScope: false })).toBe(false);
+  });
+
+  it("a Cloud that does not say so gets one read and no presence, and is asked again an hour later", async () => {
+    const { fake, rpc, advance, lines } = await asking();
+    expect((await summary(rpc)).presence).toEqual({ state: "held", reason: "checking", confirmedAt: null });
+
+    const first = await publish(rpc);
+    expect(first).toMatchObject({ accepted: 1, cloudSynced: false });
+    expect(first.cloudError).toContain(HELD);
+    expect(calls(fake)).toEqual([READ]);
+    expect((await summary(rpc)).presence).toEqual({ state: "held", reason: "not_private", confirmedAt: null });
+
+    advance(PRESENCE_VISIBILITY_RECHECK_MS - 1_000);
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(false);
+    expect(calls(fake)).toEqual([READ]);
+    advance(2_000);
+    expect((await publish(rpc)).cloudSynced).toBe(false);
+    expect(calls(fake)).toEqual([READ, READ]);
+    expect(lines.filter((line) => line.includes("presence visibility"))).toHaveLength(1);
+
+    // Cloud starts saying so: the next hourly read finds it, and presence goes out.
+    fake.configure({ presenceVisibility: "member" });
+    advance(PRESENCE_VISIBILITY_RECHECK_MS + 1);
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, READ, READ, DEVICE_PUSH]);
+    expect(await listedByCloud(fake)).toHaveLength(1);
+  });
+
+  it("a Cloud that says member is asked once, then gets presence on the device route", async () => {
+    const { fake, rpc, now } = await asking({ presenceVisibility: "member" });
+    expect(await publish(rpc, "working")).toMatchObject({ accepted: 1, cloudSynced: true, deviceId: DEVICE_ID });
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
+    expect((await summary(rpc)).presence).toEqual({
+      state: "published",
+      reason: null,
+      confirmedAt: new Date(now()).toISOString(),
+    });
+  });
+
+  it("a Cloud that says member but refuses the device route gets presence on the member route", async () => {
+    const { fake, rpc } = await asking({ allowlist: "base", presenceVisibility: "member" });
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, `PUT ${DEVICE_PRESENCE} 403`, `PUT ${MEMBER_PRESENCE} 200`]);
+  });
+
+  it.each([
+    ["another value", { presence_visibility: "org", scope: "member" }],
+    ["member for a read that covers the organization", { presence_visibility: "member", scope: "org" }],
+    ["member and no scope", { presence_visibility: "member" }],
+    ["a value that is not text", { presence_visibility: true, scope: "member" }],
+  ])("a read answered with %s holds presence", async (_name, said) => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    fake.route("GET", MEMBER_PRESENCE, () => ({ status: 200, body: { updated_at: null, sessions: [], ...said } }));
+    const res = await publish(rpc);
+    expect(res.cloudSynced).toBe(false);
+    expect(res.cloudError).toContain(HELD);
+    expect(calls(fake)).toEqual([READ]);
+  });
+
+  it.each<[string, FakeReply]>([
+    ["404", { status: 404 }],
+    ["405", { status: 405 }],
+    ["501", { status: 501 }],
+    ["the management denial", CLOUD_RULES.rules.management_denied],
+  ])("a server that answers the read with %s gets no presence, and is asked again an hour later", async (_name, refusal) => {
+    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    let answer = refusal;
+    fake.route("GET", MEMBER_PRESENCE, () => answer);
+    expect((await publish(rpc)).cloudError).toContain(HELD);
+    await publish(rpc, "idle");
+    expect(calls(fake)).toEqual([`GET ${MEMBER_PRESENCE} ${refusal.status}`]);
+
+    answer = MEMBER_READ;
+    advance(PRESENCE_VISIBILITY_RECHECK_MS + 1);
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(calls(fake).slice(1)).toEqual([READ, DEVICE_PUSH]);
+  });
+
+  it("a read that fails with a server error backs off, then is asked again", async () => {
+    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    let answer: FakeReply = { status: 503, body: { error: "unavailable" } };
+    fake.route("GET", MEMBER_PRESENCE, () => answer);
+    const first = await publish(rpc);
+    expect(first.cloudSynced).toBe(false);
+    expect(first.cloudError).toContain(ASKED_LATER);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "checking" });
+
+    advance(SHELL_MIN_POLL_MS - 1_000);
+    expect((await publish(rpc, "idle")).cloudError).toContain(ASKED_LATER);
+    expect(calls(fake)).toEqual([`GET ${MEMBER_PRESENCE} 503`]);
+
+    answer = MEMBER_READ;
+    advance(2_000);
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([`GET ${MEMBER_PRESENCE} 503`, READ, DEVICE_PUSH]);
+  });
+
+  it("a read that cannot reach Cloud sends nothing, and is tried again a minute later", async () => {
+    let reads = 0;
+    const { fake, rpc, advance } = await asking(
+      { presenceVisibility: "member" },
+      {
+        readPresenceVisibility: async () => {
+          reads += 1;
+          throw new TypeError("fetch failed");
+        },
+      },
+    );
+    expect((await publish(rpc)).cloudError).toContain(ASKED_LATER);
+    advance(SHELL_MIN_POLL_MS - 1_000);
+    await publish(rpc, "idle");
+    expect(reads).toBe(1);
+    advance(2_000);
+    await publish(rpc);
+    expect(reads).toBe(2);
+    expect(calls(fake)).toEqual([]);
+  });
+
+  it("a Cloud that stops saying member on a push gets an empty list in place of what it held, and nothing more for an hour", async () => {
+    const { fake, rpc, advance, lines } = await asking({ presenceVisibility: "member" });
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    expect(await listedByCloud(fake)).toHaveLength(1);
+
+    fake.configure({ presenceVisibility: null });
+    fake.clearRequests();
+    const res = await publish(rpc, "idle");
+    expect(res.cloudSynced).toBe(false);
+    expect(res.cloudError).toContain(HELD);
+    expect(calls(fake)).toEqual([DEVICE_PUSH, DEVICE_PUSH]);
+    expect(await listedByCloud(fake)).toEqual([]);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "not_private" });
+
+    fake.clearRequests();
+    advance(PRESENCE_VISIBILITY_RECHECK_MS - 1_000);
+    expect((await publish(rpc, "working")).cloudSynced).toBe(false);
+    expect(calls(fake)).toEqual([]);
+    advance(2_000);
+    await publish(rpc, "idle");
+    expect(calls(fake)).toEqual([READ]);
+    expect(lines.filter((line) => line.includes("presence visibility"))).toHaveLength(1);
+  });
+
+  it("makes neither the read nor the push while the sign-in needs renewing", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    saveDeviceAuth({ ...fake.issueDeviceSession(), expiresAt: Date.now() - 1_000 }, env);
+    fake.revokeRefreshFamilies();
+    const { daemon, rpc } = await startDaemon({ presencePrivate: undefined });
+    await expect(daemon.syncNow()).rejects.toThrow(SIGN_IN_AGAIN_TEXT);
+
+    const res = await publish(rpc);
+    expect(res.cloudSynced).toBe(false);
+    expect(res.cloudError).toContain("Sign in again");
+    expect(calls(fake)).toEqual(["POST /oauth/token 400"]);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "needs_sign_in" });
+    // The refusal is on file, so the commands say it without asking the service.
+    expect(await desktop("status")).toContain(`Session presence: not sent. ${SIGN_IN_AGAIN_TEXT}`);
+    expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "held", presenceReason: "needs_sign_in" });
+  });
+
+  it("makes neither the read nor the push while the quota pause holds", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member", quota: { plan: "free", limit: 0, used: 0 } });
+    const first = await publish(rpc);
+    expect(first.cloudSynced).toBe(false);
+    expect(first.cloudError).toContain("background sync pauses for an hour");
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(false);
+    expect(calls(fake)).toEqual([`GET ${MEMBER_PRESENCE} 429`]);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "limit_reached" });
+  });
+
+  it("a read-only viewer is refused on the push, and neither route is tried again for an hour", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member", viewer: true });
+    expect((await publish(rpc, "working")).cloudSynced).toBe(false);
+    await publish(rpc, "idle");
+    expect(calls(fake)).toEqual([READ, `PUT ${DEVICE_PRESENCE} 403`]);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "refused" });
+  });
+
+  it("asks again after a sign-in to another Cloud, and carries no answer over", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+
+    const other = await startFake({ allowlist: "device-sessions" });
+    saveDeviceAuth(other.issueDeviceSession(), env);
+    fake.clearRequests();
+    const res = await publish(rpc, "idle");
+    expect(res.cloudSynced).toBe(false);
+    expect(res.cloudError).toContain(HELD);
+    expect(calls(other)).toEqual([READ]);
+    expect(calls(fake)).toEqual([]);
+  });
+
+  it("sends nothing when the sign-in is replaced while Cloud is being asked", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    const other = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    fake.route("GET", MEMBER_PRESENCE, () => {
+      saveDeviceAuth(other.issueDeviceSession(), env);
+      return MEMBER_READ;
+    });
+    expect((await publish(rpc)).cloudSynced).toBe(false);
+    expect(calls(fake)).toEqual([READ]);
+    expect(calls(other)).toEqual([]);
+
+    // The new Cloud is asked for itself before it gets anything.
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(calls(other)).toEqual([READ, DEVICE_PUSH]);
+  });
+
+  it("sends nothing when MindGraph is disconnected while Cloud is being asked", async () => {
+    const { fake, daemon, rpc } = await asking({ presenceVisibility: "member" });
+    fake.route("GET", MEMBER_PRESENCE, () => {
+      daemon.clearOnDisconnect();
+      return MEMBER_READ;
+    });
+    expect((await publish(rpc)).cloudSynced).toBe(false);
+    expect(calls(fake)).toEqual([READ]);
+  });
+
+  it("does not ask at start or on a feed sync, only when there is presence to send", async () => {
+    const { fake, daemon } = await asking({ presenceVisibility: "member" });
+    await daemon.syncNow();
+    await daemon.syncIfDue();
+    expect(calls(fake)).toEqual([`GET ${WIDGETS} 200`]);
+  });
+
+  it("says in one line whether presence is sent, and to whom it is visible", () => {
+    const held = (reason: ShellPresenceHoldReason) => presenceStatusText({ state: "held", reason, confirmedAt: null });
+    expect(presenceStatusText({ state: "published", reason: null, confirmedAt: null })).toBe(PRESENCE_PUBLISHED_TEXT);
+    expect(PRESENCE_PUBLISHED_TEXT).toContain("visible to you (and to your organization's owners and admins)");
+    expect(held("not_private")).toBe(PRESENCE_HELD_TEXT);
+    expect(held("checking")).toBe(PRESENCE_CHECKING_TEXT);
+    expect(held("retrying")).toBe(PRESENCE_CHECKING_TEXT);
+    expect(held("needs_sign_in")).toBe(`Session presence: not sent. ${SIGN_IN_AGAIN_TEXT}`);
+    expect(held("limit_reached")).toContain("background sync pauses for an hour");
+    expect(held("refused")).toContain("does not permit this member to publish it");
+  });
+
+  it("desktop status and doctor say presence is not sent when no service answers", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    saveDeviceAuth(fake.issueDeviceSession(), env);
+    expect(await desktop("status")).toContain(PRESENCE_SERVICE_STOPPED_TEXT);
+    expect(JSON.parse((await desktop("status", "--json"))[0])).toMatchObject({ presence: "not_running", presenceReason: null });
+    expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "not_running", presenceReason: null });
+    expect(await desktop("doctor")).toContain(PRESENCE_SERVICE_STOPPED_TEXT);
+    expect(calls(fake)).toEqual([]);
+  });
+
+  it("desktop status and doctor say what the running service says", async () => {
+    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    expect(await desktop("status")).toContain(PRESENCE_CHECKING_TEXT);
+
+    await publish(rpc);
+    expect(await desktop("status")).toContain(PRESENCE_PUBLISHED_TEXT);
+    expect(JSON.parse((await desktop("status", "--json"))[0])).toMatchObject({ presence: "published", presenceReason: null });
+    expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "published", presenceReason: null });
+    expect(await desktop("doctor")).toContain(PRESENCE_PUBLISHED_TEXT);
+
+    fake.configure({ presenceVisibility: null });
+    advance(PRESENCE_LEASE_RENEW_MS);
+    await publish(rpc);
+    expect(await desktop("status")).toContain(PRESENCE_HELD_TEXT);
+    expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "held", presenceReason: "not_private" });
   });
 });

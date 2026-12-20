@@ -86,7 +86,8 @@ else
   /usr/bin/mindgraph-mcp desktop install-menu
   /usr/bin/mindgraph-mcp desktop install-bar || echo "MindGraph bar widget not added; run: mindgraph-mcp desktop install-bar" >&2
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  # MindGraph's setup (desktop welcome) turns the shell daemon on; it holds
-  # back session presence until Cloud keeps it private.
+  # MindGraph's setup (desktop welcome) turns the shell daemon on; it sends
+  # session presence only to a Cloud that says its member, and the
+  # organization's owners and admins, alone can read it.
   echo "MindGraph's setup turns on the shell daemon (session hooks rely on it to renew the sign-in), or run: systemctl --user enable --now mindgraph-shell.service"
 fi
