@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runDesktop } from "../src/desktop.js";
@@ -12,6 +13,7 @@ import {
   PRESENCE_LEASE_RENEW_MS,
   PRESENCE_PUBLISHED_TEXT,
   PRESENCE_SERVICE_STOPPED_TEXT,
+  PRESENCE_UNSTATED_TEXT,
   PRESENCE_VISIBILITY_RECHECK_MS,
   QUOTA_PAUSE_MS,
   SESSION_CONTROLS_UNAVAILABLE_TEXT,
@@ -21,6 +23,7 @@ import {
   isQuotaExceeded,
   presenceStatusText,
   queryShellDaemon,
+  shellSocketPath,
   statesMemberPresence,
   type ShellDaemon,
   type ShellDaemonOptions,
@@ -876,7 +879,10 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(PRESENCE_PUBLISHED_TEXT).toContain("visible to you (and to your organization's owners and admins)");
     expect(held("not_private")).toBe(PRESENCE_HELD_TEXT);
     expect(held("checking")).toBe(PRESENCE_CHECKING_TEXT);
-    expect(held("retrying")).toBe(PRESENCE_CHECKING_TEXT);
+    // Cloud is asked only with presence to send, so the line does not say it is being asked now.
+    expect(PRESENCE_CHECKING_TEXT).toContain("held until MindGraph Cloud says whether it keeps presence private");
+    expect(PRESENCE_CHECKING_TEXT).toContain("it is asked before anything is sent");
+    expect(held("retrying")).toContain("MindGraph Cloud failed recently; it is retried later");
     expect(held("needs_sign_in")).toBe(`Session presence: not sent. ${SIGN_IN_AGAIN_TEXT}`);
     expect(held("limit_reached")).toContain("background sync pauses for an hour");
     expect(held("refused")).toContain("does not permit this member to publish it");
@@ -892,9 +898,42 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(calls(fake)).toEqual([]);
   });
 
+  it("desktop status and doctor do not call a running service stopped when it does not say what it does with presence", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    saveDeviceAuth(fake.issueDeviceSession(), env);
+    // A service from before it reported presence, still running after an upgrade.
+    const socketPath = shellSocketPath(env);
+    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+    const older = net.createServer((socket) => {
+      socket.once("data", (line) => {
+        const { id } = JSON.parse(String(line)) as { id: string };
+        socket.end(`${JSON.stringify({ id, ok: true, result: { connected: true, state: "connected" } })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => older.listen(socketPath, resolve));
+    try {
+      expect(await desktop("status")).toContain(PRESENCE_UNSTATED_TEXT);
+      expect(JSON.parse((await desktop("status", "--json"))[0])).toMatchObject({ presence: "unknown", presenceReason: null });
+      expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "unknown", presenceReason: null });
+      expect(await desktop("doctor")).toContain(PRESENCE_UNSTATED_TEXT);
+    } finally {
+      await new Promise((resolve) => older.close(resolve));
+    }
+  });
+
+  it("says a failed push is retried later", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    fake.route("PUT", DEVICE_PRESENCE, () => ({ status: 503, body: { error: "unavailable" } }));
+    expect((await publish(rpc)).cloudSynced).toBe(false);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "retrying" });
+    expect((await desktop("status")).join("\n")).toContain("MindGraph Cloud failed recently; it is retried later");
+  });
+
   it("desktop status and doctor say what the running service says", async () => {
     const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    // No presence to send yet, so Cloud has not been asked.
     expect(await desktop("status")).toContain(PRESENCE_CHECKING_TEXT);
+    expect(calls(fake)).toEqual([]);
 
     await publish(rpc);
     expect(await desktop("status")).toContain(PRESENCE_PUBLISHED_TEXT);

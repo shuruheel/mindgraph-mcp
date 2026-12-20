@@ -1345,10 +1345,14 @@ async function defaultRefreshTokenAhead(env: NodeJS.ProcessEnv, now: () => numbe
 export const PRESENCE_HELD_TEXT = "Session presence: held until MindGraph Cloud keeps it private";
 export const PRESENCE_PUBLISHED_TEXT =
   "Session presence: published, visible to you (and to your organization's owners and admins)";
+/** Cloud is asked only with presence to send, so this does not say it is being asked now. */
 export const PRESENCE_CHECKING_TEXT =
-  "Session presence: held while MindGraph Cloud is asked whether it keeps presence private";
+  "Session presence: held until MindGraph Cloud says whether it keeps presence private; it is asked before anything is sent";
 export const PRESENCE_SERVICE_STOPPED_TEXT =
   "Session presence: not sent, because the MindGraph shell service is not running";
+/** For a running service that answers without saying, as one from before an upgrade does. */
+export const PRESENCE_UNSTATED_TEXT =
+  "Session presence: unknown, because the running MindGraph shell service did not say; if MindGraph was just upgraded, restart it with systemctl --user restart mindgraph-shell.service";
 
 /** The line `desktop doctor` and `desktop status` print for the service's presence state. */
 export function presenceStatusText(status: ShellPresenceStatus): string {
@@ -1362,6 +1366,8 @@ export function presenceStatusText(status: ShellPresenceStatus): string {
       return `Session presence: not sent. ${QUOTA_TEXT}`;
     case "refused":
       return "Session presence: not sent, because MindGraph Cloud does not permit this member to publish it";
+    case "retrying":
+      return "Session presence: not sent, because MindGraph Cloud failed recently; it is retried later";
     default:
       return PRESENCE_CHECKING_TEXT;
   }

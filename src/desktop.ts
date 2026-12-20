@@ -25,7 +25,7 @@ import { clearRecognitions, loadRecognitionEntries } from "./recognition-store.j
 import { desktopConnectionStatus, loadDeviceAuth, revokeDeviceAuth } from "./device-auth.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hook-env.js";
 import { clearShellRuntimeState, describeShellCadence, formatBarStatus, isBarState, SERVICE_STOPPED_TEXT, loadShellCadence, saveShellCadence, SHELL_CADENCE_NAMES, type BarDecisionInput, type BarLaneInput, type BarServer, type BarState, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type ShellCadence, type WidgetKind } from "./shell-widgets.js";
-import { createShellDaemon, PRESENCE_SERVICE_STOPPED_TEXT, presenceStatusText, queryShellDaemon, shellSocketPath, type ShellPresenceHoldReason, type ShellPresenceStatus } from "./shell-daemon.js";
+import { createShellDaemon, PRESENCE_SERVICE_STOPPED_TEXT, PRESENCE_UNSTATED_TEXT, presenceStatusText, queryShellDaemon, shellSocketPath, type ShellPresenceHoldReason, type ShellPresenceStatus } from "./shell-daemon.js";
 import { inspectUserHooks, installedHookRunnerVersion, PACKAGED_HOOK_BIN } from "./hook-installer.js";
 import { sessionConsent } from "./session-consent.js";
 import { isVoidAgentLink, loadConsentStore, pathContains, removeVoidAgentLinks, resolveConsent, writeConsent, type ConsentDecision, type ConsentRoot, type PinnedRepository } from "./consent.js";
@@ -783,47 +783,57 @@ function serviceReport(env: NodeJS.ProcessEnv): ServiceReport {
 
 type SignInState = "connected" | "needs_sign_in" | "unreachable" | "signed_out";
 
+/** What the shell service said about session presence: `unstated` when it
+ * answered without saying, as a release from before this report does; null
+ * when no service answered. */
+type ServicePresence = ShellPresenceStatus | "unstated" | null;
+
 /** The local sign-in state; the running shell service's view when it
  * answers on its socket, with what it says about session presence. No
  * network call. */
-async function signInReport(env: NodeJS.ProcessEnv): Promise<{ state: SignInState; authMode: string | null; checkedByService: boolean; presence: ShellPresenceStatus | null }> {
+async function signInReport(env: NodeJS.ProcessEnv): Promise<{ state: SignInState; authMode: string | null; checkedByService: boolean; presence: ServicePresence }> {
   const status = desktopConnectionStatus(env, CLOUD_API);
   if (!status.connected) return { state: "signed_out", authMode: null, checkedByService: false, presence: null };
   // Recorded by whichever process the token endpoint refused.
   if (status.needsSignIn) return { state: "needs_sign_in", authMode: status.authMode, checkedByService: false, presence: null };
+  let presence: ServicePresence = null;
   try {
     const res = await queryShellDaemon(shellSocketPath(env), { id: "doctor", method: "get_summary" }, 800);
+    presence = "unstated";
     const summary = res.ok ? (res.result as { state?: unknown; presence?: ShellPresenceStatus } | undefined) : undefined;
     const state = summary?.state;
     if (isBarState(state)) {
       const mapped: SignInState = state === "needs_sign_in" ? "needs_sign_in" : state === "offline" ? "unreachable" : state === "signed_out" ? "signed_out" : "connected";
       const said = summary?.presence;
-      const presence = said && (said.state === "published" || said.state === "held") ? said : null;
+      if (said && (said.state === "published" || said.state === "held")) presence = said;
       return { state: mapped, authMode: status.authMode, checkedByService: true, presence };
     }
   } catch {
     // The service is not running: report the stored sign-in.
   }
-  return { state: "connected", authMode: status.authMode, checkedByService: false, presence: null };
+  return { state: "connected", authMode: status.authMode, checkedByService: false, presence };
 }
 
 interface PresenceReport {
-  state: "published" | "held" | "not_running";
+  state: "published" | "held" | "unknown" | "not_running";
   reason: ShellPresenceHoldReason | "signed_out" | null;
   text: string;
 }
 
 /** What `desktop status` and `desktop doctor` say about session presence:
- * the running shell service's own answer, else why nothing is sent. */
-function presenceReport(signIn: { state: SignInState; presence: ShellPresenceStatus | null }): PresenceReport {
+ * the running shell service's own answer, else why nothing is sent, or that
+ * the service did not say. */
+function presenceReport(signIn: { state: SignInState; presence: ServicePresence }): PresenceReport {
   const said = signIn.presence;
-  if (said) return { state: said.state, reason: said.reason, text: presenceStatusText(said) };
+  if (said && said !== "unstated") return { state: said.state, reason: said.reason, text: presenceStatusText(said) };
   if (signIn.state === "signed_out") {
     return { state: "held", reason: "signed_out", text: "Session presence: not sent while MindGraph is signed out" };
   }
   if (signIn.state === "needs_sign_in") {
     return { state: "held", reason: "needs_sign_in", text: presenceStatusText({ state: "held", reason: "needs_sign_in", confirmedAt: null }) };
   }
+  // Some earlier releases held presence and some sent it, so neither is claimed.
+  if (said === "unstated") return { state: "unknown", reason: null, text: PRESENCE_UNSTATED_TEXT };
   return { state: "not_running", reason: null, text: PRESENCE_SERVICE_STOPPED_TEXT };
 }
 
