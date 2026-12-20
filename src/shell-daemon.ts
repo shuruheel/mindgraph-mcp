@@ -129,6 +129,8 @@ export type ShellFeedFetcher = () => Promise<unknown>;
 export interface ShellPresenceAck {
   /** The answer's `presence_visibility`; null when it named none. */
   presenceVisibility: string | null;
+  /** How long the answer says Cloud keeps the sessions without a renewal, when it says. */
+  leaseMs?: number;
 }
 /** `askedOn` is the key (`desktopSignInKey`) of the sign-in Cloud was asked
  * on about presence: the push goes out on that sign-in, or is not sent. */
@@ -447,6 +449,9 @@ export interface ShellDaemonOptions {
   getConnectionStatus?: () => DesktopConnectionStatus;
   /** Clock for the cadence, backoff and pauses (tests). */
   now?: () => number;
+  /** Clock that only moves forward, in milliseconds, for how long ago
+   * presence was sent (tests). */
+  monotonic?: () => number;
   /** Where sync problems are reported, one line per distinct problem (default: stderr, the journal). */
   log?: (line: string) => void;
   /** Renews the browser sign-in when it is due (tests); see `refreshTokenIfDue`. */
@@ -485,6 +490,15 @@ export interface ShellDaemon {
    * no longer confirms goes. Returns how many were checked.
    */
   refreshRecognitionsIfDue(): Promise<number>;
+  /**
+   * Renew, once it is due, the session presence Cloud took on the current
+   * sign-in, so that a session whose publisher reports rarely does not
+   * outlast Cloud's lease. The caller asks on a short tick. A renewal goes
+   * out only on a sign-in whose Cloud said that presence is visible to its
+   * member only, and Cloud is never asked from here. Also sends again a
+   * withdrawal Cloud failed to take. True when a renewal was sent and taken.
+   */
+  renewPresenceIfDue(): Promise<boolean>;
   clearOnDisconnect(): void;
   getState(): ShellDaemonState;
 }
@@ -639,6 +653,8 @@ export const PRESENCE_VISIBILITY_MEMBER = "member";
 export const PRESENCE_VISIBILITY_RECHECK_MS = DEVICE_ROUTE_RECHECK_MS;
 /** Cloud's presence lease is 180 s; renew well inside it whatever the cadence. */
 export const PRESENCE_LEASE_RENEW_MS = 120_000;
+/** Never renew more often than this, however short a lease an answer names. */
+export const PRESENCE_RENEW_MIN_MS = 30_000;
 /** How many times in all the daemon sends the empty list that replaces what
  * Cloud holds, when Cloud fails to take it. */
 export const PRESENCE_WITHDRAW_ATTEMPTS = 3;
@@ -1000,8 +1016,12 @@ async function defaultPushPresence(
   }
   const ack = async (accepted: Response): Promise<ShellPresenceAck> => {
     // A body that does not arrive is a failed push, not an answer that names no visibility.
-    const said = parsedBody(await accepted.text()).presence_visibility;
-    return { presenceVisibility: typeof said === "string" ? said : null };
+    const body = parsedBody(await accepted.text());
+    const said = body.presence_visibility;
+    // The lease by the answer's own two times, so this machine's clock and Cloud's need not agree.
+    const time = (value: unknown): number => (typeof value === "string" ? Date.parse(value) : NaN);
+    const leaseMs = time(body.lease_expires_at) - time(body.updated_at);
+    return { presenceVisibility: typeof said === "string" ? said : null, ...(leaseMs > 0 ? { leaseMs } : {}) };
   };
 
   // Without a saved device id there is no device route to use: publish
@@ -1414,6 +1434,9 @@ type PresenceVisibility =
   | { state: "not_member"; why: Exclude<PresenceVisibilityAnswer, "member">; recheckAt: number }
   | { state: "unreadable"; recheckAt: number };
 
+/** A moment on the wall clock and on the clock that only moves forward. */
+type Mark = { at: number; steadyAt: number };
+
 const PRESENCE_NOT_PRIVATE_HOLD =
   "Session presence was not sent: it is held until MindGraph Cloud keeps it private to you.";
 const PRESENCE_CONTRADICTED_HOLD =
@@ -1451,6 +1474,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const deviceIdentity: LocalDeviceIdentity | undefined = loadOrCreateDeviceIdentity(env);
   const deviceId = deviceIdentity?.device_id ?? "";
   const now = opts.now ?? (() => Date.now());
+  const monotonic = opts.monotonic ?? (() => performance.now());
   const log = opts.log ?? ((line: string) => void process.stderr.write(`${line}\n`));
   // One journal line per distinct problem on each channel, until it clears.
   const logged = new Map<string, string>();
@@ -1506,7 +1530,11 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let activeProject: ActiveProjectSummary | null = null;
   let presenceUpdatedAt: string | null = null;
   // What Cloud last took from this daemon, and on which sign-in.
-  let sent: { signIn: string; hash: string; count: number; at: number } | undefined;
+  let sent: (Mark & { signIn: string; hash: string; count: number; leaseMs?: number }) | undefined;
+  // When a publisher last reported its sessions.
+  let reported: Mark | undefined;
+  // When the service last tried a renewal of its own.
+  let renewalTried: Mark | undefined;
   // The sign-in a push is going out on right now.
   let pushingOn: string | undefined;
   // A withdrawal Cloud failed to take, to send again.
@@ -1582,6 +1610,27 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   function noteConnection(key: string): void {
     if (connectionKey !== undefined && connectionKey !== key) resetCloudState();
     connectionKey = key;
+  }
+
+  function mark(t: number): Mark {
+    return { at: t, steadyAt: monotonic() };
+  }
+
+  /**
+   * How long ago `from` was. The clock that only moves forward measures it,
+   * so a wall clock set back cannot stretch it; the wall clock adds the time
+   * a suspend hid from the other.
+   */
+  function since(from: Mark, t: number): number {
+    return Math.max(monotonic() - from.steadyAt, t - from.at);
+  }
+
+  /** How long presence Cloud took may go unrenewed: two minutes, or less
+   * when its answer named a shorter lease, down to a floor. A longer lease
+   * changes nothing. */
+  function renewWithinMs(taken: { leaseMs?: number }): number {
+    if (taken.leaseMs === undefined) return PRESENCE_LEASE_RENEW_MS;
+    return Math.min(PRESENCE_LEASE_RENEW_MS, Math.max(PRESENCE_RENEW_MIN_MS, (taken.leaseMs * 2) / 3));
   }
 
   function cadence() {
@@ -1901,14 +1950,17 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   /**
    * Bring Cloud's copy of session presence in line with `records`: asks Cloud
    * who can read presence when that is due, and sends only on the sign-in
-   * that was asked. Runs inside the presence queue.
+   * that was asked. A `renewal` comes from the service's own schedule, not a
+   * publisher: it only sends again what this sign-in's Cloud already took,
+   * and asks nothing. Runs inside the presence queue.
    */
   async function syncPresence(
     records: SessionPresenceRecord[],
     hash: string,
     t: number,
+    renewal = false,
   ): Promise<{ synced: boolean; error?: string }> {
-    const outcome = await sendPresence(records, hash, t);
+    const outcome = await sendPresence(records, hash, t, renewal);
     await retryWithdrawal(t);
     return outcome;
   }
@@ -1917,6 +1969,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     records: SessionPresenceRecord[],
     hash: string,
     t: number,
+    renewal: boolean,
   ): Promise<{ synced: boolean; error?: string }> {
     // Read the sign-in again: it may have been removed or replaced while this
     // waited behind an earlier push, and what the old sign-in's Cloud said
@@ -1926,12 +1979,20 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (!live.connected || signIn === undefined) {
       return { synced: false, error: "MindGraph disconnected during presence sync." };
     }
-    // Unchanged presence is sent again only to renew its lease.
     const taken = sent?.signIn === signIn ? sent : undefined;
-    const keepaliveMs = Math.min(cadence().keepaliveMs, PRESENCE_LEASE_RENEW_MS);
-    const renewalDue = records.length > 0 && taken !== undefined && t - taken.at >= keepaliveMs;
-    if (taken?.hash === hash && !renewalDue) return { synced: true };
-    await ensurePresenceVisibility(t);
+    const unrenewedFor = taken && taken.count > 0 && records.length > 0 ? since(taken, t) : 0;
+    if (renewal) {
+      if (!taken || unrenewedFor < renewWithinMs(taken) || presenceVisibleNow() !== "member") return { synced: false };
+      // A publisher that stopped reporting is not renewed for ever: its sessions end with Cloud's lease.
+      if (!reported || since(reported, t) >= PRESENCE_ACTIVE_WINDOW_MS) return { synced: false };
+      // A renewal that failed is not tried again on every tick.
+      if (renewalTried && since(renewalTried, t) < PRESENCE_RENEW_MIN_MS) return { synced: false };
+    } else {
+      // Unchanged presence is sent again only to renew its lease.
+      const due = taken !== undefined && unrenewedFor >= Math.min(cadence().keepaliveMs, renewWithinMs(taken));
+      if (taken?.hash === hash && !due) return { synced: true };
+      await ensurePresenceVisibility(t);
+    }
     // Held back, not lost: the next publish after the hold sends it.
     const held = presenceHold(t);
     if (held) return { synced: false, error: held };
@@ -1939,6 +2000,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       return { synced: false, error: "MindGraph's sign-in changed during presence sync; nothing was sent." };
     }
     pushingOn = signIn;
+    const sentAt = mark(t);
+    if (renewal) renewalTried = sentAt;
     try {
       const ack = await pushPresence(clonePresenceRecords(records), signIn);
       const said = ack ? ack.presenceVisibility : null;
@@ -1950,7 +2013,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         if (records.length > 0) await withdrawPresence(signIn);
         return { synced: false, error: PRESENCE_CONTRADICTED_HOLD };
       }
-      if (!disconnected && connectionKey === signIn) sent = { signIn, hash, count: records.length, at: t };
+      if (!disconnected && connectionKey === signIn) {
+        sent = { ...sentAt, signIn, hash, count: records.length, ...(ack?.leaseMs ? { leaseMs: ack.leaseMs } : {}) };
+      }
       // What Cloud has just taken stands in place of anything an empty list was to replace.
       if (withdrawal?.signIn === signIn) withdrawal = undefined;
       presenceRetry.failures = 0;
@@ -2416,6 +2481,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           sessionPresence = sanitized;
           presenceUpdatedAt = updatedAt;
           presenceUpdatedAtMs = nowMs;
+          reported = mark(nowMs);
           const payloadHash = hashPresencePayload(sanitized);
           let outcome: { synced: boolean; error?: string } = { synced: true };
           const pushTask = presenceQueue
@@ -2939,6 +3005,20 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     return due.length;
   }
 
+  function renewPresenceIfDue(): Promise<boolean> {
+    const task = presenceQueue
+      .catch(() => undefined)
+      .then(async () => {
+        const records = sessionPresence;
+        return (await syncPresence(records, hashPresencePayload(records), now(), true)).synced;
+      });
+    presenceQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
   function getState(): ShellDaemonState {
     const status = currentConnection();
     return {
@@ -2962,6 +3042,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     syncIfDue,
     refreshTokenIfDue,
     refreshRecognitionsIfDue,
+    renewPresenceIfDue,
     clearOnDisconnect,
     getState,
   };

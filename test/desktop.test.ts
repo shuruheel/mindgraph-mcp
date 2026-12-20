@@ -675,6 +675,26 @@ it("asks the shell daemon at once and then on every tick whether a sync is due, 
   }
 });
 
+it("asks the shell daemon at once and then on every tick to renew the presence it holds, surviving a failure", async () => {
+  vi.useFakeTimers();
+  try {
+    let asked = 0;
+    const daemon = {
+      syncIfDue: async () => undefined,
+      renewPresenceIfDue: () => { asked += 1; return asked === 2 ? Promise.reject(new Error("offline")) : Promise.resolve(false); },
+    };
+    const stop = startShellSync(daemon);
+    expect(asked).toBe(1);
+    await vi.advanceTimersByTimeAsync(SHELL_SYNC_TICK_MS * 2);
+    expect(asked).toBe(3);
+    stop();
+    await vi.advanceTimersByTimeAsync(SHELL_SYNC_TICK_MS * 2);
+    expect(asked).toBe(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("stores the shell cadence and keeps bar-status's flags strict", async () => {
   const nonTty = { ...io, stdin: { isTTY: false }, stdout: { isTTY: false } };
   await runDesktop(["shell-cadence"], nonTty);

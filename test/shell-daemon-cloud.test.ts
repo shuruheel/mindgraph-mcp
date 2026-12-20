@@ -3,17 +3,19 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runDesktop } from "../src/desktop.js";
+import { SHELL_SYNC_TICK_MS, runDesktop } from "../src/desktop.js";
 import type { DesktopIo } from "../src/desktop-setup.js";
-import { SIGN_IN_AGAIN_TEXT, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
+import { SIGN_IN_AGAIN_TEXT, clearDeviceAuth, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
 import {
   DEVICE_ROUTE_RECHECK_MS,
   MANAGEMENT_DENIED_MESSAGE,
+  PRESENCE_ACTIVE_WINDOW_MS,
   PRESENCE_CHECKING_TEXT,
   PRESENCE_CONTRADICTED_TEXT,
   PRESENCE_HELD_TEXT,
   PRESENCE_LEASE_RENEW_MS,
   PRESENCE_PUBLISHED_TEXT,
+  PRESENCE_RENEW_MIN_MS,
   PRESENCE_SERVICE_STOPPED_TEXT,
   PRESENCE_UNSTATED_TEXT,
   PRESENCE_VISIBILITY_RECHECK_MS,
@@ -74,7 +76,8 @@ async function startFake(options: CloudRulesFakeOptions = {}): Promise<CloudRule
 }
 
 async function startDaemon(extra: Partial<ShellDaemonOptions> = {}) {
-  const clock = { t: Date.now() };
+  // The wall clock, and one that only moves forward, as the service's does.
+  const clock = { t: Date.now(), steady: 1_000 };
   const lines: string[] = [];
   const daemon = createShellDaemon({
     // Cloud keeps presence visible to its member here (the default asks it first).
@@ -82,6 +85,7 @@ async function startDaemon(extra: Partial<ShellDaemonOptions> = {}) {
     env,
     notify: () => {},
     now: () => clock.t,
+    monotonic: () => clock.steady,
     log: (line) => lines.push(line),
     ...extra,
   });
@@ -91,7 +95,18 @@ async function startDaemon(extra: Partial<ShellDaemonOptions> = {}) {
     const res = await queryShellDaemon<T>(daemon.socketPath, { id: method, method, ...(params ? { params } : {}) });
     return res;
   };
-  return { daemon, lines, rpc, advance: (ms: number) => void (clock.t += ms), now: () => clock.t };
+  return {
+    daemon,
+    lines,
+    rpc,
+    advance: (ms: number) => {
+      clock.t += ms;
+      clock.steady += ms;
+    },
+    /** Move the wall clock alone, as a correction of the time does. */
+    stepWallClock: (ms: number) => void (clock.t += ms),
+    now: () => clock.t,
+  };
 }
 
 /** A signed-in desktop on a fake Cloud, and its daemon. */
@@ -555,6 +570,28 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     signedIn({ allowlist: "device-sessions", ...options }, { presencePrivate: undefined, ...extra });
 
   type Rpc = Awaited<ReturnType<typeof startDaemon>>["rpc"];
+  type Started = Awaited<ReturnType<typeof startDaemon>>;
+
+  /** Let `ms` pass as the service does: every tick it asks whether the presence it holds is due for renewal. */
+  async function ticks({ daemon, advance }: Pick<Started, "daemon" | "advance">, ms: number): Promise<void> {
+    for (let passed = 0; passed < ms; passed += SHELL_SYNC_TICK_MS) {
+      advance(SHELL_SYNC_TICK_MS);
+      await daemon.renewPresenceIfDue();
+    }
+  }
+
+  /** How long after now each push in the next `ms` of ticks arrives. */
+  async function pushTimes(started: Started & { fake: CloudRulesFake }, ms: number): Promise<number[]> {
+    const pushes = () => started.fake.count((r) => r.method === "PUT" && r.path === DEVICE_PRESENCE);
+    const start = started.now();
+    const times: number[] = [];
+    for (let seen = pushes(); started.now() - start < ms; ) {
+      await ticks(started, SHELL_SYNC_TICK_MS);
+      if (pushes() > seen) times.push(started.now() - start);
+      seen = pushes();
+    }
+    return times;
+  }
 
   async function publish(rpc: Rpc, state = "working"): Promise<ShellPublishPresenceResult> {
     const res = await rpc<ShellPublishPresenceResult>("publish_session_presence", { sessions: [session(state)] });
@@ -827,6 +864,24 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(requests.slice(2)).toEqual([`GET as ${other.accountId}`, `PUT 1 as ${other.accountId}`]);
   });
 
+  it("does not hand an empty list to the pusher once the sign-in that got the sessions is no longer the stored one", async () => {
+    const fake = await startFake({ allowlist: "device-sessions" });
+    saveDeviceAuth(fake.issueDeviceSession(), env);
+    const pushed: number[] = [];
+    const { rpc } = await startDaemon({
+      presencePrivate: undefined,
+      readPresenceVisibility: async () => "member",
+      pushPresence: async (sessions) => {
+        pushed.push(sessions.length);
+        // Another member signs in while the push is out, and its answer does not say member.
+        saveDeviceAuth(anotherMember(fake), env);
+        return { presenceVisibility: null };
+      },
+    });
+    expect((await publish(rpc)).cloudSynced).toBe(false);
+    expect(pushed).toEqual([1]);
+  });
+
   it("a disconnect withdraws presence on the sign-in that got it, and sends nothing once another has replaced it", async () => {
     const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
     const asked = fake.issueDeviceSession();
@@ -959,6 +1014,187 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     // The next publish sends the sessions again, and that answer is read.
     expect((await publish(rpc)).cloudSynced).toBe(true);
     expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
+  });
+
+  it("renews the presence of a publisher that reported once and went quiet, inside Cloud's lease", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    await publish(started.rpc);
+    started.fake.clearRequests();
+
+    // Cloud's lease is 180 s: every renewal arrives well inside it, and Cloud is not asked again.
+    expect(await pushTimes(started, 9 * 60_000)).toEqual([120_000, 240_000, 360_000, 480_000]);
+    expect(calls(started.fake)).toEqual([DEVICE_PUSH, DEVICE_PUSH, DEVICE_PUSH, DEVICE_PUSH]);
+    expect(await listedByCloud(started.fake)).toHaveLength(1);
+    expect((await summary(started.rpc)).presence).toMatchObject({ state: "published" });
+  });
+
+  it("renews a publisher that reports less often than the renewal is due, on the slow cadence too", async () => {
+    saveShellCadence("slow", env);
+    const started = await asking({ presenceVisibility: "member" });
+    const pushes = () => started.fake.count((r) => r.method === "PUT" && r.path === DEVICE_PRESENCE);
+    await publish(started.rpc);
+    const pushedAt = [started.now()];
+    // It reports every 100 s; the service ticks every 15 s in between.
+    for (let report = 0; report < 6; report += 1) {
+      for (let passed = 0; passed < 100_000; passed += 5_000) {
+        const seen = pushes();
+        started.advance(5_000);
+        if (passed % SHELL_SYNC_TICK_MS === 0) await started.daemon.renewPresenceIfDue();
+        if (passed === 95_000) await publish(started.rpc);
+        if (pushes() > seen) pushedAt.push(started.now());
+      }
+    }
+    const gaps = pushedAt.slice(1).map((at, index) => at - pushedAt[index]);
+    expect(gaps.length).toBeGreaterThan(3);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(PRESENCE_LEASE_RENEW_MS + SHELL_SYNC_TICK_MS);
+  });
+
+  it("stops renewing a publisher that has been silent for ten minutes, until it reports again", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    await publish(started.rpc);
+    expect(PRESENCE_ACTIVE_WINDOW_MS).toBe(10 * 60_000);
+    expect((await pushTimes(started, 30 * 60_000)).at(-1)).toBe(480_000);
+
+    await publish(started.rpc);
+    expect(await pushTimes(started, 5 * 60_000)).toEqual([120_000, 240_000]);
+  });
+
+  type Withdrawal = (started: Started & { fake: CloudRulesFake }) => Promise<unknown>;
+  it.each<[string, Withdrawal]>([
+    ["the publisher reported no sessions", ({ rpc }) => rpc("publish_session_presence", { sessions: [] })],
+    [
+      "Cloud took a push without saying member",
+      ({ fake, rpc }) => {
+        fake.configure({ presenceVisibility: null });
+        return publish(rpc, "idle");
+      },
+    ],
+    ["a disconnect", ({ rpc }) => rpc("disconnect")],
+    ["the sign-in was removed", async () => clearDeviceAuth(env)],
+    ["Cloud refused this member's presence", async ({ fake }) => fake.configure({ viewer: true })],
+    ["the monthly limit was reached", async ({ fake }) => fake.configure({ quota: { plan: "free", limit: 0, used: 0 } })],
+  ])("renews nothing once %s", async (_name, withdraw) => {
+    const started = await asking({ presenceVisibility: "member" });
+    await publish(started.rpc);
+    await withdraw(started);
+    // The renewal that meets a refusal or the limit is the last one.
+    await ticks(started, PRESENCE_LEASE_RENEW_MS);
+    started.fake.clearRequests();
+    await ticks(started, 8 * 60_000);
+    expect(calls(started.fake)).toEqual([]);
+  });
+
+  it("renews nothing on a sign-in that replaced the one whose presence it holds, and does not ask it either", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    const asked = fake.issueDeviceSession();
+    saveDeviceAuth(asked, env);
+    const started = await startDaemon({ presencePrivate: undefined });
+    await publish(started.rpc);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+
+    saveDeviceAuth(anotherMember(fake), env);
+    await ticks(started, 8 * 60_000);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+
+    // The first sign-in comes back: what Cloud held for it has lapsed, and only a publish sends again.
+    saveDeviceAuth(asked, env);
+    await ticks(started, 8 * 60_000);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+  });
+
+  it("sends no renewal with a sign-in that replaced the asked one on file just before it", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    const asked = fake.issueDeviceSession();
+    saveDeviceAuth(asked, env);
+    // The service still sees the asked sign-in; the file changes before the renewal goes out.
+    const started = await startDaemon({
+      presencePrivate: undefined,
+      getConnectionStatus: () => ({
+        connected: true,
+        authMode: "device_grant",
+        baseUrl: asked.baseUrl,
+        orgId: asked.orgId,
+        accountId: asked.accountId,
+        grantId: asked.grantId,
+      }),
+    });
+    await publish(started.rpc);
+    saveDeviceAuth(anotherMember(fake), env);
+    await ticks(started, 8 * 60_000);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+  });
+
+  it("keeps renewing when the wall clock steps backwards", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const pushes = () => started.fake.count((r) => r.method === "PUT" && r.path === DEVICE_PRESENCE);
+    await publish(started.rpc);
+
+    // A publisher that keeps reporting the same sessions.
+    started.stepWallClock(-60 * 60_000);
+    started.advance(PRESENCE_LEASE_RENEW_MS);
+    await publish(started.rpc);
+    expect(pushes()).toBe(2);
+
+    // And one that went quiet.
+    started.stepWallClock(-60 * 60_000);
+    expect(await pushTimes(started, 5 * 60_000)).toEqual([120_000, 240_000]);
+  });
+
+  it("renews at once after a pause the steady clock did not count, as after a suspend", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const pushes = () => started.fake.count((r) => r.method === "PUT" && r.path === DEVICE_PRESENCE);
+    await publish(started.rpc);
+    started.stepWallClock(5 * 60_000);
+    await started.daemon.renewPresenceIfDue();
+    expect(pushes()).toBe(2);
+  });
+
+  it.each<[string, Record<string, unknown>, number]>([
+    ["names a shorter lease: at two thirds of it", { updated_at: "2030-01-01T00:00:00.000Z", lease_expires_at: "2030-01-01T00:01:30.000Z" }, 60_000],
+    ["names a longer lease: still every two minutes", { updated_at: "2030-01-01T00:00:00.000Z", lease_expires_at: "2030-01-01T01:00:00.000Z" }, PRESENCE_LEASE_RENEW_MS],
+    ["names a lease of a few seconds: no more often than the floor", { updated_at: "2030-01-01T00:00:00.000Z", lease_expires_at: "2030-01-01T00:00:03.000Z" }, PRESENCE_RENEW_MIN_MS],
+    ["names a lease that ended before it began", { updated_at: "2030-01-01T00:00:00.000Z", lease_expires_at: "2029-01-01T00:00:00.000Z" }, PRESENCE_LEASE_RENEW_MS],
+    ["names a lease that is not a time", { updated_at: 12, lease_expires_at: "soon" }, PRESENCE_LEASE_RENEW_MS],
+    ["names no lease", {}, PRESENCE_LEASE_RENEW_MS],
+  ])("renews by the lease an answer names only within bounds: one that %s", async (_name, lease, every) => {
+    const started = await asking({ presenceVisibility: "member" });
+    started.fake.route("PUT", DEVICE_PRESENCE, (request) => ({
+      status: 200,
+      body: { accepted: (request.body as { sessions: unknown[] }).sessions.length, presence_visibility: "member", ...lease },
+    }));
+    await publish(started.rpc);
+    expect(PRESENCE_RENEW_MIN_MS).toBe(30_000);
+    expect(await pushTimes(started, 2 * every)).toEqual([every, 2 * every]);
+  });
+
+  it("tries a renewal that fails again no more often than every thirty seconds, and no longer than the publisher's last report allows", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    await publish(started.rpc);
+    started.fake.route("PUT", DEVICE_PRESENCE, () => ({ status: 400, body: { error: "bad request" } }));
+    started.fake.clearRequests();
+    expect((await pushTimes(started, 4 * 60_000)).slice(0, 4)).toEqual([120_000, 150_000, 180_000, 210_000]);
+
+    await ticks(started, 60 * 60_000);
+    const tries = calls(started.fake);
+    expect(new Set(tries)).toEqual(new Set([`PUT ${DEVICE_PRESENCE} 400`]));
+    // From two minutes after the report to ten, every thirty seconds.
+    expect(tries).toHaveLength(16);
+  });
+
+  it("tries a withdrawal that Cloud failed to take on a disconnect again from the tick", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const pushed: number[] = [];
+    started.fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      pushed.push(count);
+      return count
+        ? { status: 200, body: { accepted: count, presence_visibility: "member" } }
+        : { status: 503, body: { error: "unavailable" } };
+    });
+    await publish(started.rpc);
+    await started.rpc("disconnect");
+    await ticks(started, 60 * 60_000);
+    expect(pushed).toEqual([1, 0, 0, 0]);
   });
 
   it("makes neither the read nor the push while the sign-in needs renewing", async () => {

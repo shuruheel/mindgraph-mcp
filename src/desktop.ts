@@ -113,7 +113,12 @@ export const SHELL_SYNC_TICK_MS = 15_000;
  * begins syncing on the next tick.
  */
 export function startShellSync(
-  daemon: { syncIfDue(): Promise<unknown>; refreshTokenIfDue?(): Promise<unknown>; refreshRecognitionsIfDue?(): Promise<unknown> },
+  daemon: {
+    syncIfDue(): Promise<unknown>;
+    refreshTokenIfDue?(): Promise<unknown>;
+    refreshRecognitionsIfDue?(): Promise<unknown>;
+    renewPresenceIfDue?(): Promise<unknown>;
+  },
   tickMs: number = SHELL_SYNC_TICK_MS,
 ): () => void {
   const sync = () => {
@@ -124,6 +129,8 @@ export function startShellSync(
     // The hooks read recognition from a file; active repositories are
     // re-checked here now and then.
     void daemon.refreshRecognitionsIfDue?.().catch(() => undefined);
+    // A session whose publisher reports rarely is renewed here, inside Cloud's lease.
+    void daemon.renewPresenceIfDue?.().catch(() => undefined);
   };
   sync();
   const timer = setInterval(sync, tickMs);
