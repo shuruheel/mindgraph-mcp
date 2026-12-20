@@ -14,6 +14,7 @@ import { consentFor, loadConsentStore, writeConsent, type PinnedRepository } fro
 import { displayPath, runOn, type ConsentIo } from "./consent-cli.js";
 import { nodeGit, planConsent, printable, remoteRepositoryId } from "./consent-plan.js";
 import {
+  changeStoredSignIn,
   clearDeviceAuth,
   getValidDesktopToken,
   normalizeBaseUrl,
@@ -251,21 +252,25 @@ export async function setupConnection(
         return;
       }
     }
-    checkConnection(io, saved);
     const dir = mindgraphConfigDir(io.env).dir;
-    if (deviceRecord) {
-      saveDeviceAuth(deviceRecord, io.env);
-      updateHookConfig(raw => {
-        delete raw.apiKey;
-        raw.baseUrl = next.baseUrl;
-        raw.agentId = next.agentId;
-        if (next.orgId) raw.orgId = next.orgId;
-        else delete raw.orgId;
-      }, { dir, env: io.env });
-    } else {
-      clearDeviceAuth(io.env);
-      saveHookEnv({ ...next, orgId: next.orgId ?? null }, dir);
-    }
+    // Holding the token lock: a renewal that read the sign-in being replaced
+    // is done first, and cannot write it back over the new connection.
+    await changeStoredSignIn(io.env, () => {
+      checkConnection(io, saved);
+      if (deviceRecord) {
+        saveDeviceAuth(deviceRecord, io.env);
+        updateHookConfig(raw => {
+          delete raw.apiKey;
+          raw.baseUrl = next.baseUrl;
+          raw.agentId = next.agentId;
+          if (next.orgId) raw.orgId = next.orgId;
+          else delete raw.orgId;
+        }, { dir, env: io.env });
+      } else {
+        clearDeviceAuth(io.env);
+        saveHookEnv({ ...next, orgId: next.orgId ?? null }, dir);
+      }
+    });
   }
   io.out(printable(`Verified graph access at ${new URL(next.baseUrl).host} · ${next.orgId || "this connection's default organization"}`));
   return next;

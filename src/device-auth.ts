@@ -1160,6 +1160,37 @@ export async function getValidDesktopToken(
 }
 
 /**
+ * Run `work`, which replaces or removes the stored sign-in, holding the token
+ * lock: a renewal, or a first local id being given, that read the sign-in
+ * before is then done, and cannot write it back afterwards. When the lock
+ * cannot be had `work` runs all the same: a renewal that holds it finds the
+ * sign-in changed when it re-reads, and drops its pair.
+ */
+export async function changeStoredSignIn<T>(
+  env: NodeJS.ProcessEnv,
+  work: () => T | Promise<T>,
+  lock: TokenLockOptions = {},
+): Promise<T> {
+  // Resolved here, so that a refused home stops the call and is not taken
+  // for a lock that cannot be had.
+  tokenLockPath(env);
+  let locked = false;
+  try {
+    return await withTokenLock(
+      env,
+      async () => {
+        locked = true;
+        return work();
+      },
+      lock,
+    );
+  } catch (error) {
+    if (locked) throw error;
+    return work();
+  }
+}
+
+/**
  * Best-effort RFC 7009 remote grant revocation followed by guaranteed local
  * device-auth deletion. Offline failures still clear local state immediately
  * and report `pendingRemoteRevocation: true`.
@@ -1167,28 +1198,17 @@ export async function getValidDesktopToken(
  * It holds the token lock from reading the record to removing it, so a
  * renewal in flight saves its pair first and that pair's token is the one
  * revoked. It waits `REVOKE_LOCK_WAIT_MS` for the lock, and when the lock
- * cannot be had the sign-in is removed all the same: the renewal that holds
- * it then finds the record gone and drops its pair.
+ * cannot be had the sign-in is removed all the same (`changeStoredSignIn`).
  */
 export async function revokeDeviceAuth(
   env: NodeJS.ProcessEnv = process.env,
   fetchFn: typeof fetch = fetch,
   lock: TokenLockOptions = {},
 ): Promise<RevokeResult> {
-  let locked = false;
-  try {
-    return await withTokenLock(
-      env,
-      () => {
-        locked = true;
-        return revokeStored(env, fetchFn);
-      },
-      { ...lock, waitMs: lock.waitMs ?? REVOKE_LOCK_WAIT_MS },
-    );
-  } catch (error) {
-    if (locked) throw error;
-    return revokeStored(env, fetchFn);
-  }
+  return changeStoredSignIn(env, () => revokeStored(env, fetchFn), {
+    ...lock,
+    waitMs: lock.waitMs ?? REVOKE_LOCK_WAIT_MS,
+  });
 }
 
 async function revokeStored(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promise<RevokeResult> {

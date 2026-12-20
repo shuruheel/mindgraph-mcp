@@ -19,6 +19,8 @@ import {
   LOCK_WAIT_MS,
   REFRESH_TIMEOUT_MS,
   REVOKE_LOCK_WAIT_MS,
+  changeStoredSignIn,
+  clearDeviceAuth,
   currentLockPlace,
   desktopConnectionStatus,
   desktopSignInRequired,
@@ -603,12 +605,42 @@ describe("a renewal while the sign-in is removed or replaced", () => {
     expect(loadDeviceAuth(env)).toBeUndefined();
   });
 
-  it("a renewal that comes back after another sign-in was stored drops its pair and gives that sign-in's token", async () => {
+  it("a new sign-in stored while a renewal is in flight waits for it, and the renewal does not put the old one back", async () => {
+    const before = expiredSession();
+    const { renewal, out, answer } = renewalInFlight();
+    await out;
+    const next = fake.issueDeviceSession();
+    const stored = changeStoredSignIn(env, () => void saveDeviceAuth(next, env));
+    // The renewal holds the lock: the new sign-in is not written beneath it.
+    expect(loadDeviceAuth(env)?.signInId).toBe(before.signInId);
+    answer();
+    // The renewal ends as the old sign-in's, and what is stored in the end is the new one.
+    expect(await renewal).toMatchObject({ token: "atk_renewed", signInId: before.signInId });
+    await stored;
+    expect(loadDeviceAuth(env)).toMatchObject({ accessToken: next.accessToken, refreshToken: next.refreshToken, signInId: next.signInId });
+    expect(fs.existsSync(tokenLockPath(env))).toBe(false);
+  });
+
+  it("a sign-in removed without a disconnect while a renewal is in flight waits for it, and stays removed", async () => {
+    expiredSession();
+    const { renewal, out, answer } = renewalInFlight();
+    await out;
+    const removed = changeStoredSignIn(env, () => void clearDeviceAuth(env));
+    expect(loadDeviceAuth(env)).toBeDefined();
+    answer();
+    expect((await renewal)?.token).toBe("atk_renewed");
+    await removed;
+    expect(loadDeviceAuth(env)).toBeUndefined();
+    expect(fs.existsSync(tokenLockPath(env))).toBe(false);
+  });
+
+  it("a new sign-in is stored all the same when the lock cannot be had: the renewal drops its pair and gives that sign-in's token", async () => {
     expiredSession();
     const { renewal, out, answer } = renewalInFlight();
     await out;
     const next = fake.issueDeviceSession();
-    saveDeviceAuth(next, env);
+    await changeStoredSignIn(env, () => void saveDeviceAuth(next, env), { waitMs: 0 });
+    expect(loadDeviceAuth(env)?.signInId).toBe(next.signInId);
     answer();
     expect(await renewal).toMatchObject({ token: next.accessToken, signInId: next.signInId });
     expect(loadDeviceAuth(env)).toMatchObject({ accessToken: next.accessToken, refreshToken: next.refreshToken, signInId: next.signInId });
