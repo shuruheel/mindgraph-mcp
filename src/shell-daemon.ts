@@ -11,6 +11,7 @@ import {
   desktopSignInRequired,
   getValidDesktopToken,
   loadDeviceAuth,
+  normalizeBaseUrl,
   type DesktopConnectionStatus,
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
@@ -128,7 +129,12 @@ export interface ShellPresenceAck {
   /** The answer's `presence_visibility`; null when it named none. */
   presenceVisibility: string | null;
 }
-export type ShellPresencePusher = (sessions: SessionPresenceRecord[]) => Promise<ShellPresenceAck | void>;
+/** `askedOn` is the connection Cloud was asked on about presence: session
+ * records go to that server and organization, or are not sent. */
+export type ShellPresencePusher = (
+  sessions: SessionPresenceRecord[],
+  askedOn?: DesktopConnectionStatus,
+) => Promise<ShellPresenceAck | void>;
 /** What Cloud answered when asked who can read session presence. */
 export type PresenceVisibilityAnswer = "member" | "absent" | "other_value" | "unsupported";
 export type BlockerNotifier = (alert: BlockerAlert) => void | Promise<void>;
@@ -949,10 +955,24 @@ async function defaultPushPresence(
   sessions: SessionPresenceRecord[],
   device: LocalDeviceIdentity | undefined,
   routes: DeviceRouteMemory,
+  askedOn?: DesktopConnectionStatus,
 ): Promise<ShellPresenceAck> {
   const auth = await getValidDesktopToken(env);
   if (!auth) {
     throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
+  }
+  // The sign-in is read from disk again here, and may have been replaced
+  // since Cloud was asked: never send one server's presence to another.
+  if (
+    askedOn &&
+    (auth.authMode !== askedOn.authMode ||
+      normalizeBaseUrl(auth.baseUrl) !== normalizeBaseUrl(askedOn.baseUrl ?? "") ||
+      (auth.orgId ?? "") !== (askedOn.orgId ?? ""))
+  ) {
+    throw new ShellRpcStatusError(
+      "not_connected",
+      "MindGraph's sign-in changed during presence sync; nothing was sent.",
+    );
   }
   const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
   const headers: Record<string, string> = {
@@ -1350,12 +1370,13 @@ export function presenceStatusText(status: ShellPresenceStatus): string {
 /**
  * What the daemon knows, on this connection, about who can read presence on
  * Cloud. Presence carries each session's repository, goal, branch and next
- * steps, so it is sent only while this is `member`. Kept in memory only: a
- * restart or a new sign-in asks again.
+ * steps, so it is sent only while this is `member`, and only on the
+ * connection that was asked. Kept in memory only: a restart or a new sign-in
+ * asks again.
  */
 type PresenceVisibility =
   | { state: "unknown" }
-  | { state: "member"; confirmedAt: number }
+  | { state: "member"; confirmedAt: number; connection: string }
   | { state: "not_member"; why: Exclude<PresenceVisibilityAnswer, "member">; recheckAt: number }
   | { state: "unreadable"; recheckAt: number };
 
@@ -1406,7 +1427,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const fetchFeed: ShellFeedFetcher = opts.fetchFeed ?? (() => defaultFetchFeed(env));
   const pushPresence: ShellPresencePusher =
     opts.pushPresence ??
-    ((sessions) => defaultPushPresence(env, sessions, deviceIdentity, deviceRoutes));
+    ((sessions, askedOn) => defaultPushPresence(env, sessions, deviceIdentity, deviceRoutes, askedOn));
   const bindSessionTarget =
     opts.bindSessionTarget ?? ((p: ShellBindSessionParams) => defaultBindSessionTarget(env, p));
   const enqueueSessionCommand =
@@ -1601,7 +1622,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   /** Whether Cloud said, on this connection, that presence is visible to its member only. */
   function presenceVisibleNow(): "member" | "not_member" | "checking" {
     if (opts.presencePrivate) return opts.presencePrivate() ? "member" : "not_member";
-    if (visibility.state === "member") return "member";
+    // What one connection's Cloud said does not carry over to another.
+    if (visibility.state === "member") return visibility.connection === connectionKey ? "member" : "checking";
     return visibility.state === "not_member" ? "not_member" : "checking";
   }
 
@@ -1620,10 +1642,10 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
    * quota, a refusal or a backoff holds calls back.
    */
   async function ensurePresenceVisibility(t: number): Promise<void> {
-    if (opts.presencePrivate || visibility.state === "member") return;
-    if (visibility.state !== "unknown" && visibility.recheckAt > t) return;
-    if (backgroundBlock() || presenceRefusedUntil > t || presenceRetry.retryAt > t) return;
     const askedOn = connectionKey;
+    if (opts.presencePrivate || askedOn === undefined || presenceVisibleNow() === "member") return;
+    if ((visibility.state === "not_member" || visibility.state === "unreadable") && visibility.recheckAt > t) return;
+    if (backgroundBlock() || presenceRefusedUntil > t || presenceRetry.retryAt > t) return;
     // The answer counts only for the connection that was asked: not after a
     // disconnect, and not for a sign-in that replaced it meanwhile.
     const sameConnection = (): boolean => {
@@ -1655,7 +1677,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     presenceRetry.retryAt = 0;
     logged.delete("presence");
     if (answer === "member") {
-      visibility = { state: "member", confirmedAt: t };
+      visibility = { state: "member", confirmedAt: t, connection: askedOn };
       logged.delete("presence visibility");
     } else {
       holdForVisibility(answer, t);
@@ -2231,7 +2253,11 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           const pushTask = presenceQueue
             .catch(() => undefined)
             .then(async () => {
-              if (disconnected) {
+              // Read the sign-in again: it may have been removed or replaced
+              // while this waited behind an earlier push, and what the old
+              // connection's Cloud said about presence does not carry over.
+              const live = currentConnection();
+              if (!live.connected) {
                 cloudSynced = false;
                 cloudError = "MindGraph disconnected during presence sync.";
                 return;
@@ -2249,7 +2275,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
                 }
                 presencePushInFlight = true;
                 try {
-                  const ack = await pushPresence(clonePresenceRecords(sanitized));
+                  const ack = await pushPresence(clonePresenceRecords(sanitized), live);
                   const said = ack ? ack.presenceVisibility : null;
                   if (!opts.presencePrivate && said !== PRESENCE_VISIBILITY_MEMBER) {
                     // Cloud took the push without saying that other members

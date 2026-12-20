@@ -793,6 +793,66 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(calls(other)).toEqual([READ, DEVICE_PUSH]);
   });
 
+  it("asks the new Cloud before sending when the sign-in is replaced while an earlier push is in flight", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    const other = await startFake({ allowlist: "device-sessions" });
+
+    let arrived!: () => void;
+    let answer!: () => void;
+    const inFlight = new Promise<void>((resolve) => (arrived = resolve));
+    const released = new Promise<void>((resolve) => (answer = resolve));
+    fake.route("PUT", DEVICE_PRESENCE, async () => {
+      arrived();
+      await released;
+      return { status: 200, body: { accepted: 1, presence_visibility: "member" } };
+    });
+    const second = publish(rpc, "idle");
+    await inFlight;
+    // A third publish waits behind the push in flight.
+    const third = publish(rpc, "working");
+    await vi.waitFor(async () => {
+      const stored = await rpc<{ sessions: { state: string }[] }>("get_session_presence");
+      expect(stored.ok && stored.result.sessions[0]?.state).toBe("working");
+    });
+
+    saveDeviceAuth(other.issueDeviceSession(), env);
+    answer();
+    expect((await second).cloudSynced).toBe(true);
+    const waited = await third;
+    expect(waited.cloudSynced).toBe(false);
+    expect(waited.cloudError).toContain(HELD);
+    expect(calls(other)).toEqual([READ]);
+  });
+
+  it("sends nothing with a sign-in that replaced the asked one on file just before the push", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    const asked = fake.issueDeviceSession();
+    saveDeviceAuth(asked, env);
+    const other = await startFake({ allowlist: "device-sessions" });
+    // The service last saw the asked sign-in; the file changes once Cloud has answered.
+    const { rpc } = await startDaemon({
+      presencePrivate: undefined,
+      getConnectionStatus: () => ({
+        connected: true,
+        authMode: "device_grant",
+        baseUrl: asked.baseUrl,
+        orgId: asked.orgId,
+        accountId: asked.accountId,
+      }),
+    });
+    fake.route("GET", MEMBER_PRESENCE, () => {
+      saveDeviceAuth(other.issueDeviceSession(), env);
+      return MEMBER_READ;
+    });
+
+    const res = await publish(rpc);
+    expect(calls(other)).toEqual([]);
+    expect(calls(fake)).toEqual([READ]);
+    expect(res.cloudSynced).toBe(false);
+    expect(res.cloudError).toContain("sign-in changed");
+  });
+
   it("sends nothing when MindGraph is disconnected while Cloud is being asked", async () => {
     const { fake, daemon, rpc } = await asking({ presenceVisibility: "member" });
     fake.route("GET", MEMBER_PRESENCE, () => {
