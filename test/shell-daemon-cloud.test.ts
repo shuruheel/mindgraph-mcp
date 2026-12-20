@@ -798,28 +798,26 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
   });
 
   it("a read that times out sends nothing, and is tried again a minute later", async () => {
-    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
-    // The service gives Cloud ten seconds to answer; here its answer takes longer than the read waits.
-    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-    const shortened = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => realTimeout(50));
-    let answer = (): void => {};
-    const late = new Promise<void>((resolve) => (answer = resolve));
+    // Each read gets its own signal, as it gets its own ten seconds from the service.
+    let waiting = new AbortController();
+    const { fake, rpc, advance } = await asking(
+      { presenceVisibility: "member" },
+      { presenceReadSignal: () => (waiting = new AbortController()).signal },
+    );
     let reads = 0;
-    fake.route("GET", MEMBER_PRESENCE, async () => {
+    fake.route("GET", MEMBER_PRESENCE, () => {
       reads += 1;
-      if (reads === 1) await late;
+      // The first read's time is up while Cloud is still answering.
+      if (reads === 1) waiting.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
       return MEMBER_READ;
     });
     const pushes = () => fake.count((r) => r.method === "PUT");
 
+    // The answer that comes after the read gave up counts for nothing.
     const first = await publish(rpc);
-    expect(shortened).toHaveBeenCalled();
     expect(first.cloudSynced).toBe(false);
     expect(first.cloudError).toContain(ASKED_LATER);
     expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "checking" });
-    // The answer that comes after the read gave up counts for nothing.
-    answer();
-    shortened.mockRestore();
 
     advance(SHELL_MIN_POLL_MS - 1_000);
     expect((await publish(rpc, "idle")).cloudError).toContain(ASKED_LATER);
@@ -1007,6 +1005,37 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(await listedByCloud(fake)).toEqual([]);
     expect(loadDeviceAuth(env)).toBeUndefined();
     expect((await summary(rpc)).state).toBe("signed_out");
+  });
+
+  it("desktop disconnect waits for a withdrawal that is queued behind a push still going out", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    await publish(rpc);
+    const pushed: number[] = [];
+    let arrived = (): void => {};
+    let release = (): void => {};
+    const inFlight = new Promise<void>((resolve) => (arrived = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    fake.route("PUT", DEVICE_PRESENCE, async (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      pushed.push(count);
+      if (pushed.length === 1) {
+        arrived();
+        await held;
+      }
+      return { status: 200, body: { accepted: count, presence_visibility: "member" } };
+    });
+    fake.clearRequests();
+    const publishing = publish(rpc, "idle");
+    await inFlight;
+
+    const disconnecting = disconnectFromCli();
+    // The service has the request; the sessions are answered only now.
+    while ((await summary(rpc)).state !== "signed_out") await new Promise((resolve) => setTimeout(resolve, 2));
+    release();
+    expect(await disconnecting).toContain("revoked device access remotely");
+    await publishing;
+    expect(pushed).toEqual([1, 0]);
+    expect(calls(fake)).toEqual([DEVICE_PUSH, DEVICE_PUSH, REVOKED]);
   });
 
   it("desktop disconnect does not wait for a service that takes too long to withdraw, and still disconnects", async () => {
@@ -1436,6 +1465,80 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(new Set(tries)).toEqual(new Set([`PUT ${DEVICE_PRESENCE} 400`]));
     // From two minutes after the report to ten, every thirty seconds.
     expect(tries).toHaveLength(16);
+  });
+
+  it("drops a withdrawal that waits to be tried again once another sign-in is the stored one, and sends that one nothing", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    const asked = fake.issueDeviceSession();
+    const other = anotherMember(fake);
+    saveDeviceAuth(asked, env);
+    const started = await startDaemon({ presencePrivate: undefined });
+    const requests: string[] = [];
+    fake.route("GET", MEMBER_PRESENCE, (request) => {
+      requests.push(`GET as ${madeAs(request)}`);
+      return MEMBER_READ;
+    });
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      requests.push(`PUT ${count} as ${madeAs(request)}`);
+      // Cloud takes the sessions without saying member, then fails the empty list.
+      return count ? { status: 200, body: { accepted: count } } : { status: 503, body: { error: "unavailable" } };
+    });
+    await publish(started.rpc);
+    const sentAsAsked = [`GET as ${asked.accountId}`, `PUT 1 as ${asked.accountId}`, `PUT 0 as ${asked.accountId}`];
+    expect(requests).toEqual(sentAsAsked);
+
+    // The other member signs in before the second try is due: it is not made, as either of them.
+    saveDeviceAuth(other, env);
+    await ticks(started, 30 * SHELL_MIN_POLL_MS);
+    expect(requests).toEqual(sentAsAsked);
+
+    // It was dropped, not kept for the first sign-in's return.
+    saveDeviceAuth(asked, env);
+    await ticks(started, 30 * SHELL_MIN_POLL_MS);
+    expect(requests).toEqual(sentAsAsked);
+  });
+
+  it("sends no renewal queued behind a push that comes back without saying member", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    const pushed: number[] = [];
+    let arrived = (): void => {};
+    let release = (): void => {};
+    const inFlight = new Promise<void>((resolve) => (arrived = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    started.fake.route("PUT", DEVICE_PRESENCE, async (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      pushed.push(count);
+      if (pushed.length !== 2) return { status: 200, body: { accepted: count, presence_visibility: "member" } };
+      // The second push stays in flight, and its answer does not say member.
+      arrived();
+      await held;
+      return { status: 200, body: { accepted: count } };
+    });
+    await publish(started.rpc);
+    // The renewal is due, and the tick asks for it while a publisher's push is out.
+    started.advance(PRESENCE_LEASE_RENEW_MS);
+    const second = publish(started.rpc, "idle");
+    await inFlight;
+    const renewal = started.daemon.renewPresenceIfDue();
+    release();
+
+    expect((await second).cloudError).toContain(CONTRADICTED);
+    expect(await renewal).toBe(false);
+    // The sessions twice, then the empty list; the renewal added nothing.
+    expect(pushed).toEqual([1, 1, 0]);
+    await ticks(started, 5 * SHELL_MIN_POLL_MS);
+    expect(pushed).toEqual([1, 1, 0]);
+  });
+
+  it("stops renewing ten minutes after the publisher's last report when the wall clock has stepped back", async () => {
+    const started = await asking({ presenceVisibility: "member" });
+    await publish(started.rpc);
+    started.stepWallClock(-60 * 60_000);
+    expect(await pushTimes(started, 4 * 60_000)).toEqual([120_000, 240_000]);
+    // And when it steps back again part of the way through.
+    started.stepWallClock(-24 * 60 * 60_000);
+    expect(await pushTimes(started, 30 * 60_000)).toEqual([120_000, 240_000]);
   });
 
   it("tries a withdrawal that Cloud failed to take on a disconnect again from the tick", async () => {

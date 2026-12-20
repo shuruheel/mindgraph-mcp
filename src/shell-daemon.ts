@@ -464,6 +464,9 @@ export interface ShellDaemonOptions {
   /** Asks Cloud, on the sign-in with the key `askedOn`, who can read session
    * presence (tests); see `defaultReadPresenceVisibility`. */
   readPresenceVisibility?: (askedOn?: string) => Promise<PresenceVisibilityAnswer>;
+  /** The signal that ends a read of who can read presence when it takes too
+   * long (tests); a ten-second timeout by default. */
+  presenceReadSignal?: () => AbortSignal;
   /** Re-checks one recognised repository for the hooks (tests); see
    * `refreshRecognitionsIfDue`. */
   refreshRecognition?: (root: string) => Promise<void>;
@@ -1143,6 +1146,8 @@ async function authedCloudJsonRequest(
   body?: unknown,
   /** The token to call with, when the caller has already read it. */
   token?: DesktopToken,
+  /** Ends the call when it takes too long; a ten-second timeout by default. */
+  signal?: AbortSignal,
 ): Promise<{ status: number; data: Record<string, unknown> }> {
   const auth = token ?? (await getValidDesktopToken(env));
   if (!auth) {
@@ -1162,7 +1167,7 @@ async function authedCloudJsonRequest(
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     redirect: "error",
-    signal: AbortSignal.timeout(10_000),
+    signal: signal ?? AbortSignal.timeout(10_000),
   });
   const text = await response.text().catch(() => "");
   let parsed: Record<string, unknown> = {};
@@ -1186,9 +1191,10 @@ async function authedCloudJsonRequest(
 async function defaultReadPresenceVisibility(
   env: NodeJS.ProcessEnv,
   askedOn?: string,
+  signal?: AbortSignal,
 ): Promise<PresenceVisibilityAnswer> {
   const token = await presenceToken(env, askedOn);
-  const { status, data } = await authedCloudJsonRequest(env, "GET", "/v1/work-dashboard/sessions", undefined, token);
+  const { status, data } = await authedCloudJsonRequest(env, "GET", "/v1/work-dashboard/sessions", undefined, token, signal);
   if (status === 404 || status === 405 || status === 501 || isManagementDenied(status, data)) return "unsupported";
   if (status < 200 || status >= 300) throw new ShellHttpError(status, data, "Session presence check failed");
   if (statesMemberPresence(data, { requireScope: true })) return "member";
@@ -1546,7 +1552,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const refreshTokenAhead = opts.refreshTokenAhead ?? (() => defaultRefreshTokenAhead(env, now));
   const tokenRenewal = { inFlight: false, failures: 0, retryAt: 0 };
   const readPresenceVisibility =
-    opts.readPresenceVisibility ?? ((askedOn?: string) => defaultReadPresenceVisibility(env, askedOn));
+    opts.readPresenceVisibility ??
+    ((askedOn?: string) => defaultReadPresenceVisibility(env, askedOn, opts.presenceReadSignal?.()));
   const refreshRecognition = opts.refreshRecognition ?? ((root: string) => defaultRefreshRecognition(env, root));
   const recognitionCheckedAt = new Map<string, number>();
   let recognitionInFlight = false;
