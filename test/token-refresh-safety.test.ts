@@ -18,6 +18,7 @@ import {
   LOCK_STALE_AGE_MS,
   LOCK_WAIT_MS,
   REFRESH_TIMEOUT_MS,
+  REVOKE_LOCK_WAIT_MS,
   currentLockPlace,
   desktopConnectionStatus,
   desktopSignInRequired,
@@ -511,12 +512,13 @@ describe("a stored sign-in that has no local id", () => {
 
 describe("a renewal while the sign-in is removed or replaced", () => {
   /** A renewal whose answer from the token endpoint arrives when the test says. */
-  function renewalInFlight() {
+  function renewalInFlight(monotonic?: () => bigint) {
     let answer!: () => void;
     let sent!: () => void;
     const answered = new Promise<void>((resolve) => (answer = resolve));
     const out = new Promise<void>((resolve) => (sent = resolve));
     const renewal = getValidDesktopToken(env, {
+      monotonic,
       refresh: async () => {
         sent();
         await answered;
@@ -549,12 +551,22 @@ describe("a renewal while the sign-in is removed or replaced", () => {
     expect(fs.existsSync(tokenLockPath(env))).toBe(false);
   });
 
-  it("a disconnect that cannot have the lock removes the sign-in all the same, and the renewal does not write it back", async () => {
+  it("a disconnect waits ten seconds for a renewal in flight, then removes the sign-in all the same, and the renewal does not write it back", async () => {
     const before = expiredSession();
-    const { renewal, out, answer } = renewalInFlight();
+    // One clock for the renewal's lock and for the disconnect, which finds it five seconds later at every look.
+    let at = 0n;
+    const { renewal, out, answer } = renewalInFlight(() => at);
     await out;
     const { tokens, fetchFn } = revoking();
-    expect(await revokeDeviceAuth(env, fetchFn, { waitMs: 0 })).toMatchObject({ localCleared: true, remoteRevoked: true });
+    const looked: bigint[] = [];
+    const waiting = () => {
+      looked.push(at);
+      at += 5_000n * MS;
+      return looked.at(-1)!;
+    };
+    expect(await revokeDeviceAuth(env, fetchFn, { monotonic: waiting })).toMatchObject({ localCleared: true, remoteRevoked: true });
+    // It waited its ten seconds and no longer: not until the lock was old enough to take over.
+    expect(looked.map((ns) => Number(ns / MS))).toEqual([0, 5_000, REVOKE_LOCK_WAIT_MS]);
     expect(tokens).toEqual([before.refreshToken]);
     expect(loadDeviceAuth(env)).toBeUndefined();
 

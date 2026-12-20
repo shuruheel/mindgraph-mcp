@@ -38,6 +38,12 @@ export const LOCK_STALE_AGE_MS = REFRESH_TIMEOUT_MS + 5_000;
 export const LOCK_WAIT_MS = 25_000;
 /** How long a disconnect waits for the revocation endpoint's answer. */
 export const REVOKE_TIMEOUT_MS = 8_000;
+/**
+ * How long a disconnect waits for a token renewal in flight before it removes
+ * the sign-in anyway. Shorter than `LOCK_WAIT_MS`, so that the command is done
+ * before the shell service connects on the sign-in again (`DISCONNECT_HOLD_MS`).
+ */
+export const REVOKE_LOCK_WAIT_MS = 10_000;
 
 export interface DeviceAuthRecord {
   v: 1;
@@ -1160,8 +1166,9 @@ export async function getValidDesktopToken(
  *
  * It holds the token lock from reading the record to removing it, so a
  * renewal in flight saves its pair first and that pair's token is the one
- * revoked. When the lock cannot be had the sign-in is removed all the same:
- * the renewal that holds it then finds the record gone and drops its pair.
+ * revoked. It waits `REVOKE_LOCK_WAIT_MS` for the lock, and when the lock
+ * cannot be had the sign-in is removed all the same: the renewal that holds
+ * it then finds the record gone and drops its pair.
  */
 export async function revokeDeviceAuth(
   env: NodeJS.ProcessEnv = process.env,
@@ -1176,7 +1183,7 @@ export async function revokeDeviceAuth(
         locked = true;
         return revokeStored(env, fetchFn);
       },
-      lock,
+      { ...lock, waitMs: lock.waitMs ?? REVOKE_LOCK_WAIT_MS },
     );
   } catch (error) {
     if (locked) throw error;

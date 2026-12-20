@@ -4,9 +4,19 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DISCONNECT_LOCK_WAIT_MS, DISCONNECT_WITHDRAW_WAIT_MS, SHELL_SYNC_TICK_MS, runDesktop } from "../src/desktop.js";
+import { DISCONNECT_WITHDRAW_WAIT_MS, SHELL_SYNC_TICK_MS, runDesktop } from "../src/desktop.js";
 import type { DesktopIo } from "../src/desktop-setup.js";
-import { REVOKE_TIMEOUT_MS, SIGN_IN_AGAIN_TEXT, clearDeviceAuth, desktopSignIn, getValidDesktopToken, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
+import {
+  REVOKE_LOCK_WAIT_MS,
+  REVOKE_TIMEOUT_MS,
+  SIGN_IN_AGAIN_TEXT,
+  clearDeviceAuth,
+  desktopSignIn,
+  getValidDesktopToken,
+  loadDeviceAuth,
+  saveDeviceAuth,
+  type DeviceAuthRecord,
+} from "../src/device-auth.js";
 import {
   DEVICE_ROUTE_RECHECK_MS,
   DISCONNECT_HOLD_MS,
@@ -1164,7 +1174,7 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
 
   it("desktop disconnect is done, at its slowest, before the service would connect on the sign-in again", () => {
     // Its waits for the withdrawal, for a renewal in flight and for the revocation's answer, then its word to the service.
-    expect(DISCONNECT_WITHDRAW_WAIT_MS + DISCONNECT_LOCK_WAIT_MS + REVOKE_TIMEOUT_MS + 1_500).toBeLessThan(DISCONNECT_HOLD_MS);
+    expect(DISCONNECT_WITHDRAW_WAIT_MS + REVOKE_LOCK_WAIT_MS + REVOKE_TIMEOUT_MS + 1_500).toBeLessThan(DISCONNECT_HOLD_MS);
   });
 
   it("desktop disconnect works with no service running", async () => {
