@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DISCONNECT_LOCK_WAIT_MS, DISCONNECT_WITHDRAW_WAIT_MS, SHELL_SYNC_TICK_MS, runDesktop } from "../src/desktop.js";
 import type { DesktopIo } from "../src/desktop-setup.js";
-import { REVOKE_TIMEOUT_MS, SIGN_IN_AGAIN_TEXT, clearDeviceAuth, desktopSignIn, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
+import { REVOKE_TIMEOUT_MS, SIGN_IN_AGAIN_TEXT, clearDeviceAuth, desktopSignIn, getValidDesktopToken, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
 import {
   DEVICE_ROUTE_RECHECK_MS,
   DISCONNECT_HOLD_MS,
@@ -1234,6 +1234,40 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     await tick(daemon);
     expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
     // Cloud is asked afresh before the sessions go out again.
+    expect(calls(fake)).toEqual([`GET ${WIDGETS} 200`, READ, DEVICE_PUSH]);
+  });
+
+  /** A service asked to withdraw presence on a sign-in whose record has no local id yet, which is then given one. */
+  async function givenItsIdWhileBeingDisconnected() {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    olderSignIn(fake);
+    const started = await startDaemon({ presencePrivate: undefined });
+    await started.rpc("disconnect", { withdraw: true });
+    // Before the command revokes the sign-in, another reader of the token gives the record its id.
+    await getValidDesktopToken(env);
+    expect(loadDeviceAuth(env)?.signInId).toBeTruthy();
+    return { fake, ...started };
+  }
+
+  it("stays off a sign-in that desktop disconnect is about to remove when the sign-in is given its local id meanwhile", async () => {
+    const { fake, daemon, rpc } = await givenItsIdWhileBeingDisconnected();
+    await tick(daemon);
+    expect(await report(rpc, "working")).toMatchObject({ ok: false, error: { code: "not_connected" } });
+    expect(calls(fake)).toEqual([]);
+    expect((await summary(rpc)).state).toBe("signed_out");
+
+    // It is the same sign-in and the same wait, which ends when the command says it is done.
+    await rpc("disconnect");
+    await tick(daemon);
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([`GET ${WIDGETS} 200`, READ, DEVICE_PUSH]);
+  });
+
+  it("connects on another member's sign-in stored after one with no local id was to be removed", async () => {
+    const { fake, daemon, rpc } = await givenItsIdWhileBeingDisconnected();
+    saveDeviceAuth(anotherMember(fake), env);
+    await tick(daemon);
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
     expect(calls(fake)).toEqual([`GET ${WIDGETS} 200`, READ, DEVICE_PUSH]);
   });
 

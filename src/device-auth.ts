@@ -416,6 +416,9 @@ function identified(env: NodeJS.ProcessEnv): DeviceAuthRecord | undefined {
   return updated;
 }
 
+/** Where the local id is in a sign-in's key (`desktopSignInKey`). */
+const SIGN_IN_ID_AT = 4;
+
 /**
  * What tells one sign-in from another. A browser sign-in: the server, the
  * organization, the account and the sign-in's local id (`signInId`), which a
@@ -442,6 +445,18 @@ export function desktopSignInKey(signIn: {
     signIn.authMode === "device_grant" ? (signIn.signInId ?? "") : "",
     byCredential && signIn.credential ? crypto.createHash("sha256").update(signIn.credential).digest("hex") : "",
   ]);
+}
+
+/**
+ * Whether the sign-in with the key `now` is the one that had the key `then`:
+ * the same key, or a sign-in that had no local id then and has been given
+ * one since.
+ */
+export function sameSignIn(then: string, now: string): boolean {
+  if (then === now) return true;
+  const parts = JSON.parse(now) as string[];
+  parts[SIGN_IN_ID_AT] = "";
+  return then === JSON.stringify(parts);
 }
 
 /** The stored sign-in's status and its key (`desktopSignInKey`), from one

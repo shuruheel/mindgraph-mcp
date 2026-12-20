@@ -13,6 +13,7 @@ import {
   desktopSignInRequired,
   getValidDesktopToken,
   loadDeviceAuth,
+  sameSignIn,
   type DesktopConnectionStatus,
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
@@ -2032,11 +2033,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
    * Whether `desktop disconnect` is removing the sign-in with this key. The
    * service then does not connect on it again, so nothing goes out on it,
    * until the command says it is done, another sign-in is the stored one, or
-   * `DISCONNECT_HOLD_MS` has passed without the command finishing.
+   * `DISCONNECT_HOLD_MS` has passed without the command finishing. A sign-in
+   * that is given its local id meanwhile is still the one being removed.
    */
   function leavingNow(key: string | undefined): boolean {
     if (!leaving) return false;
-    if (key === leaving.signIn && monotonic() < leaving.until) return true;
+    if (key !== undefined && sameSignIn(leaving.signIn, key) && monotonic() < leaving.until) return true;
     leaving = undefined;
     return false;
   }
