@@ -10,12 +10,14 @@ import {
   DEVICE_ROUTE_RECHECK_MS,
   MANAGEMENT_DENIED_MESSAGE,
   PRESENCE_CHECKING_TEXT,
+  PRESENCE_CONTRADICTED_TEXT,
   PRESENCE_HELD_TEXT,
   PRESENCE_LEASE_RENEW_MS,
   PRESENCE_PUBLISHED_TEXT,
   PRESENCE_SERVICE_STOPPED_TEXT,
   PRESENCE_UNSTATED_TEXT,
   PRESENCE_VISIBILITY_RECHECK_MS,
+  PRESENCE_WITHDRAW_ATTEMPTS,
   QUOTA_PAUSE_MS,
   SESSION_CONTROLS_UNAVAILABLE_TEXT,
   SHELL_MIN_POLL_MS,
@@ -541,6 +543,7 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
   const READ = `GET ${MEMBER_PRESENCE} 200`;
   const DEVICE_PUSH = `PUT ${DEVICE_PRESENCE} 200`;
   const HELD = "held until MindGraph Cloud keeps it private";
+  const CONTRADICTED = "without saying that it keeps it private";
   const ASKED_LATER = "it is asked again later";
   const MEMBER_READ: FakeReply = {
     status: 200,
@@ -729,7 +732,7 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(calls(fake)).toEqual([]);
   });
 
-  it("a Cloud that stops saying member on a push gets an empty list in place of what it held, and nothing more for an hour", async () => {
+  it("a Cloud that stops saying member on a push gets an empty list in place of what it held, and nothing more on that sign-in", async () => {
     const { fake, rpc, advance, lines } = await asking({ presenceVisibility: "member" });
     expect((await publish(rpc, "working")).cloudSynced).toBe(true);
     expect(await listedByCloud(fake)).toHaveLength(1);
@@ -738,19 +741,224 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     fake.clearRequests();
     const res = await publish(rpc, "idle");
     expect(res.cloudSynced).toBe(false);
-    expect(res.cloudError).toContain(HELD);
+    expect(res.cloudError).toContain(CONTRADICTED);
     expect(calls(fake)).toEqual([DEVICE_PUSH, DEVICE_PUSH]);
     expect(await listedByCloud(fake)).toEqual([]);
-    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "not_private" });
+    expect((await summary(rpc)).presence).toEqual({ state: "held", reason: "contradicted", confirmedAt: null });
 
     fake.clearRequests();
-    advance(PRESENCE_VISIBILITY_RECHECK_MS - 1_000);
-    expect((await publish(rpc, "working")).cloudSynced).toBe(false);
+    advance(PRESENCE_VISIBILITY_RECHECK_MS + 1);
+    expect((await publish(rpc, "working")).cloudError).toContain(CONTRADICTED);
     expect(calls(fake)).toEqual([]);
-    advance(2_000);
-    await publish(rpc, "idle");
-    expect(calls(fake)).toEqual([READ]);
     expect(lines.filter((line) => line.includes("presence visibility"))).toHaveLength(1);
+  });
+
+  it("holds presence on a sign-in whose Cloud says member when asked but not when it takes a push, and does not ask it again", async () => {
+    const { fake, daemon, rpc, advance, lines } = await asking({ presenceVisibility: "member" });
+    const pushed: number[] = [];
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      pushed.push((request.body as { sessions: unknown[] }).sessions.length);
+      return { status: 200, body: { accepted: 1 } };
+    });
+    const first = await publish(rpc);
+    expect(first.cloudSynced).toBe(false);
+    // The sessions, then the empty list that replaces them.
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
+    expect(pushed).toEqual([1, 0]);
+
+    // Its read still says member, so asking again would send the sessions again: it is not asked.
+    fake.clearRequests();
+    for (const wait of [PRESENCE_VISIBILITY_RECHECK_MS + 1, 24 * PRESENCE_VISIBILITY_RECHECK_MS]) {
+      advance(wait);
+      expect((await publish(rpc, "idle")).cloudSynced).toBe(false);
+      expect((await publish(rpc, "working")).cloudSynced).toBe(false);
+    }
+    expect(calls(fake)).toEqual([]);
+    expect(pushed).toEqual([1, 0]);
+    expect(lines.filter((line) => line.includes("presence visibility"))).toHaveLength(1);
+    expect(first.cloudError).toContain(CONTRADICTED);
+    expect((await summary(rpc)).presence).toEqual({ state: "held", reason: "contradicted", confirmedAt: null });
+    expect(await desktop("status")).toContain(PRESENCE_CONTRADICTED_TEXT);
+    expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "held", presenceReason: "contradicted" });
+
+    // Another sign-in is asked for itself, and coming back to the held one changes nothing for it.
+    const held = loadDeviceAuth(env)!;
+    fake.deactivateGrant();
+    saveDeviceAuth(fake.issueDeviceSession(), env);
+    await publish(rpc);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
+    saveDeviceAuth(held, env);
+    fake.clearRequests();
+    expect((await publish(rpc, "idle")).cloudError).toContain(CONTRADICTED);
+    expect(calls(fake)).toEqual([]);
+
+    // A restarted service asks again.
+    await daemon.stop();
+    const restarted = await startDaemon({ presencePrivate: undefined });
+    await publish(restarted.rpc);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
+  });
+
+  it("sends the empty list only on the sign-in that got the sessions, and nothing when that sign-in is gone", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    const asked = fake.issueDeviceSession();
+    const other = anotherMember(fake);
+    saveDeviceAuth(asked, env);
+    const { rpc } = await startDaemon({ presencePrivate: undefined });
+    const requests: string[] = [];
+    fake.route("GET", MEMBER_PRESENCE, (request) => {
+      requests.push(`GET as ${madeAs(request)}`);
+      return MEMBER_READ;
+    });
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      requests.push(`PUT ${count} as ${madeAs(request)}`);
+      if (madeAs(request) === other.accountId) return { status: 200, body: { accepted: count, presence_visibility: "member" } };
+      // The other member signs in while this push is answered, and the answer does not say member.
+      saveDeviceAuth(other, env);
+      return { status: 200, body: { accepted: count } };
+    });
+
+    expect((await publish(rpc)).cloudSynced).toBe(false);
+    expect(requests).toEqual([`GET as ${asked.accountId}`, `PUT 1 as ${asked.accountId}`]);
+
+    // The other member's presence was not replaced, and theirs is sent once Cloud has been asked as them.
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(requests.slice(2)).toEqual([`GET as ${other.accountId}`, `PUT 1 as ${other.accountId}`]);
+  });
+
+  it("a disconnect withdraws presence on the sign-in that got it, and sends nothing once another has replaced it", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    const asked = fake.issueDeviceSession();
+    const other = anotherMember(fake);
+    saveDeviceAuth(asked, env);
+    const { daemon, rpc } = await startDaemon({ presencePrivate: undefined });
+    const requests: string[] = [];
+    fake.route("GET", MEMBER_PRESENCE, (request) => {
+      requests.push(`GET as ${madeAs(request)}`);
+      return MEMBER_READ;
+    });
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      requests.push(`PUT ${count} as ${madeAs(request)}`);
+      return { status: 200, body: { accepted: count, presence_visibility: "member" } };
+    });
+    const me = asked.accountId;
+    const them = other.accountId;
+
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    await rpc("disconnect");
+    // The same sign-in connects again: the publish waits behind the withdrawal.
+    await daemon.syncNow();
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(requests).toEqual([`GET as ${me}`, `PUT 1 as ${me}`, `PUT 0 as ${me}`, `GET as ${me}`, `PUT 1 as ${me}`]);
+
+    // The other member signs in, and the disconnect comes before the service has looked at the file.
+    saveDeviceAuth(other, env);
+    await rpc("disconnect");
+    await daemon.syncNow();
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(requests.slice(5)).toEqual([`GET as ${them}`, `PUT 1 as ${them}`]);
+  });
+
+  it("tries a withdrawal that Cloud fails to take a few times, further apart, then leaves it to the lease", async () => {
+    const { fake, rpc, advance, lines } = await asking({ presenceVisibility: "member" });
+    const pushed: string[] = [];
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      pushed.push(count ? "sessions" : "empty");
+      // Cloud takes the sessions without saying member, then fails every empty list.
+      return count ? { status: 200, body: { accepted: count } } : { status: 503, body: { error: "unavailable" } };
+    });
+    await publish(rpc);
+    expect(pushed).toEqual(["sessions", "empty"]);
+
+    // The second try waits a minute and the third two more; a publish before then sends nothing.
+    advance(SHELL_MIN_POLL_MS - 1_000);
+    await publish(rpc, "idle");
+    expect(pushed).toHaveLength(2);
+    advance(1_000);
+    await publish(rpc);
+    expect(pushed).toHaveLength(3);
+    advance(2 * SHELL_MIN_POLL_MS - 1_000);
+    await publish(rpc, "idle");
+    expect(pushed).toHaveLength(3);
+    advance(1_000);
+    await publish(rpc);
+    expect(pushed).toEqual(["sessions", "empty", "empty", "empty"]);
+    expect(PRESENCE_WITHDRAW_ATTEMPTS).toBe(3);
+
+    for (let hour = 0; hour < 5; hour += 1) {
+      advance(60 * 60_000);
+      await publish(rpc, hour % 2 ? "working" : "idle");
+    }
+    expect(pushed).toHaveLength(4);
+    expect(lines.filter((line) => line.includes("presence withdrawal"))).toHaveLength(1);
+  });
+
+  it.each<[string, FakeReply, number]>([
+    ["takes it", { status: 200, body: { accepted: 0 } }, 2],
+    ["refuses it", CLOUD_RULES.rules.viewer_denied, 1],
+  ])("stops trying a withdrawal once Cloud %s", async (_name, later, tries) => {
+    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    const empties: number[] = [];
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      if (count) return { status: 200, body: { accepted: count } };
+      empties.push(empties.length);
+      // The first empty list meets a server error, unless Cloud refuses it outright.
+      return empties.length === 1 && tries > 1 ? { status: 503, body: { error: "unavailable" } } : later;
+    });
+    await publish(rpc);
+    for (let minute = 0; minute < 10; minute += 1) {
+      advance(SHELL_MIN_POLL_MS);
+      await publish(rpc, minute % 2 ? "working" : "idle");
+    }
+    expect(empties).toHaveLength(tries);
+  });
+
+  it("drops a withdrawal that waits to be tried again once the same sign-in has presence again", async () => {
+    const { fake, daemon, rpc, advance } = await asking({ presenceVisibility: "member" });
+    const pushed: number[] = [];
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      const count = (request.body as { sessions: unknown[] }).sessions.length;
+      pushed.push(count);
+      return count
+        ? { status: 200, body: { accepted: count, presence_visibility: "member" } }
+        : { status: 503, body: { error: "unavailable" } };
+    });
+    await publish(rpc);
+    await rpc("disconnect");
+    await daemon.syncNow();
+    await publish(rpc);
+    expect(pushed).toEqual([1, 0, 1]);
+
+    // Tried again now, the empty list would replace the sessions Cloud has just taken.
+    advance(SHELL_MIN_POLL_MS);
+    await publish(rpc);
+    expect(pushed).toEqual([1, 0, 1, 1]);
+  });
+
+  it("counts a push whose answer could not be read as a failed push, not as an answer that says nothing", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    const realFetch = globalThis.fetch;
+    let cut = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const response = await realFetch(input, init);
+      if (!cut || init?.method !== "PUT") return response;
+      cut = false;
+      // The status arrives, and the connection drops before the body does.
+      const body = new ReadableStream({ start: (controller) => controller.error(new TypeError("terminated")) });
+      return new Response(body, { status: response.status });
+    });
+    const first = await publish(rpc);
+    expect(first.cloudSynced).toBe(false);
+    expect(first.cloudError).not.toContain(CONTRADICTED);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "published" });
+
+    // The next publish sends the sessions again, and that answer is read.
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
   });
 
   it("makes neither the read nor the push while the sign-in needs renewing", async () => {
@@ -1018,6 +1226,8 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(presenceStatusText({ state: "published", reason: null, confirmedAt: null })).toBe(PRESENCE_PUBLISHED_TEXT);
     expect(PRESENCE_PUBLISHED_TEXT).toContain("visible to you (and to your organization's owners and admins)");
     expect(held("not_private")).toBe(PRESENCE_HELD_TEXT);
+    expect(held("contradicted")).toBe(PRESENCE_CONTRADICTED_TEXT);
+    expect(PRESENCE_CONTRADICTED_TEXT).toContain("until you sign in again or restart the service");
     expect(held("checking")).toBe(PRESENCE_CHECKING_TEXT);
     // Cloud is asked only with presence to send, so the line does not say it is being asked now.
     expect(PRESENCE_CHECKING_TEXT).toContain("held until MindGraph Cloud says whether it keeps presence private");
@@ -1084,7 +1294,7 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     fake.configure({ presenceVisibility: null });
     advance(PRESENCE_LEASE_RENEW_MS);
     await publish(rpc);
-    expect(await desktop("status")).toContain(PRESENCE_HELD_TEXT);
-    expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "held", presenceReason: "not_private" });
+    expect(await desktop("status")).toContain(PRESENCE_CONTRADICTED_TEXT);
+    expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "held", presenceReason: "contradicted" });
   });
 });
