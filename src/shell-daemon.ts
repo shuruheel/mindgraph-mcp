@@ -193,6 +193,7 @@ export interface ShellSyncStatus {
 export type ShellPresenceHoldReason =
   | "checking"
   | "not_private"
+  | "not_answered"
   | "contradicted"
   | "answer_unreadable"
   | "needs_sign_in"
@@ -206,6 +207,8 @@ export interface ShellPresenceStatus {
   reason: ShellPresenceHoldReason | null;
   /** When Cloud last said presence is visible to its member (ISO), else null. */
   confirmedAt: string | null;
+  /** With `not_answered`: the HTTP status Cloud answered the question with. */
+  httpStatus?: number;
 }
 
 export interface ShellSummaryResponse {
@@ -1425,6 +1428,8 @@ async function defaultRefreshTokenAhead(env: NodeJS.ProcessEnv, now: () => numbe
   return true;
 }
 
+/** Cloud is asked only with presence to send, so an hour's hold does not end by itself. */
+const PRESENCE_ASKED_AGAIN_TEXT = "Cloud is asked again after an hour, when there is presence to send";
 /** What `desktop doctor` and `desktop status` say while presence is held. */
 export const PRESENCE_HELD_TEXT = "Session presence: held until MindGraph Cloud keeps it private";
 export const PRESENCE_PUBLISHED_TEXT =
@@ -1438,7 +1443,12 @@ export const PRESENCE_SERVICE_STOPPED_TEXT =
 export const PRESENCE_CONTRADICTED_TEXT =
   "Session presence: held, because MindGraph Cloud took it without saying that it keeps it private, after saying so when asked; it stays held until the service is restarted with systemctl --user restart mindgraph-shell.service";
 export const PRESENCE_ANSWER_UNREADABLE_TEXT =
-  "Session presence: held for an hour, because MindGraph Cloud's answers when it took presence could not be read; Cloud is asked again after that";
+  `Session presence: held, because MindGraph Cloud's answers when it took presence could not be read; ${PRESENCE_ASKED_AGAIN_TEXT}`;
+/** Cloud answered the question with a refusal, which says nothing about who can read presence. */
+function presenceNotAnsweredText(httpStatus?: number): string {
+  const status = httpStatus === undefined ? "" : ` (HTTP ${httpStatus})`;
+  return `Session presence: held, because MindGraph Cloud did not answer whether it keeps presence private${status}; ${PRESENCE_ASKED_AGAIN_TEXT}`;
+}
 /** For a running service that answers without saying, as one from before an upgrade does. */
 export const PRESENCE_UNSTATED_TEXT =
   "Session presence: unknown, because the running MindGraph shell service did not say; if MindGraph was just upgraded, restart it with systemctl --user restart mindgraph-shell.service";
@@ -1449,6 +1459,8 @@ export function presenceStatusText(status: ShellPresenceStatus): string {
   switch (status.reason) {
     case "not_private":
       return PRESENCE_HELD_TEXT;
+    case "not_answered":
+      return presenceNotAnsweredText(status.httpStatus);
     case "contradicted":
       return PRESENCE_CONTRADICTED_TEXT;
     case "answer_unreadable":
@@ -1477,6 +1489,8 @@ type PresenceVisibility =
   | { state: "unknown" }
   | { state: "member"; confirmedAt: number; connection: string }
   | { state: "not_member"; why: Exclude<PresenceVisibilityAnswer, "member">; recheckAt: number }
+  // Cloud answered the question with a refusal (`status`), which is no answer.
+  | { state: "not_answered"; status: number; recheckAt: number }
   // Cloud's answers to pushes could not be read `PRESENCE_UNREADABLE_LIMIT` times in a row.
   | { state: "answer_unreadable"; recheckAt: number }
   | { state: "unreadable"; recheckAt: number };
@@ -1488,8 +1502,7 @@ const PRESENCE_NOT_PRIVATE_HOLD =
   "Session presence was not sent: it is held until MindGraph Cloud keeps it private to you.";
 const PRESENCE_CONTRADICTED_HOLD =
   "Session presence was not sent: MindGraph Cloud took it without saying that it keeps it private to you, after saying so when asked. It is held until the MindGraph shell service restarts.";
-const PRESENCE_ANSWER_UNREADABLE_HOLD =
-  "Session presence was not sent: MindGraph Cloud's answers when it took presence could not be read. It is held for an hour, then Cloud is asked again.";
+const PRESENCE_ANSWER_UNREADABLE_HOLD = `Session presence was not sent: MindGraph Cloud's answers when it took presence could not be read. ${PRESENCE_ASKED_AGAIN_TEXT}.`;
 
 const PRESENCE_NOT_MEMBER_DETAIL: Record<Exclude<PresenceVisibilityAnswer, "member">, string> = {
   absent: "its answer names no presence visibility",
@@ -1780,12 +1793,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   }
 
   /** Whether Cloud said, on this connection, that presence is visible to its member only. */
-  function presenceVisibleNow(): "member" | "not_member" | "contradicted" | "answer_unreadable" | "checking" {
+  function presenceVisibleNow(): "member" | "not_member" | "not_answered" | "contradicted" | "answer_unreadable" | "checking" {
     if (opts.presencePrivate) return opts.presencePrivate() ? "member" : "not_member";
     if (connectionKey !== undefined && presenceContradicted.has(connectionKey)) return "contradicted";
     // What one connection's Cloud said does not carry over to another.
     if (visibility.state === "member") return visibility.connection === connectionKey ? "member" : "checking";
-    return visibility.state === "not_member" || visibility.state === "answer_unreadable" ? visibility.state : "checking";
+    return visibility.state === "unknown" || visibility.state === "unreadable" ? "checking" : visibility.state;
   }
 
   /** Stop sending presence to a Cloud that did not say it is visible to its member only. */
@@ -1793,7 +1806,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     visibility = { state: "not_member", why, recheckAt: t + PRESENCE_VISIBILITY_RECHECK_MS };
     note(
       "presence visibility",
-      `MindGraph Cloud did not say that session presence is visible to you and your organization's owners and admins only (${PRESENCE_NOT_MEMBER_DETAIL[why]}); it is held and asked again in an hour.`,
+      `MindGraph Cloud did not say that session presence is visible to you and your organization's owners and admins only (${PRESENCE_NOT_MEMBER_DETAIL[why]}); it is held, and ${PRESENCE_ASKED_AGAIN_TEXT}.`,
     );
   }
 
@@ -1814,7 +1827,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
    * sessions and did not say who can read them: after
    * `PRESENCE_UNREADABLE_LIMIT` in a row, replace what it may hold with an
    * empty list and hold the sign-in for an hour, after which Cloud is asked
-   * again. An answer that can be read starts the count again.
+   * again once there is presence to send. An answer that can be read starts
+   * the count again.
    */
   async function unreadableAnswer(signIn: string, t: number): Promise<void> {
     const inARow = (unreadableAnswers.get(signIn) ?? 0) + 1;
@@ -1826,7 +1840,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     }
     note(
       "presence visibility",
-      `MindGraph Cloud's answer to session presence could not be read ${PRESENCE_UNREADABLE_LIMIT} times in a row, so it did not say who can read it; presence is withdrawn, held, and asked about again in an hour.`,
+      `MindGraph Cloud's answer to session presence could not be read ${PRESENCE_UNREADABLE_LIMIT} times in a row, so it did not say who can read it; presence is withdrawn and held, and ${PRESENCE_ASKED_AGAIN_TEXT}.`,
     );
     await withdrawPresence(signIn);
   }
@@ -1868,10 +1882,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         presenceRetry.failures += 1;
         presenceRetry.retryAt = t + shellBackoffMs(presenceRetry.failures);
       }
-      // A refusal that is no server failure will not change by the minute:
-      // it is an answer that names no visibility.
+      // A refusal that is no server failure will not change by the minute.
+      // It is no answer either: it says nothing about who can read presence.
       if (error instanceof ShellHttpError && (kind === "http" || kind === "denied")) {
-        holdForVisibility("absent", t);
+        visibility = { state: "not_answered", status: error.status, recheckAt: t + PRESENCE_VISIBILITY_RECHECK_MS };
+        note(
+          "presence visibility",
+          `MindGraph Cloud did not answer whether session presence is visible to you and your organization's owners and admins only (HTTP ${error.status}); presence is held, and ${PRESENCE_ASKED_AGAIN_TEXT}.`,
+        );
         return;
       }
       visibility = { state: "unreadable", recheckAt: Math.max(presenceRetry.retryAt, t + SHELL_MIN_POLL_MS) };
@@ -1898,6 +1916,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     // other members cannot read it.
     const visible = presenceVisibleNow();
     if (visible === "not_member") return PRESENCE_NOT_PRIVATE_HOLD;
+    if (visible === "not_answered" && visibility.state === "not_answered") {
+      return `Session presence was not sent: MindGraph Cloud did not answer whether it keeps presence private to you (HTTP ${visibility.status}). ${PRESENCE_ASKED_AGAIN_TEXT}.`;
+    }
     if (visible === "contradicted") return PRESENCE_CONTRADICTED_HOLD;
     if (visible === "answer_unreadable") return PRESENCE_ANSWER_UNREADABLE_HOLD;
     if (presenceRefusedUntil > t) {
@@ -1919,6 +1940,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (blocked) return held(blocked);
     const visible = presenceVisibleNow();
     if (visible === "not_member") return held("not_private");
+    if (visible === "not_answered" && visibility.state === "not_answered") {
+      return { ...held("not_answered"), httpStatus: visibility.status };
+    }
     if (visible === "contradicted" || visible === "answer_unreadable") return held(visible);
     if (presenceRefusedUntil > t) return held("refused");
     if (visible === "checking") return held("checking");

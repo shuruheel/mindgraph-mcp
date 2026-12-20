@@ -565,6 +565,7 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
   const CONTRADICTED = "without saying that it keeps it private";
   const UNREADABLE = "could not be read";
   const ASKED_LATER = "it is asked again later";
+  const ASKED_AFTER_AN_HOUR = "Cloud is asked again after an hour, when there is presence to send";
   const MEMBER_READ: FakeReply = {
     status: 200,
     body: { updated_at: null, sessions: [], presence_visibility: "member", scope: "member" },
@@ -658,7 +659,8 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
   });
 
   it("a Cloud that does not say so gets one read and no presence, and is asked again an hour later", async () => {
-    const { fake, rpc, advance, lines } = await asking();
+    const started = await asking();
+    const { fake, rpc, advance, lines } = started;
     expect((await summary(rpc)).presence).toEqual({ state: "held", reason: "checking", confirmedAt: null });
 
     const first = await publish(rpc);
@@ -670,10 +672,14 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     advance(PRESENCE_VISIBILITY_RECHECK_MS - 1_000);
     expect((await publish(rpc, "idle")).cloudSynced).toBe(false);
     expect(calls(fake)).toEqual([READ]);
+    // The hour being over asks nothing by itself: the next report with presence to send does.
     advance(2_000);
+    await ticks(started, 4 * SHELL_SYNC_TICK_MS);
+    expect(calls(fake)).toEqual([READ]);
     expect((await publish(rpc)).cloudSynced).toBe(false);
     expect(calls(fake)).toEqual([READ, READ]);
     expect(lines.filter((line) => line.includes("presence visibility"))).toHaveLength(1);
+    expect(lines.find((line) => line.includes("presence visibility"))).toContain(`it is held, and ${ASKED_AFTER_AN_HOUR}`);
 
     // Cloud starts saying so: the next hourly read finds it, and presence goes out.
     fake.configure({ presenceVisibility: "member" });
@@ -741,11 +747,27 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     ["409", { status: 409, body: { error: "conflict" } }],
     ["a 429 that is not the monthly limit", { status: 429, body: { error: "slow down" } }],
   ])("a server that answers the read with %s gets no presence, and is asked again an hour later, not every minute", async (_name, refusal) => {
-    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    const { fake, rpc, advance, lines } = await asking({ presenceVisibility: "member" });
     let answer = refusal;
     fake.route("GET", MEMBER_PRESENCE, () => answer);
-    expect((await publish(rpc)).cloudError).toContain(HELD);
-    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "not_private" });
+    // A refusal is no answer: it is reported as one, with its status, and not as a Cloud that does not keep presence private.
+    const NOT_ANSWERED = "did not answer whether it keeps presence private";
+    const refused = (await publish(rpc)).cloudError;
+    expect(refused).toContain(`${NOT_ANSWERED} to you (HTTP ${refusal.status})`);
+    expect(refused).toContain(ASKED_AFTER_AN_HOUR);
+    expect(refused).not.toContain(HELD);
+    expect((await summary(rpc)).presence).toEqual({ state: "held", reason: "not_answered", confirmedAt: null, httpStatus: refusal.status });
+    const line = `Session presence: held, because MindGraph Cloud ${NOT_ANSWERED} (HTTP ${refusal.status}); ${ASKED_AFTER_AN_HOUR}`;
+    expect(await desktop("status")).toContain(line);
+    expect(await desktop("doctor")).toContain(line);
+    for (const command of ["status", "doctor"]) {
+      expect(JSON.parse((await desktop(command, "--json"))[0])).toMatchObject({ presence: "held", presenceReason: "not_answered" });
+    }
+    const logged = lines.filter((entry) => entry.includes("presence visibility"));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain(`did not answer whether session presence is visible to you and your organization's owners and admins only (HTTP ${refusal.status})`);
+    expect(logged[0]).toContain(`presence is held, and ${ASKED_AFTER_AN_HOUR}`);
+    expect(logged[0]).not.toContain("names no presence visibility");
     for (let minute = 0; minute < 59; minute += 1) {
       advance(SHELL_MIN_POLL_MS);
       await publish(rpc, minute % 2 ? "working" : "idle");
@@ -1337,11 +1359,15 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(await desktop("status")).toContain(PRESENCE_ANSWER_UNREADABLE_TEXT);
     expect(JSON.parse((await desktop("doctor", "--json"))[0])).toMatchObject({ presence: "held", presenceReason: "answer_unreadable" });
     expect(lines.filter((line) => line.includes("could not be read 3 times in a row"))).toHaveLength(1);
+    // What is said of the hour is what happens: Cloud is asked again only with presence to send.
+    expect(lines.find((line) => line.includes("could not be read 3 times in a row"))).toContain(ASKED_AFTER_AN_HOUR);
 
     // Held for the hour: nothing is sent and nothing is asked.
     fake.clearRequests();
     advance(PRESENCE_VISIBILITY_RECHECK_MS - 5 * SHELL_MIN_POLL_MS);
-    expect((await publish(rpc, "idle")).cloudError).toContain(UNREADABLE);
+    const heldFor = (await publish(rpc, "idle")).cloudError;
+    expect(heldFor).toContain(UNREADABLE);
+    expect(heldFor).toContain(ASKED_AFTER_AN_HOUR);
     await ticks(started, 4 * SHELL_MIN_POLL_MS);
     expect(calls(fake)).toEqual([]);
 
@@ -2056,6 +2082,11 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(held("contradicted")).toBe(PRESENCE_CONTRADICTED_TEXT);
     expect(held("answer_unreadable")).toBe(PRESENCE_ANSWER_UNREADABLE_TEXT);
     expect(PRESENCE_ANSWER_UNREADABLE_TEXT).toContain("could not be read");
+    // After the hour Cloud is asked only once there is presence to send, and the lines say so.
+    expect(PRESENCE_ANSWER_UNREADABLE_TEXT).toContain(ASKED_AFTER_AN_HOUR);
+    expect(PRESENCE_ANSWER_UNREADABLE_TEXT).not.toContain("for an hour");
+    expect(held("not_answered")).toBe(`Session presence: held, because MindGraph Cloud did not answer whether it keeps presence private; ${ASKED_AFTER_AN_HOUR}`);
+    expect(presenceStatusText({ state: "held", reason: "not_answered", confirmedAt: null, httpStatus: 403 })).toContain("keeps presence private (HTTP 403); Cloud is asked again");
     // It names the one thing that always lifts the hold.
     expect(PRESENCE_CONTRADICTED_TEXT).toContain("until the service is restarted with systemctl --user restart mindgraph-shell.service");
     expect(PRESENCE_CONTRADICTED_TEXT).not.toMatch(/sign in/i);
