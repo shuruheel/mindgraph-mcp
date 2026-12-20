@@ -23,6 +23,7 @@ import {
   QUOTA_PAUSE_MS,
   SESSION_CONTROLS_UNAVAILABLE_TEXT,
   SHELL_MIN_POLL_MS,
+  TOKEN_REFRESH_AHEAD_MS,
   createShellDaemon,
   isManagementDenied,
   isQuotaExceeded,
@@ -1457,22 +1458,66 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     }
   });
 
-  it("asks a sign-in whose record names no grant again once its access token changes", async () => {
+  /** A browser sign-in whose stored record names no grant, as an older sign-in's does. */
+  function withoutGrant(fake: CloudRulesFake): DeviceAuthRecord {
+    const { grantId: _grantId, ...record } = fake.issueDeviceSession();
+    return record;
+  }
+
+  /** Let the stored access token come due and have the service renew it, as it does every hour. */
+  async function renewToken({ daemon, advance, now }: Started): Promise<void> {
+    const before = loadDeviceAuth(env)!;
+    advance(before.expiresAt - now() - TOKEN_REFRESH_AHEAD_MS + 1_000);
+    expect(await daemon.refreshTokenIfDue()).toBe(true);
+    const after = loadDeviceAuth(env)!;
+    expect(after.accessToken).not.toBe(before.accessToken);
+    expect(after.grantId).toBe(before.grantId);
+  }
+
+  it("keeps what Cloud said to a sign-in whose record names no grant when its access token is renewed", async () => {
     const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
-    const unnamed = (): DeviceAuthRecord => {
-      const { grantId: _grantId, ...record } = fake.issueDeviceSession();
-      return record;
-    };
-    saveDeviceAuth(unnamed(), env);
-    const { rpc } = await startDaemon({ presencePrivate: undefined });
-    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
-    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    saveDeviceAuth(withoutGrant(fake), env);
+    const started = await startDaemon({ presencePrivate: undefined });
+    expect((await publish(started.rpc, "working")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+
+    await renewToken(started);
+    fake.clearRequests();
+    expect((await publish(started.rpc, "idle")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([DEVICE_PUSH]);
+  });
+
+  it("keeps a sign-in whose record names no grant held when its access token is renewed after its Cloud contradicted itself", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    saveDeviceAuth(withoutGrant(fake), env);
+    const started = await startDaemon({ presencePrivate: undefined });
+    fake.route("PUT", DEVICE_PRESENCE, () => ({ status: 200, body: { accepted: 1 } }));
+    expect((await publish(started.rpc)).cloudError).toContain(CONTRADICTED);
     expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
 
-    saveDeviceAuth(unnamed(), env);
+    // Renewed twice: nothing is asked and nothing is sent, however often the token changes.
+    for (const state of ["idle", "working"]) {
+      await renewToken(started);
+      fake.clearRequests();
+      expect((await publish(started.rpc, state)).cloudError).toContain(CONTRADICTED);
+      await ticks(started, PRESENCE_LEASE_RENEW_MS);
+      expect(calls(fake)).toEqual([]);
+    }
+    expect((await summary(started.rpc)).presence).toMatchObject({ state: "held", reason: "contradicted" });
+    expect(started.lines.filter((line) => line.includes("presence visibility"))).toHaveLength(1);
+  });
+
+  it("keeps the monthly-limit pause of a sign-in whose record names no grant when its access token is renewed", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member", quota: { plan: "free", limit: 0, used: 0 } });
+    saveDeviceAuth(withoutGrant(fake), env);
+    const started = await startDaemon({ presencePrivate: undefined });
+    expect((await publish(started.rpc)).cloudError).toContain("background sync pauses for an hour");
+
+    await renewToken(started);
     fake.clearRequests();
-    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
-    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+    expect((await publish(started.rpc, "idle")).cloudSynced).toBe(false);
+    expect(calls(fake)).toEqual([]);
+    expect((await summary(started.rpc)).presence).toMatchObject({ state: "held", reason: "limit_reached" });
   });
 
   it("sends nothing when MindGraph is disconnected while Cloud is being asked", async () => {
@@ -1498,7 +1543,9 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(PRESENCE_PUBLISHED_TEXT).toContain("visible to you (and to your organization's owners and admins)");
     expect(held("not_private")).toBe(PRESENCE_HELD_TEXT);
     expect(held("contradicted")).toBe(PRESENCE_CONTRADICTED_TEXT);
-    expect(PRESENCE_CONTRADICTED_TEXT).toContain("until you sign in again or restart the service");
+    // It names the one thing that always lifts the hold.
+    expect(PRESENCE_CONTRADICTED_TEXT).toContain("until the service is restarted with systemctl --user restart mindgraph-shell.service");
+    expect(PRESENCE_CONTRADICTED_TEXT).not.toMatch(/sign in/i);
     expect(held("checking")).toBe(PRESENCE_CHECKING_TEXT);
     // Cloud is asked only with presence to send, so the line does not say it is being asked now.
     expect(PRESENCE_CHECKING_TEXT).toContain("held until MindGraph Cloud says whether it keeps presence private");

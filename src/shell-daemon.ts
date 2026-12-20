@@ -1395,7 +1395,7 @@ export const PRESENCE_SERVICE_STOPPED_TEXT =
   "Session presence: not sent, because the MindGraph shell service is not running";
 /** Cloud is not asked again on this sign-in: its read would say the same, and the sessions would go out again. */
 export const PRESENCE_CONTRADICTED_TEXT =
-  "Session presence: held, because MindGraph Cloud took it without saying that it keeps it private, after saying so when asked; it stays held until you sign in again or restart the service with systemctl --user restart mindgraph-shell.service";
+  "Session presence: held, because MindGraph Cloud took it without saying that it keeps it private, after saying so when asked; it stays held until the service is restarted with systemctl --user restart mindgraph-shell.service";
 /** For a running service that answers without saying, as one from before an upgrade does. */
 export const PRESENCE_UNSTATED_TEXT =
   "Session presence: unknown, because the running MindGraph shell service did not say; if MindGraph was just upgraded, restart it with systemctl --user restart mindgraph-shell.service";
@@ -1425,8 +1425,8 @@ export function presenceStatusText(status: ShellPresenceStatus): string {
  * What the daemon knows, on this connection, about who can read presence on
  * Cloud. Presence carries each session's repository, goal, branch and next
  * steps, so it is sent only while this is `member`, and only on the
- * connection that was asked. Kept in memory only: a restart or a new sign-in
- * asks again.
+ * connection that was asked. Kept in memory only: a restart or another
+ * sign-in asks again.
  */
 type PresenceVisibility =
   | { state: "unknown" }
@@ -1440,7 +1440,7 @@ type Mark = { at: number; steadyAt: number };
 const PRESENCE_NOT_PRIVATE_HOLD =
   "Session presence was not sent: it is held until MindGraph Cloud keeps it private to you.";
 const PRESENCE_CONTRADICTED_HOLD =
-  "Session presence was not sent: MindGraph Cloud took it without saying that it keeps it private to you, after saying so when asked. It is held until you sign in again or the MindGraph shell service restarts.";
+  "Session presence was not sent: MindGraph Cloud took it without saying that it keeps it private to you, after saying so when asked. It is held until the MindGraph shell service restarts.";
 
 const PRESENCE_NOT_MEMBER_DETAIL: Record<Exclude<PresenceVisibilityAnswer, "member">, string> = {
   absent: "its answer names no presence visibility",

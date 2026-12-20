@@ -165,9 +165,12 @@ describe("Multi-process device auth store", () => {
     const first = desktopSignInKey({ ...apiKey, credential: "mg_legacy_key" });
     expect(first).not.toBe(desktopSignInKey({ ...apiKey, credential: "mg_other_key" }));
     expect(first).not.toContain("mg_legacy_key");
-    // A browser sign-in that names no grant is told apart by its token.
+    // A browser sign-in is never told apart by its token, which is renewed every hour:
+    // one whose record names no grant is told apart by its account alone.
     const { grantId: _grantId, ...unnamed } = grant;
-    expect(desktopSignInKey({ ...unnamed, credential: "atk_initial" })).not.toBe(desktopSignInKey({ ...unnamed, credential: "atk_next" }));
+    expect(desktopSignInKey({ ...unnamed, credential: "atk_initial" })).toBe(desktopSignInKey({ ...unnamed, credential: "atk_next" }));
+    expect(desktopSignInKey({ ...unnamed, credential: "atk_initial" })).toBe(desktopSignInKey(unnamed));
+    expect(desktopSignInKey({ ...unnamed, accountId: "usr_456" })).not.toBe(desktopSignInKey(unnamed));
 
     // The stored sign-in and the token a call goes out with give the same key.
     expect(desktopSignIn(env)).toEqual({ status: { connected: false, authMode: "none" }, key: undefined });

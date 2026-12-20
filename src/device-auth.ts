@@ -379,10 +379,11 @@ export function clearDeviceAuth(env: NodeJS.ProcessEnv = process.env): boolean {
 
 /**
  * What tells one sign-in from another: the server, the organization, the
- * account and the grant. An API key, and a browser sign-in whose record
- * names no grant, are told apart by a SHA-256 of the credential they send,
- * never by the credential itself. For comparing in memory: it belongs in no
- * log, answer or file.
+ * account and the grant. A browser sign-in whose record names no grant is
+ * told apart by its account alone, never by its access token: a renewed
+ * token is the same sign-in. An API key names no account, so it is told
+ * apart by a SHA-256 of the key, never by the key itself. For comparing in
+ * memory: it belongs in no log, answer or file.
  */
 export function desktopSignInKey(signIn: {
   authMode: DesktopConnectionStatus["authMode"];
@@ -393,7 +394,7 @@ export function desktopSignInKey(signIn: {
   /** The API key or access token the sign-in sends. */
   credential?: string;
 }): string {
-  const byCredential = signIn.authMode === "api_key" || !signIn.grantId;
+  const byCredential = signIn.authMode === "api_key";
   return JSON.stringify([
     signIn.authMode,
     normalizeBaseUrl(signIn.baseUrl ?? ""),
