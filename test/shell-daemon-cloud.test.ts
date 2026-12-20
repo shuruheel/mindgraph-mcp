@@ -769,6 +769,41 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(calls(fake)).toEqual([]);
   });
 
+  it("a read that times out sends nothing, and is tried again a minute later", async () => {
+    const { fake, rpc, advance } = await asking({ presenceVisibility: "member" });
+    // The service gives Cloud ten seconds to answer; here its answer takes longer than the read waits.
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const shortened = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => realTimeout(50));
+    let answer = (): void => {};
+    const late = new Promise<void>((resolve) => (answer = resolve));
+    let reads = 0;
+    fake.route("GET", MEMBER_PRESENCE, async () => {
+      reads += 1;
+      if (reads === 1) await late;
+      return MEMBER_READ;
+    });
+    const pushes = () => fake.count((r) => r.method === "PUT");
+
+    const first = await publish(rpc);
+    expect(shortened).toHaveBeenCalled();
+    expect(first.cloudSynced).toBe(false);
+    expect(first.cloudError).toContain(ASKED_LATER);
+    expect((await summary(rpc)).presence).toMatchObject({ state: "held", reason: "checking" });
+    // The answer that comes after the read gave up counts for nothing.
+    answer();
+    shortened.mockRestore();
+
+    advance(SHELL_MIN_POLL_MS - 1_000);
+    expect((await publish(rpc, "idle")).cloudError).toContain(ASKED_LATER);
+    expect(reads).toBe(1);
+    expect(pushes()).toBe(0);
+
+    advance(2_000);
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(reads).toBe(2);
+    expect(pushes()).toBe(1);
+  });
+
   it("a Cloud that stops saying member on a push gets an empty list in place of what it held, and nothing more on that sign-in", async () => {
     const { fake, rpc, advance, lines } = await asking({ presenceVisibility: "member" });
     expect((await publish(rpc, "working")).cloudSynced).toBe(true);
