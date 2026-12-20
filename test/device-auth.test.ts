@@ -7,6 +7,8 @@ import {
   SIGN_IN_AGAIN_TEXT,
   clearDeviceAuth,
   desktopConnectionStatus,
+  desktopSignIn,
+  desktopSignInKey,
   desktopSignInRequired,
   deviceAuthPath,
   getValidDesktopToken,
@@ -142,6 +144,43 @@ describe("Multi-process device auth store", () => {
       baseUrl: "http://127.0.0.1:18900",
       orgId: "org_legacy",
     });
+  });
+
+  it("tells sign-ins apart by server, organization, account and grant, and API keys by a hash that is not the key", async () => {
+    const grant = { authMode: "device_grant" as const, baseUrl: "http://127.0.0.1:18900", orgId: "org_demo", accountId: "usr_123", grantId: "grant_abc" };
+    const key = desktopSignInKey(grant);
+    // The same server however its URL is written; a named grant needs no credential to tell it apart.
+    expect(desktopSignInKey({ ...grant, baseUrl: "HTTP://127.0.0.1:18900/", credential: "atk_initial" })).toBe(key);
+    for (const other of [
+      { baseUrl: "http://127.0.0.1:18901" },
+      { orgId: "org_other" },
+      { accountId: "usr_456" },
+      { grantId: "grant_def" },
+      { authMode: "api_key" as const },
+    ]) {
+      expect(desktopSignInKey({ ...grant, ...other }), JSON.stringify(other)).not.toBe(key);
+    }
+
+    const apiKey = { authMode: "api_key" as const, baseUrl: "http://127.0.0.1:18900", orgId: "org_demo" };
+    const first = desktopSignInKey({ ...apiKey, credential: "mg_legacy_key" });
+    expect(first).not.toBe(desktopSignInKey({ ...apiKey, credential: "mg_other_key" }));
+    expect(first).not.toContain("mg_legacy_key");
+    // A browser sign-in that names no grant is told apart by its token.
+    const { grantId: _grantId, ...unnamed } = grant;
+    expect(desktopSignInKey({ ...unnamed, credential: "atk_initial" })).not.toBe(desktopSignInKey({ ...unnamed, credential: "atk_next" }));
+
+    // The stored sign-in and the token a call goes out with give the same key.
+    expect(desktopSignIn(env)).toEqual({ status: { connected: false, authMode: "none" }, key: undefined });
+    fs.writeFileSync(path.join(env.MINDGRAPH_HOME!, "hooks.json"), JSON.stringify({ ...apiKey, apiKey: "mg_legacy_key" }), { mode: 0o600 });
+    const withKey = await getValidDesktopToken(env);
+    expect(desktopSignIn(env).key).toBe(first);
+    expect(desktopSignInKey({ ...withKey!, credential: withKey!.token })).toBe(first);
+    expect(JSON.stringify(desktopConnectionStatus(env))).not.toContain("mg_legacy_key");
+
+    saveDeviceAuth(makeRecord(), env);
+    const withGrant = await getValidDesktopToken(env);
+    expect(desktopSignIn(env)).toEqual({ status: desktopConnectionStatus(env), key });
+    expect(desktopSignInKey({ ...withGrant!, credential: withGrant!.token })).toBe(key);
   });
 
   it("revokes remotely via RFC 7009 and clears locally, or clears locally when offline", async () => {

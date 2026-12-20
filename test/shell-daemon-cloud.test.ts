@@ -1,10 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runDesktop } from "../src/desktop.js";
 import type { DesktopIo } from "../src/desktop-setup.js";
-import { SIGN_IN_AGAIN_TEXT, saveDeviceAuth } from "../src/device-auth.js";
+import { SIGN_IN_AGAIN_TEXT, loadDeviceAuth, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
 import {
   DEVICE_ROUTE_RECHECK_MS,
   MANAGEMENT_DENIED_MESSAGE,
@@ -32,7 +33,7 @@ import {
   type ShellSummaryResponse,
 } from "../src/shell-daemon.js";
 import { BAR_REMEDIES, barSyncTime, saveShellCadence, type OmarchyBarStatus } from "../src/shell-widgets.js";
-import { CLOUD_RULES, CloudRulesFake, fillTemplate, type CloudRulesFakeOptions, type FakeReply } from "./support/cloud-rules-fake.js";
+import { CLOUD_RULES, CloudRulesFake, fillTemplate, type CloudRulesFakeOptions, type FakeReply, type FakeRequest } from "./support/cloud-rules-fake.js";
 import { tempDir } from "./fixtures/consent.js";
 
 // The shell daemon's default Cloud calls against the cloud-rules fake: the
@@ -566,6 +567,27 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     return ((await response.json()) as { sessions: unknown[] }).sessions;
   }
 
+  /** The account a request to the fake was made as. */
+  const madeAs = (request: FakeRequest): string =>
+    String(CloudRulesFake.claimsOf(String(request.headers.authorization).replace(/^Bearer /, "")).sub);
+
+  /** A sign-in of another member of the fake's organization, on the same server. */
+  function anotherMember(fake: CloudRulesFake): DeviceAuthRecord {
+    const sub = crypto.randomUUID();
+    const { refreshToken: _refreshToken, ...record } = fake.issueDeviceSession();
+    return { ...record, accountId: sub, grantId: crypto.randomUUID(), accessToken: fake.mintAccessToken({ sub }) };
+  }
+
+  /** Every file under the test's MindGraph home but the named one, as one text. */
+  function storedText(except: string): string {
+    const home = env.MINDGRAPH_HOME!;
+    return (fs.readdirSync(home, { recursive: true }) as string[])
+      .map((name) => path.join(home, name))
+      .filter((file) => path.basename(file) !== except && fs.statSync(file).isFile())
+      .map((file) => fs.readFileSync(file, "utf8"))
+      .join("\n");
+  }
+
   it("recognises only an answer that says member, and member scope when the answer is a read", () => {
     const read = { requireScope: true };
     expect(statesMemberPresence({ presence_visibility: "member", scope: "member" }, read)).toBe(true);
@@ -842,6 +864,7 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
         baseUrl: asked.baseUrl,
         orgId: asked.orgId,
         accountId: asked.accountId,
+        grantId: asked.grantId,
       }),
     });
     fake.route("GET", MEMBER_PRESENCE, () => {
@@ -854,6 +877,123 @@ describe("session presence goes only to a Cloud that keeps it visible to its mem
     expect(calls(fake)).toEqual([READ]);
     expect(res.cloudSynced).toBe(false);
     expect(res.cloudError).toContain("sign-in changed");
+  });
+
+  it("sends nothing as another member of the same organization on the same server who signed in just before the push, and asks again", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    const asked = fake.issueDeviceSession();
+    const other = anotherMember(fake);
+    expect(other).toMatchObject({ baseUrl: asked.baseUrl, orgId: asked.orgId });
+    saveDeviceAuth(asked, env);
+    // The service last saw the asked sign-in; the file changes once Cloud has answered.
+    let seen = asked;
+    let onRead = () => void saveDeviceAuth(other, env);
+    const { rpc } = await startDaemon({
+      presencePrivate: undefined,
+      getConnectionStatus: () => ({
+        connected: true,
+        authMode: "device_grant",
+        baseUrl: seen.baseUrl,
+        orgId: seen.orgId,
+        accountId: seen.accountId,
+        grantId: seen.grantId,
+      }),
+    });
+    const requests: string[] = [];
+    fake.route("GET", MEMBER_PRESENCE, (request) => {
+      requests.push(`GET as ${madeAs(request)}`);
+      onRead();
+      return MEMBER_READ;
+    });
+    fake.route("PUT", DEVICE_PRESENCE, (request) => {
+      requests.push(`PUT as ${madeAs(request)}`);
+      return { status: 200, body: { accepted: 1, presence_visibility: "member" } };
+    });
+
+    const res = await publish(rpc);
+    expect(requests).toEqual([`GET as ${asked.accountId}`]);
+    expect(res.cloudSynced).toBe(false);
+    expect(res.cloudError).toContain("sign-in changed");
+
+    // Once the service sees the new sign-in, Cloud is asked as that member before anything is sent.
+    seen = other;
+    onRead = () => {};
+    expect((await publish(rpc)).cloudSynced).toBe(true);
+    expect(requests).toEqual([`GET as ${asked.accountId}`, `GET as ${other.accountId}`, `PUT as ${other.accountId}`]);
+  });
+
+  it("asks again after a new sign-in of the same account, which is another grant", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    const before = loadDeviceAuth(env)!;
+
+    fake.deactivateGrant();
+    const again = fake.issueDeviceSession();
+    expect(again).toMatchObject({ baseUrl: before.baseUrl, orgId: before.orgId, accountId: before.accountId });
+    expect(again.grantId).not.toBe(before.grantId);
+    saveDeviceAuth(again, env);
+    fake.clearRequests();
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+  });
+
+  it("asks again after a sign-in to another organization on the same server", async () => {
+    const { fake, rpc } = await asking({ presenceVisibility: "member" });
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    const before = loadDeviceAuth(env)!;
+
+    const org = crypto.randomUUID();
+    saveDeviceAuth({ ...before, orgId: org, accessToken: fake.mintAccessToken({ org }) }, env);
+    fake.clearRequests();
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+  });
+
+  it("asks again when another API key of the same organization and server replaces the stored one, and keeps no trace of either key", async () => {
+    const keys = ["mg_live_fake_first_not_real", "mg_live_fake_second_not_real"];
+    const fake = await startFake({
+      allowlist: "device-sessions",
+      presenceVisibility: "member",
+      apiKeys: keys.map((key) => ({ key })),
+    });
+    const hooks = path.join(env.MINDGRAPH_HOME!, "hooks.json");
+    const store = (apiKey: string) =>
+      fs.writeFileSync(hooks, JSON.stringify({ baseUrl: fake.baseUrl, apiKey, orgId: fake.account.org }), { mode: 0o600 });
+    store(keys[0]);
+    const { rpc, lines } = await startDaemon({ presencePrivate: undefined });
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+
+    store(keys[1]);
+    fake.clearRequests();
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
+    expect(fake.requests.map((r) => r.credential)).toEqual(["apikey", "apikey"]);
+
+    // The keys are told apart by a hash held in memory: neither it nor a key is logged, answered or stored.
+    const said = [...lines, JSON.stringify(await summary(rpc)), storedText("hooks.json")].join("\n");
+    for (const key of keys) {
+      expect(said).not.toContain(key);
+      expect(said).not.toContain(crypto.createHash("sha256").update(key).digest("hex"));
+    }
+  });
+
+  it("asks a sign-in whose record names no grant again once its access token changes", async () => {
+    const fake = await startFake({ allowlist: "device-sessions", presenceVisibility: "member" });
+    const unnamed = (): DeviceAuthRecord => {
+      const { grantId: _grantId, ...record } = fake.issueDeviceSession();
+      return record;
+    };
+    saveDeviceAuth(unnamed(), env);
+    const { rpc } = await startDaemon({ presencePrivate: undefined });
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    expect((await publish(rpc, "idle")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH, DEVICE_PUSH]);
+
+    saveDeviceAuth(unnamed(), env);
+    fake.clearRequests();
+    expect((await publish(rpc, "working")).cloudSynced).toBe(true);
+    expect(calls(fake)).toEqual([READ, DEVICE_PUSH]);
   });
 
   it("sends nothing when MindGraph is disconnected while Cloud is being asked", async () => {

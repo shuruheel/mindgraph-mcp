@@ -8,10 +8,11 @@ import {
   DesktopSignInRequiredError,
   SIGN_IN_AGAIN_TEXT,
   desktopConnectionStatus,
+  desktopSignIn,
+  desktopSignInKey,
   desktopSignInRequired,
   getValidDesktopToken,
   loadDeviceAuth,
-  normalizeBaseUrl,
   type DesktopConnectionStatus,
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
@@ -129,11 +130,11 @@ export interface ShellPresenceAck {
   /** The answer's `presence_visibility`; null when it named none. */
   presenceVisibility: string | null;
 }
-/** `askedOn` is the connection Cloud was asked on about presence: session
- * records go to that server and organization, or are not sent. */
+/** `askedOn` is the key (`desktopSignInKey`) of the sign-in Cloud was asked
+ * on about presence: the push goes out on that sign-in, or is not sent. */
 export type ShellPresencePusher = (
   sessions: SessionPresenceRecord[],
-  askedOn?: DesktopConnectionStatus,
+  askedOn?: string,
 ) => Promise<ShellPresenceAck | void>;
 /** What Cloud answered when asked who can read session presence. */
 export type PresenceVisibilityAnswer = "member" | "absent" | "other_value" | "unsupported";
@@ -453,9 +454,9 @@ export interface ShellDaemonOptions {
    * only (tests). When given it is the whole answer: Cloud is not asked and
    * the answers to presence pushes are not checked. */
   presencePrivate?: () => boolean;
-  /** Asks Cloud who can read session presence (tests); see
-   * `defaultReadPresenceVisibility`. */
-  readPresenceVisibility?: () => Promise<PresenceVisibilityAnswer>;
+  /** Asks Cloud, on the sign-in with the key `askedOn`, who can read session
+   * presence (tests); see `defaultReadPresenceVisibility`. */
+  readPresenceVisibility?: (askedOn?: string) => Promise<PresenceVisibilityAnswer>;
   /** Re-checks one recognised repository for the hooks (tests); see
    * `refreshRecognitionsIfDue`. */
   refreshRecognition?: (root: string) => Promise<void>;
@@ -950,30 +951,37 @@ interface DeviceRouteMemory {
   note: (channel: string, message: string) => void;
 }
 
-async function defaultPushPresence(
-  env: NodeJS.ProcessEnv,
-  sessions: SessionPresenceRecord[],
-  device: LocalDeviceIdentity | undefined,
-  routes: DeviceRouteMemory,
-  askedOn?: DesktopConnectionStatus,
-): Promise<ShellPresenceAck> {
+type DesktopToken = NonNullable<Awaited<ReturnType<typeof getValidDesktopToken>>>;
+
+/**
+ * The token a presence call goes out with, when it belongs to the sign-in
+ * Cloud was asked on. The sign-in is read from disk again here and may have
+ * been replaced since, by another server, organization, account, grant or
+ * API key. What Cloud said about presence holds for the sign-in it said it
+ * to, so a call on any other is not made.
+ */
+async function presenceToken(env: NodeJS.ProcessEnv, askedOn: string | undefined): Promise<DesktopToken> {
   const auth = await getValidDesktopToken(env);
   if (!auth) {
     throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
   }
-  // The sign-in is read from disk again here, and may have been replaced
-  // since Cloud was asked: never send one server's presence to another.
-  if (
-    askedOn &&
-    (auth.authMode !== askedOn.authMode ||
-      normalizeBaseUrl(auth.baseUrl) !== normalizeBaseUrl(askedOn.baseUrl ?? "") ||
-      (auth.orgId ?? "") !== (askedOn.orgId ?? ""))
-  ) {
+  if (askedOn !== undefined && desktopSignInKey({ ...auth, credential: auth.token }) !== askedOn) {
     throw new ShellRpcStatusError(
       "not_connected",
       "MindGraph's sign-in changed during presence sync; nothing was sent.",
     );
   }
+  return auth;
+}
+
+async function defaultPushPresence(
+  env: NodeJS.ProcessEnv,
+  sessions: SessionPresenceRecord[],
+  device: LocalDeviceIdentity | undefined,
+  routes: DeviceRouteMemory,
+  askedOn?: string,
+): Promise<ShellPresenceAck> {
+  const auth = await presenceToken(env, askedOn);
   const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
   const headers: Record<string, string> = {
     Authorization: `Bearer ${auth.token}`,
@@ -1082,8 +1090,10 @@ async function authedCloudJsonRequest(
   method: "GET" | "POST" | "PATCH",
   pathAndQuery: string,
   body?: unknown,
+  /** The token to call with, when the caller has already read it. */
+  token?: DesktopToken,
 ): Promise<{ status: number; data: Record<string, unknown> }> {
-  const auth = await getValidDesktopToken(env);
+  const auth = token ?? (await getValidDesktopToken(env));
   if (!auth) {
     throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
   }
@@ -1118,11 +1128,16 @@ async function authedCloudJsonRequest(
 
 /**
  * Ask Cloud who can read session presence, before any is sent. The request
- * carries the sign-in and nothing about a session. A server without the read
- * is `unsupported`; a failure to get an answer throws.
+ * carries the sign-in and nothing about a session, and goes out only on the
+ * sign-in with the key `askedOn`. A server without the read is
+ * `unsupported`; a failure to get an answer throws.
  */
-async function defaultReadPresenceVisibility(env: NodeJS.ProcessEnv): Promise<PresenceVisibilityAnswer> {
-  const { status, data } = await authedCloudJsonRequest(env, "GET", "/v1/work-dashboard/sessions");
+async function defaultReadPresenceVisibility(
+  env: NodeJS.ProcessEnv,
+  askedOn?: string,
+): Promise<PresenceVisibilityAnswer> {
+  const token = await presenceToken(env, askedOn);
+  const { status, data } = await authedCloudJsonRequest(env, "GET", "/v1/work-dashboard/sessions", undefined, token);
   if (status === 404 || status === 405 || status === 501 || isManagementDenied(status, data)) return "unsupported";
   if (status < 200 || status >= 300) throw new ShellHttpError(status, data, "Session presence check failed");
   if (statesMemberPresence(data, { requireScope: true })) return "member";
@@ -1450,12 +1465,18 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     ((p: ShellPromoteTicketParams) => defaultPromoteSessionTicket(env, p));
   const notify: BlockerNotifier = opts.notify ?? defaultNotifyBlocker;
   const checkQuietMode: QuietModeCheck = opts.quietMode ?? (() => false);
-  const readConnectionStatus =
-    opts.getConnectionStatus ?? (() => desktopConnectionStatus(env));
+  // The stored sign-in and its key, from one read. A status handed in by a
+  // test carries no credential, so its key names the account and grant only.
+  const readSignIn = (): { status: DesktopConnectionStatus; key: string | undefined } => {
+    if (!opts.getConnectionStatus) return desktopSignIn(env);
+    const status = opts.getConnectionStatus();
+    return { status, key: status.connected ? desktopSignInKey(status) : undefined };
+  };
   const pollIntervalMs = opts.pollIntervalMs ?? 0;
   const refreshTokenAhead = opts.refreshTokenAhead ?? (() => defaultRefreshTokenAhead(env, now));
   const tokenRenewal = { inFlight: false, failures: 0, retryAt: 0 };
-  const readPresenceVisibility = opts.readPresenceVisibility ?? (() => defaultReadPresenceVisibility(env));
+  const readPresenceVisibility =
+    opts.readPresenceVisibility ?? ((askedOn?: string) => defaultReadPresenceVisibility(env, askedOn));
   const refreshRecognition = opts.refreshRecognition ?? ((root: string) => defaultRefreshRecognition(env, root));
   const recognitionCheckedAt = new Map<string, number>();
   let recognitionInFlight = false;
@@ -1481,6 +1502,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let feedAvailable = false;
 
   // The daemon owns the cadence of every background call to Cloud.
+  // The key of the sign-in last read from disk (`desktopSignInKey`). It
+  // holds a hash of an API key: never log it, answer with it or store it.
   let connectionKey: string | undefined;
   let quotaPausedUntil = 0;
   let presenceUpdatedAtMs = 0;
@@ -1531,8 +1554,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     logged.clear();
   }
 
-  function noteConnection(status: DesktopConnectionStatus): void {
-    const key = [status.authMode, status.baseUrl, status.orgId, status.accountId].join("\n");
+  function noteConnection(key: string): void {
     if (connectionKey !== undefined && connectionKey !== key) resetCloudState();
     connectionKey = key;
   }
@@ -1660,7 +1682,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     };
     let answer: PresenceVisibilityAnswer;
     try {
-      answer = await readPresenceVisibility();
+      answer = await readPresenceVisibility(askedOn);
     } catch (error) {
       if (!sameConnection()) return;
       if (error instanceof ShellHttpError && isViewerDenied(error.status, error.body)) {
@@ -1766,8 +1788,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (disconnected) {
       return { connected: false, authMode: "none" };
     }
-    const status = readConnectionStatus();
-    if (status.connected) noteConnection(status);
+    const { status, key } = readSignIn();
+    if (key !== undefined) noteConnection(key);
     if (!status.connected) {
       // Credentials were removed externally; clear cached in-memory snapshot immediately.
       snapshot = undefined;
@@ -1785,7 +1807,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     const shouldClearUpstream =
       !disconnected &&
       (presencePushInFlight || (lastPushedPresenceHash !== null && sessionPresence.length > 0)) &&
-      readConnectionStatus().connected;
+      readSignIn().status.connected;
     disconnected = true;
     snapshot = undefined;
     feedUnsupported = undefined;
@@ -1900,8 +1922,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   }
 
   async function runSyncOnce(): Promise<ShellSyncResult> {
-    const liveStatus = readConnectionStatus();
-    if (!liveStatus.connected) {
+    const { status: liveStatus, key: liveKey } = readSignIn();
+    if (!liveStatus.connected || liveKey === undefined) {
       clearOnDisconnect();
       return {
         synced: false,
@@ -1914,7 +1936,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     }
 
     disconnected = false;
-    noteConnection(liveStatus);
+    noteConnection(liveKey);
     runtime = loadShellRuntimeState(env);
 
     // Nothing goes to Cloud while the sign-in needs renewing or the quota pause holds.
@@ -2263,7 +2285,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
               // while this waited behind an earlier push, and what the old
               // connection's Cloud said about presence does not carry over.
               const live = currentConnection();
-              if (!live.connected) {
+              const signIn = connectionKey;
+              if (!live.connected || signIn === undefined) {
                 cloudSynced = false;
                 cloudError = "MindGraph disconnected during presence sync.";
                 return;
@@ -2281,7 +2304,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
                 }
                 presencePushInFlight = true;
                 try {
-                  const ack = await pushPresence(clonePresenceRecords(sanitized), live);
+                  const ack = await pushPresence(clonePresenceRecords(sanitized), signIn);
                   const said = ack ? ack.presenceVisibility : null;
                   if (!opts.presencePrivate && said !== PRESENCE_VISIBILITY_MEMBER) {
                     // Cloud took the push without saying that other members

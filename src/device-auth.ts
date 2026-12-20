@@ -377,15 +377,44 @@ export function clearDeviceAuth(env: NodeJS.ProcessEnv = process.env): boolean {
   return existed;
 }
 
-export function desktopConnectionStatus(
+/**
+ * What tells one sign-in from another: the server, the organization, the
+ * account and the grant. An API key, and a browser sign-in whose record
+ * names no grant, are told apart by a SHA-256 of the credential they send,
+ * never by the credential itself. For comparing in memory: it belongs in no
+ * log, answer or file.
+ */
+export function desktopSignInKey(signIn: {
+  authMode: DesktopConnectionStatus["authMode"];
+  baseUrl?: string;
+  orgId?: string;
+  accountId?: string;
+  grantId?: string;
+  /** The API key or access token the sign-in sends. */
+  credential?: string;
+}): string {
+  const byCredential = signIn.authMode === "api_key" || !signIn.grantId;
+  return JSON.stringify([
+    signIn.authMode,
+    normalizeBaseUrl(signIn.baseUrl ?? ""),
+    signIn.orgId ?? "",
+    signIn.accountId ?? "",
+    signIn.grantId ?? "",
+    byCredential && signIn.credential ? crypto.createHash("sha256").update(signIn.credential).digest("hex") : "",
+  ]);
+}
+
+/** The stored sign-in's status and its key (`desktopSignInKey`), from one
+ * read of the files. There is no key while signed out. */
+export function desktopSignIn(
   env: NodeJS.ProcessEnv = process.env,
   cloudApi = "https://api.mindgraph.cloud",
   cloudDashboard = "https://mindgraph.cloud",
-): DesktopConnectionStatus {
+): { status: DesktopConnectionStatus; key: string | undefined } {
   const device = loadDeviceAuth(env);
   if (device) {
     const needsSignIn = desktopSignInRequired(env);
-    return {
+    const status: DesktopConnectionStatus = {
       connected: true,
       authMode: "device_grant",
       baseUrl: device.baseUrl,
@@ -396,27 +425,38 @@ export function desktopConnectionStatus(
       expiresAt: device.expiresAt,
       ...(needsSignIn ? { needsSignIn } : {}),
     };
+    return { status, key: desktopSignInKey({ ...status, credential: device.accessToken }) };
   }
   const hook = loadHookEnv(mindgraphConfigDir(env).dir);
   if (hook.apiKey) {
-    return {
+    const status: DesktopConnectionStatus = {
       connected: true,
       authMode: "api_key",
       baseUrl: hook.baseUrl || cloudApi,
       dashboardUrl: cloudDashboard,
       orgId: hook.orgId,
     };
+    return { status, key: desktopSignInKey({ ...status, credential: hook.apiKey }) };
   }
   if (hook.baseUrl && isLoopbackUrl(hook.baseUrl)) {
-    return {
+    const status: DesktopConnectionStatus = {
       connected: true,
       authMode: "loopback",
       baseUrl: hook.baseUrl,
       dashboardUrl: cloudDashboard,
       orgId: hook.orgId,
     };
+    return { status, key: desktopSignInKey(status) };
   }
-  return { connected: false, authMode: "none" };
+  return { status: { connected: false, authMode: "none" }, key: undefined };
+}
+
+export function desktopConnectionStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  cloudApi = "https://api.mindgraph.cloud",
+  cloudDashboard = "https://mindgraph.cloud",
+): DesktopConnectionStatus {
+  return desktopSignIn(env, cloudApi, cloudDashboard).status;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -902,6 +942,8 @@ export async function defaultRefreshGrant(
  *   changes (see `desktopSignInRequired`).
  * - SIGTERM, SIGINT and SIGHUP during a refresh wait until it has settled and
  *   the rotated pair is saved.
+ * - The account and grant are those of the record the token was read from,
+ *   which may not be the one an earlier read of the file saw.
  */
 export async function getValidDesktopToken(
   env: NodeJS.ProcessEnv = process.env,
@@ -918,7 +960,10 @@ export async function getValidDesktopToken(
     refreshTimeoutMs?: number;
     monotonic?: MonotonicClock;
   } = {},
-): Promise<{ token: string; authMode: "device_grant" | "api_key"; baseUrl: string; orgId?: string } | undefined> {
+): Promise<
+  | { token: string; authMode: "device_grant" | "api_key"; baseUrl: string; orgId?: string; accountId?: string; grantId?: string }
+  | undefined
+> {
   const now = opts.now ?? (() => Date.now());
   const skewMs = opts.skewMs ?? REFRESH_SKEW_MS;
   const current = loadDeviceAuth(env);
@@ -939,6 +984,8 @@ export async function getValidDesktopToken(
     authMode: "device_grant" as const,
     baseUrl: record.baseUrl,
     orgId: record.orgId,
+    accountId: record.accountId,
+    grantId: record.grantId,
   });
 
   if (current.expiresAt - now() > skewMs) return usable(current);
