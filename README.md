@@ -633,7 +633,7 @@ mindgraph-mcp status           Show whether MindGraph is on here, and installati
 
 Run stable commands with `npx -y mindgraph-mcp@latest <command>`.
 For the [single-turn preview](#review-one-turn), use
-`npx -y mindgraph-mcp@0.41.0 curator-review < turn.json`.
+`npx -y mindgraph-mcp@0.42.0 curator-review < turn.json`.
 
 Options: `--api-key <key>`, `--base-url <url>`, `--agent-id <id>`,
 `--scope user|project`, `--project-dir <dir>`, `--harness <name>`,
