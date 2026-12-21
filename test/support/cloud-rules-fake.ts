@@ -222,6 +222,10 @@ export interface CloudRulesFakeSwitches {
   tolerant: boolean;
   /** The account is an org viewer (effective only under the `device-sessions` allowlist). */
   viewer: boolean;
+  /** Who the presence routes say can read presence. `"member"` adds
+   * `presence_visibility: "member"` to their answers, and `scope: "member"`
+   * to the read; `null` is a Cloud that says nothing about it. */
+  presenceVisibility: "member" | null;
   /** What the browser consent step does. */
   consent: "approve" | "deny";
   /** Monthly API-call quota; `null` is unlimited. */
@@ -278,6 +282,8 @@ export interface FakeRequest {
 export interface FakeReply {
   status?: number;
   body?: unknown;
+  /** A body sent as written, in place of `body`; it may be empty or not JSON. */
+  text?: string;
   headers?: Record<string, string>;
 }
 
@@ -464,6 +470,7 @@ export class CloudRulesFake {
       stampAgentId: options.stampAgentId ?? false,
       tolerant: options.tolerant ?? false,
       viewer: options.viewer ?? false,
+      presenceVisibility: options.presenceVisibility ?? null,
       consent: options.consent ?? "approve",
       quota: options.quota ? { ...options.quota } : null,
       accessTokenTtlSeconds: options.accessTokenTtlSeconds ?? CLOUD_RULES.token.access_token_ttl_seconds,
@@ -546,6 +553,7 @@ export class CloudRulesFake {
       orgId: grant.org,
       accountId: grant.sub,
       grantId: grant.id,
+      signInId: crypto.randomUUID(),
       clientId: CLOUD_RULES.token.client_id,
       accessToken: String(response.access_token),
       refreshToken: String(response.refresh_token),
@@ -1174,6 +1182,7 @@ export class CloudRulesFake {
     );
     if (!match) return undefined;
     const answer = await match.handler(request);
+    if (answer.text !== undefined) return { status: answer.status ?? 200, text: answer.text, headers: answer.headers };
     return { status: answer.status ?? 200, body: answer.body ?? {}, headers: answer.headers };
   }
 
@@ -1209,6 +1218,8 @@ export class CloudRulesFake {
     const nowIso = new Date(this.now()).toISOString();
     const wd = CLOUD_RULES.work_dashboard;
     const deviceIdOk = (id: string) => new RegExp(wd.device_id_pattern).test(decodeURIComponent(id));
+    const visible = this.switches.presenceVisibility;
+    const visibility = visible ? { presence_visibility: visible } : {};
 
     const custom = await this.custom(method, pathname, request);
     if (custom) return custom;
@@ -1223,12 +1234,17 @@ export class CloudRulesFake {
     if (method === "GET" && pathname === "/v1/work-dashboard/feed") {
       return { status: 200, body: fillTemplate(wd.feed, { org: tenant.org }) };
     }
-    if (method === "GET" && pathname === "/v1/work-dashboard/sessions") return { status: 200, body: this.presence };
+    if (method === "GET" && pathname === "/v1/work-dashboard/sessions") {
+      return { status: 200, body: { ...this.presence, ...visibility, ...(visible ? { scope: "member" } : {}) } };
+    }
     if (method === "PUT" && pathname === "/v1/work-dashboard/sessions") {
       if (viewerBlocked) return rule("viewer_denied");
       const sessions = isRecord(body) && Array.isArray(body.sessions) ? body.sessions : [];
       this.presence = { updated_at: nowIso, sessions };
-      return { status: 200, body: fillTemplate(wd.presence_put, { accepted: sessions.length, now: nowIso }) };
+      return {
+        status: 200,
+        body: { ...fillTemplate(wd.presence_put, { accepted: sessions.length, now: nowIso }), ...visibility },
+      };
     }
     if (method === "POST" && pathname === "/v1/checkouts/resolve") return this.resolveCheckout(body, tenant);
 
@@ -1241,12 +1257,15 @@ export class CloudRulesFake {
         this.presence = { updated_at: nowIso, sessions };
         return {
           status: 200,
-          body: fillTemplate(wd.device_presence_put, {
-            accepted: sessions.length,
-            device_id: decodeURIComponent(deviceSessionsPath[1]),
-            lease_expires_at: new Date(this.now() + 180_000).toISOString(),
-            now: nowIso,
-          }),
+          body: {
+            ...fillTemplate(wd.device_presence_put, {
+              accepted: sessions.length,
+              device_id: decodeURIComponent(deviceSessionsPath[1]),
+              lease_expires_at: new Date(this.now() + 180_000).toISOString(),
+              now: nowIso,
+            }),
+            ...visibility,
+          },
         };
       }
       const commandsPath = /^\/v1\/work-dashboard\/devices\/([^/]+)\/commands$/.exec(pathname);

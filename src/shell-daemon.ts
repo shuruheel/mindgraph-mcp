@@ -8,9 +8,12 @@ import {
   DesktopSignInRequiredError,
   SIGN_IN_AGAIN_TEXT,
   desktopConnectionStatus,
+  desktopSignIn,
+  desktopSignInKey,
   desktopSignInRequired,
   getValidDesktopToken,
   loadDeviceAuth,
+  sameSignIn,
   type DesktopConnectionStatus,
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
@@ -123,7 +126,21 @@ export interface ShellSummarySnapshot {
 
 /** Returns the work feed's widget snapshot body; `parseWidgetSnapshot` checks it. */
 export type ShellFeedFetcher = () => Promise<unknown>;
-export type ShellPresencePusher = (sessions: SessionPresenceRecord[]) => Promise<void>;
+/** What the route that accepted a presence push said about who can read it. */
+export interface ShellPresenceAck {
+  /** The answer's `presence_visibility`; null when it named none. */
+  presenceVisibility: string | null;
+  /** How long the answer says Cloud keeps the sessions without a renewal, when it says. */
+  leaseMs?: number;
+}
+/** `askedOn` is the key (`desktopSignInKey`) of the sign-in Cloud was asked
+ * on about presence: the push goes out on that sign-in, or is not sent. */
+export type ShellPresencePusher = (
+  sessions: SessionPresenceRecord[],
+  askedOn?: string,
+) => Promise<ShellPresenceAck | void>;
+/** What Cloud answered when asked who can read session presence. */
+export type PresenceVisibilityAnswer = "member" | "absent" | "other_value" | "unsupported";
 export type BlockerNotifier = (alert: BlockerAlert) => void | Promise<void>;
 export type QuietModeCheck = () => boolean | Promise<boolean>;
 
@@ -174,6 +191,27 @@ export interface ShellSyncStatus {
   pausedUntil: string | null;
 }
 
+export type ShellPresenceHoldReason =
+  | "checking"
+  | "not_private"
+  | "not_answered"
+  | "contradicted"
+  | "answer_unreadable"
+  | "needs_sign_in"
+  | "limit_reached"
+  | "refused"
+  | "retrying";
+
+export interface ShellPresenceStatus {
+  state: "published" | "held";
+  /** Why presence is held; null while it is published. */
+  reason: ShellPresenceHoldReason | null;
+  /** When Cloud last said presence is visible to its member (ISO), else null. */
+  confirmedAt: string | null;
+  /** With `not_answered`: the HTTP status Cloud answered the question with. */
+  httpStatus?: number;
+}
+
 export interface ShellSummaryResponse {
   connected: boolean;
   state: ShellConnectionState;
@@ -192,6 +230,8 @@ export interface ShellSummaryResponse {
   feed: ShellFeedSupport;
   /** Present while connected. */
   sync?: ShellSyncStatus;
+  /** Whether session presence goes to Cloud. Present while connected. */
+  presence?: ShellPresenceStatus;
   /** Most recently reported active repository from a running coding-agent shim. */
   activeProject?: ActiveProjectSummary | null;
 }
@@ -412,15 +452,27 @@ export interface ShellDaemonOptions {
   /** Ask `syncIfDue` on this interval; 0 (the default) leaves it to the caller. */
   pollIntervalMs?: number;
   getConnectionStatus?: () => DesktopConnectionStatus;
+  /** The stored sign-in and its key (tests); `desktopSignIn` by default. */
+  readSignIn?: () => { status: DesktopConnectionStatus; key: string | undefined };
   /** Clock for the cadence, backoff and pauses (tests). */
   now?: () => number;
+  /** Clock that only moves forward, in milliseconds, for how long ago
+   * presence was sent (tests). */
+  monotonic?: () => number;
   /** Where sync problems are reported, one line per distinct problem (default: stderr, the journal). */
   log?: (line: string) => void;
   /** Renews the browser sign-in when it is due (tests); see `refreshTokenIfDue`. */
   refreshTokenAhead?: () => Promise<boolean>;
-  /** Whether MindGraph Cloud keeps session presence private to its member
-   * (tests); see `presenceIsPrivate`. */
+  /** Whether MindGraph Cloud keeps session presence visible to its member
+   * only (tests). When given it is the whole answer: Cloud is not asked and
+   * the answers to presence pushes are not checked. */
   presencePrivate?: () => boolean;
+  /** Asks Cloud, on the sign-in with the key `askedOn`, who can read session
+   * presence (tests); see `defaultReadPresenceVisibility`. */
+  readPresenceVisibility?: (askedOn?: string) => Promise<PresenceVisibilityAnswer>;
+  /** A signal that ends a read of who can read presence sooner than its ten
+   * seconds (tests). The read ends on whichever comes first. */
+  presenceReadSignal?: () => AbortSignal;
   /** Re-checks one recognised repository for the hooks (tests); see
    * `refreshRecognitionsIfDue`. */
   refreshRecognition?: (root: string) => Promise<void>;
@@ -448,6 +500,15 @@ export interface ShellDaemon {
    * no longer confirms goes. Returns how many were checked.
    */
   refreshRecognitionsIfDue(): Promise<number>;
+  /**
+   * Renew, once it is due, the session presence Cloud took on the current
+   * sign-in, so that a session whose publisher reports rarely does not
+   * outlast Cloud's lease. The caller asks on a short tick. A renewal goes
+   * out only on a sign-in whose Cloud said that presence is visible to its
+   * member only, and Cloud is never asked from here. Also sends again a
+   * withdrawal Cloud failed to take. True when a renewal was sent and taken.
+   */
+  renewPresenceIfDue(): Promise<boolean>;
   clearOnDisconnect(): void;
   getState(): ShellDaemonState;
 }
@@ -595,6 +656,21 @@ export const SHELL_MAX_BACKOFF_MS = 30 * 60_000;
 export const QUOTA_PAUSE_MS = 60 * 60_000;
 /** A device route Cloud refused is tried again after this long. */
 export const DEVICE_ROUTE_RECHECK_MS = 60 * 60_000;
+/** What Cloud's presence answers say when only the member, and the
+ * organization's owners and admins, can read the member's presence. */
+export const PRESENCE_VISIBILITY_MEMBER = "member";
+/** A Cloud that did not say so is asked again after this long. */
+export const PRESENCE_VISIBILITY_RECHECK_MS = DEVICE_ROUTE_RECHECK_MS;
+/** Cloud's presence lease is 180 s; renew well inside it whatever the cadence. */
+export const PRESENCE_LEASE_RENEW_MS = 120_000;
+/** Never renew more often than this, however short a lease an answer names. */
+export const PRESENCE_RENEW_MIN_MS = 30_000;
+/** How many times in all the daemon sends the empty list that replaces what
+ * Cloud holds, when Cloud fails to take it. */
+export const PRESENCE_WITHDRAW_ATTEMPTS = 3;
+/** After this many push answers in a row that could not be read, presence is
+ * withdrawn and the sign-in held for `PRESENCE_VISIBILITY_RECHECK_MS`. */
+export const PRESENCE_UNREADABLE_LIMIT = 3;
 /** The bar panel polls every 15 s while open; it counts as open this long after its last poll. */
 export const PANEL_OPEN_TTL_MS = 45_000;
 /** A published coding session counts as active this long (Cloud keeps presence rows 600 s). */
@@ -630,6 +706,19 @@ function isViewerDenied(status: number, body: unknown): boolean {
   return status === 403 && isRecord(body) && body.code === "access_denied";
 }
 
+/**
+ * Whether a presence answer says presence is visible to its member. A read
+ * must also say its own scope is the member's; a push answer names no scope.
+ * Anything else, a missing field included, is not a yes.
+ */
+export function statesMemberPresence(body: unknown, opts: { requireScope: boolean }): boolean {
+  return (
+    isRecord(body) &&
+    body.presence_visibility === PRESENCE_VISIBILITY_MEMBER &&
+    (!opts.requireScope || body.scope === "member")
+  );
+}
+
 /** A non-2xx answer from Cloud, with its JSON body. */
 export class ShellHttpError extends Error {
   readonly code?: string;
@@ -644,6 +733,19 @@ export class ShellHttpError extends Error {
     super(`${what} (HTTP ${status}${code ? ` ${code}` : ""})${detail}.`.replace(/\.\.$/, "."));
     this.name = "ShellHttpError";
     this.code = code;
+  }
+}
+
+/**
+ * Cloud answered a presence push with a success whose body is no JSON
+ * object: it broke off, is empty, is not JSON or is some other JSON value.
+ * Cloud may have taken the sessions, and said nothing about who can read
+ * them.
+ */
+class PresenceAnswerUnreadableError extends Error {
+  constructor(status: number) {
+    super(`Session presence sync failed: MindGraph Cloud's answer (HTTP ${status}) could not be read.`);
+    this.name = "PresenceAnswerUnreadableError";
   }
 }
 
@@ -694,6 +796,8 @@ export function classifyShellError(error: unknown): ShellSyncErrorKind {
     return error.status >= 500 ? "server" : "http";
   }
   if (error instanceof ShellRpcStatusError && error.code === "quota_exceeded") return "limit_reached";
+  // Backs off and is tried again like a server failure.
+  if (error instanceof PresenceAnswerUnreadableError) return "server";
   if (isNetworkError(error)) return "network";
   return "other";
 }
@@ -895,16 +999,40 @@ interface DeviceRouteMemory {
   note: (channel: string, message: string) => void;
 }
 
+type DesktopToken = NonNullable<Awaited<ReturnType<typeof getValidDesktopToken>>>;
+
+/**
+ * The token a presence call goes out with, when it belongs to the sign-in
+ * Cloud was asked on. The sign-in is read from disk again here and may have
+ * been replaced since, by another server, organization or account, by
+ * another sign-in of the same account, or by another API key. What Cloud
+ * said about presence holds for the sign-in it said it to, so a call on any
+ * other is not made; nor on a browser sign-in whose record has no local id,
+ * which cannot be told from the one before it.
+ */
+async function presenceToken(env: NodeJS.ProcessEnv, askedOn: string | undefined): Promise<DesktopToken> {
+  const auth = await getValidDesktopToken(env);
+  if (!auth) {
+    throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
+  }
+  const told = auth.authMode !== "device_grant" || auth.signInId !== undefined;
+  if (askedOn !== undefined && (!told || desktopSignInKey({ ...auth, credential: auth.token }) !== askedOn)) {
+    throw new ShellRpcStatusError(
+      "not_connected",
+      "MindGraph's sign-in changed during presence sync; nothing was sent.",
+    );
+  }
+  return auth;
+}
+
 async function defaultPushPresence(
   env: NodeJS.ProcessEnv,
   sessions: SessionPresenceRecord[],
   device: LocalDeviceIdentity | undefined,
   routes: DeviceRouteMemory,
-): Promise<void> {
-  const auth = await getValidDesktopToken(env);
-  if (!auth) {
-    throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
-  }
+  askedOn?: string,
+): Promise<ShellPresenceAck> {
+  const auth = await presenceToken(env, askedOn);
   const base = assertEvalBaseUrl(auth.baseUrl, env).replace(/\/+$/, "");
   const headers: Record<string, string> = {
     Authorization: `Bearer ${auth.token}`,
@@ -914,6 +1042,22 @@ async function defaultPushPresence(
   if (auth.orgId) {
     headers["X-MindGraph-Org"] = auth.orgId;
   }
+  const ack = async (accepted: Response): Promise<ShellPresenceAck> => {
+    // Only a JSON object is an answer. Anything else is a failed push, not
+    // an answer that names no visibility.
+    let body: unknown;
+    try {
+      body = JSON.parse(await accepted.text());
+    } catch {
+      body = undefined;
+    }
+    if (!isRecord(body)) throw new PresenceAnswerUnreadableError(accepted.status);
+    const said = body.presence_visibility;
+    // The lease by the answer's own two times, so this machine's clock and Cloud's need not agree.
+    const time = (value: unknown): number => (typeof value === "string" ? Date.parse(value) : NaN);
+    const leaseMs = time(body.lease_expires_at) - time(body.updated_at);
+    return { presenceVisibility: typeof said === "string" ? said : null, ...(leaseMs > 0 ? { leaseMs } : {}) };
+  };
 
   // Without a saved device id there is no device route to use: publish
   // through the member-level route that predates it. The same holds for an
@@ -939,7 +1083,7 @@ async function defaultPushPresence(
     : undefined;
   if (deviceResp?.ok) {
     routes.unavailableUntil = 0;
-    return;
+    return ack(deviceResp);
   }
   if (deviceResp) {
     const body = await responseBody(deviceResp);
@@ -966,7 +1110,7 @@ async function defaultPushPresence(
     signal: AbortSignal.timeout(10_000),
   });
   if (legacyResp.ok) {
-    return;
+    return ack(legacyResp);
   }
   throw new ShellHttpError(legacyResp.status, await responseBody(legacyResp), "Session presence sync failed");
 }
@@ -1004,13 +1148,38 @@ function stripCwdFromObject(value: unknown, depth = 0): Record<string, unknown> 
   return out;
 }
 
+/** A signal that ends when either of two does, with that one's reason. */
+function eitherSignal(a: AbortSignal, b: AbortSignal): AbortSignal {
+  // `AbortSignal.any` came with Node 20.3; 20.0 to 20.2 are still supported.
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([a, b]);
+  const either = new AbortController();
+  const ended = [a, b].find((signal) => signal.aborted);
+  if (ended) {
+    either.abort(ended.reason);
+    return either.signal;
+  }
+  // The first to end takes both listeners away: the other signal may live on.
+  const end = (event: Event) => {
+    a.removeEventListener("abort", end);
+    b.removeEventListener("abort", end);
+    either.abort((event.target as AbortSignal).reason);
+  };
+  a.addEventListener("abort", end);
+  b.addEventListener("abort", end);
+  return either.signal;
+}
+
 async function authedCloudJsonRequest(
   env: NodeJS.ProcessEnv,
   method: "GET" | "POST" | "PATCH",
   pathAndQuery: string,
   body?: unknown,
+  /** The token to call with, when the caller has already read it. */
+  token?: DesktopToken,
+  /** Ends the call sooner than its ten seconds; it never lets it run longer. */
+  signal?: AbortSignal,
 ): Promise<{ status: number; data: Record<string, unknown> }> {
-  const auth = await getValidDesktopToken(env);
+  const auth = token ?? (await getValidDesktopToken(env));
   if (!auth) {
     throw new ShellRpcStatusError("not_connected", "MindGraph is not connected.");
   }
@@ -1023,12 +1192,13 @@ async function authedCloudJsonRequest(
   if (auth.orgId) {
     headers["X-MindGraph-Org"] = auth.orgId;
   }
+  const timeout = AbortSignal.timeout(10_000);
   const response = await fetch(new URL(`${base}${pathAndQuery}`), {
     method,
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     redirect: "error",
-    signal: AbortSignal.timeout(10_000),
+    signal: signal ? eitherSignal(signal, timeout) : timeout,
   });
   const text = await response.text().catch(() => "");
   let parsed: Record<string, unknown> = {};
@@ -1041,6 +1211,25 @@ async function authedCloudJsonRequest(
     }
   }
   return { status: response.status, data: parsed };
+}
+
+/**
+ * Ask Cloud who can read session presence, before any is sent. The request
+ * carries the sign-in and nothing about a session, and goes out only on the
+ * sign-in with the key `askedOn`. A server without the read is
+ * `unsupported`; a failure to get an answer throws.
+ */
+async function defaultReadPresenceVisibility(
+  env: NodeJS.ProcessEnv,
+  askedOn?: string,
+  signal?: AbortSignal,
+): Promise<PresenceVisibilityAnswer> {
+  const token = await presenceToken(env, askedOn);
+  const { status, data } = await authedCloudJsonRequest(env, "GET", "/v1/work-dashboard/sessions", undefined, token, signal);
+  if (status === 404 || status === 405 || status === 501 || isManagementDenied(status, data)) return "unsupported";
+  if (status < 200 || status >= 300) throw new ShellHttpError(status, data, "Session presence check failed");
+  if (statesMemberPresence(data, { requireScope: true })) return "member";
+  return data.presence_visibility === undefined ? "absent" : "other_value";
 }
 
 /**
@@ -1240,6 +1429,13 @@ async function removeStaleSocket(sockPath: string): Promise<void> {
   throw new Error(`Cannot bind Unix socket at non-socket path ${sockPath}`);
 }
 
+/**
+ * How long the service stays off a sign-in that `desktop disconnect` has
+ * said it is about to remove. The command says when it is done; this ends
+ * the wait when it never does.
+ */
+export const DISCONNECT_HOLD_MS = 30_000;
+
 /** The daemon renews the browser sign-in this long before it expires. */
 export const TOKEN_REFRESH_AHEAD_MS = 10 * 60_000;
 /** After a failed renewal, wait at most this long before the next try. */
@@ -1255,22 +1451,87 @@ async function defaultRefreshTokenAhead(env: NodeJS.ProcessEnv, now: () => numbe
   return true;
 }
 
+/** Cloud is asked only with presence to send, so an hour's hold does not end by itself. */
+const PRESENCE_ASKED_AGAIN_TEXT = "Cloud is asked again after an hour, when there is presence to send";
 /** What `desktop doctor` and `desktop status` say while presence is held. */
 export const PRESENCE_HELD_TEXT = "Session presence: held until MindGraph Cloud keeps it private";
+export const PRESENCE_PUBLISHED_TEXT =
+  "Session presence: published, visible to you (and to your organization's owners and admins)";
+/** Cloud is asked only with presence to send, so this does not say it is being asked now. */
+export const PRESENCE_CHECKING_TEXT =
+  "Session presence: held until MindGraph Cloud says whether it keeps presence private; it is asked before anything is sent";
+export const PRESENCE_SERVICE_STOPPED_TEXT =
+  "Session presence: not sent, because the MindGraph shell service is not running";
+/** Cloud is not asked again on this sign-in: its read would say the same, and the sessions would go out again. */
+export const PRESENCE_CONTRADICTED_TEXT =
+  "Session presence: held, because MindGraph Cloud took it without saying that it keeps it private, after saying so when asked; it stays held until the service is restarted with systemctl --user restart mindgraph-shell.service";
+export const PRESENCE_ANSWER_UNREADABLE_TEXT =
+  `Session presence: held, because MindGraph Cloud's answers when it took presence could not be read; ${PRESENCE_ASKED_AGAIN_TEXT}`;
+/** Cloud answered the question with a refusal, which says nothing about who can read presence. */
+function presenceNotAnsweredText(httpStatus?: number): string {
+  const status = httpStatus === undefined ? "" : ` (HTTP ${httpStatus})`;
+  return `Session presence: held, because MindGraph Cloud did not answer whether it keeps presence private${status}; ${PRESENCE_ASKED_AGAIN_TEXT}`;
+}
+/** For a running service that answers without saying, as one from before an upgrade does. */
+export const PRESENCE_UNSTATED_TEXT =
+  "Session presence: unknown, because the running MindGraph shell service did not say; if MindGraph was just upgraded, restart it with systemctl --user restart mindgraph-shell.service";
+
+/** The line `desktop doctor` and `desktop status` print for the service's presence state. */
+export function presenceStatusText(status: ShellPresenceStatus): string {
+  if (status.state === "published") return PRESENCE_PUBLISHED_TEXT;
+  switch (status.reason) {
+    case "not_private":
+      return PRESENCE_HELD_TEXT;
+    case "not_answered":
+      return presenceNotAnsweredText(status.httpStatus);
+    case "contradicted":
+      return PRESENCE_CONTRADICTED_TEXT;
+    case "answer_unreadable":
+      return PRESENCE_ANSWER_UNREADABLE_TEXT;
+    case "needs_sign_in":
+      return `Session presence: not sent. ${SIGN_IN_AGAIN_TEXT}`;
+    case "limit_reached":
+      return `Session presence: not sent. ${QUOTA_TEXT}`;
+    case "refused":
+      return "Session presence: not sent, because MindGraph Cloud does not permit this member to publish it";
+    case "retrying":
+      return "Session presence: not sent, because MindGraph Cloud failed recently; it is retried later";
+    default:
+      return PRESENCE_CHECKING_TEXT;
+  }
+}
 
 /**
- * Whether MindGraph Cloud keeps session presence visible to its own member
- * only. Presence carries each session's repository, goal,
- * branch and next steps, so it is published only when this is true.
- *
- * Cloud offers no capability or response field that says so yet, and this
- * client has no way to know that an organization has a single member, so
- * the answer is "not private": nothing is published. When Cloud adds such a
- * signal, it is read here.
+ * What the daemon knows, on this connection, about who can read presence on
+ * Cloud. Presence carries each session's repository, goal, branch and next
+ * steps, so it is sent only while this is `member`, and only on the
+ * connection that was asked. Kept in memory only: a restart or another
+ * sign-in asks again.
  */
-export function presenceIsPrivate(): boolean {
-  return false;
-}
+type PresenceVisibility =
+  | { state: "unknown" }
+  | { state: "member"; confirmedAt: number; connection: string }
+  | { state: "not_member"; why: Exclude<PresenceVisibilityAnswer, "member">; recheckAt: number }
+  // Cloud answered the question with a refusal (`status`), which is no answer.
+  | { state: "not_answered"; status: number; recheckAt: number }
+  // Cloud's answers to pushes could not be read `PRESENCE_UNREADABLE_LIMIT` times in a row.
+  | { state: "answer_unreadable"; recheckAt: number }
+  | { state: "unreadable"; recheckAt: number };
+
+/** A moment on the wall clock and on the clock that only moves forward. */
+type Mark = { at: number; steadyAt: number };
+
+const PRESENCE_NOT_PRIVATE_HOLD =
+  "Session presence was not sent: it is held until MindGraph Cloud keeps it private to you.";
+const PRESENCE_CONTRADICTED_HOLD =
+  "Session presence was not sent: MindGraph Cloud took it without saying that it keeps it private to you, after saying so when asked. It is held until the MindGraph shell service restarts.";
+const PRESENCE_ANSWER_UNREADABLE_HOLD = `Session presence was not sent: MindGraph Cloud's answers when it took presence could not be read. ${PRESENCE_ASKED_AGAIN_TEXT}.`;
+
+const PRESENCE_NOT_MEMBER_DETAIL: Record<Exclude<PresenceVisibilityAnswer, "member">, string> = {
+  absent: "its answer names no presence visibility",
+  other_value: "its answer does not limit presence to its member",
+  unsupported: "it does not answer the presence read",
+};
 
 /** How often the daemon re-checks an active repository's recognition entry. */
 export const RECOGNITION_REFRESH_MS = 30 * 60_000;
@@ -1298,6 +1559,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const deviceIdentity: LocalDeviceIdentity | undefined = loadOrCreateDeviceIdentity(env);
   const deviceId = deviceIdentity?.device_id ?? "";
   const now = opts.now ?? (() => Date.now());
+  const monotonic = opts.monotonic ?? (() => performance.now());
   const log = opts.log ?? ((line: string) => void process.stderr.write(`${line}\n`));
   // One journal line per distinct problem on each channel, until it clears.
   const logged = new Map<string, string>();
@@ -1310,7 +1572,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const fetchFeed: ShellFeedFetcher = opts.fetchFeed ?? (() => defaultFetchFeed(env));
   const pushPresence: ShellPresencePusher =
     opts.pushPresence ??
-    ((sessions) => defaultPushPresence(env, sessions, deviceIdentity, deviceRoutes));
+    ((sessions, askedOn) => defaultPushPresence(env, sessions, deviceIdentity, deviceRoutes, askedOn));
   const bindSessionTarget =
     opts.bindSessionTarget ?? ((p: ShellBindSessionParams) => defaultBindSessionTarget(env, p));
   const enqueueSessionCommand =
@@ -1327,12 +1589,20 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     ((p: ShellPromoteTicketParams) => defaultPromoteSessionTicket(env, p));
   const notify: BlockerNotifier = opts.notify ?? defaultNotifyBlocker;
   const checkQuietMode: QuietModeCheck = opts.quietMode ?? (() => false);
-  const readConnectionStatus =
-    opts.getConnectionStatus ?? (() => desktopConnectionStatus(env));
+  // The stored sign-in and its key, from one read. A status handed in by a
+  // test carries no credential and no local id, so its key names the account only.
+  const readSignIn = (): { status: DesktopConnectionStatus; key: string | undefined } => {
+    if (opts.readSignIn) return opts.readSignIn();
+    if (!opts.getConnectionStatus) return desktopSignIn(env);
+    const status = opts.getConnectionStatus();
+    return { status, key: status.connected ? desktopSignInKey(status) : undefined };
+  };
   const pollIntervalMs = opts.pollIntervalMs ?? 0;
   const refreshTokenAhead = opts.refreshTokenAhead ?? (() => defaultRefreshTokenAhead(env, now));
   const tokenRenewal = { inFlight: false, failures: 0, retryAt: 0 };
-  const presencePrivate = opts.presencePrivate ?? presenceIsPrivate;
+  const readPresenceVisibility =
+    opts.readPresenceVisibility ??
+    ((askedOn?: string) => defaultReadPresenceVisibility(env, askedOn, opts.presenceReadSignal?.()));
   const refreshRecognition = opts.refreshRecognition ?? ((root: string) => defaultRefreshRecognition(env, root));
   const recognitionCheckedAt = new Map<string, number>();
   let recognitionInFlight = false;
@@ -1346,18 +1616,31 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let sessionPresence: SessionPresenceRecord[] = [];
   let activeProject: ActiveProjectSummary | null = null;
   let presenceUpdatedAt: string | null = null;
-  let lastPushedPresenceHash: string | null = null;
-  let lastPushedPresenceAtMs = 0;
+  // What Cloud last took from this daemon, and on which sign-in.
+  let sent: (Mark & { signIn: string; hash: string; count: number; leaseMs?: number }) | undefined;
+  // When a publisher last reported its sessions.
+  let reported: Mark | undefined;
+  // When the service last tried a renewal of its own.
+  let renewalTried: Mark | undefined;
+  // The sign-in a push is going out on right now.
+  let pushingOn: string | undefined;
+  // A withdrawal Cloud failed to take, to send again.
+  let withdrawal: { signIn: string; attempts: number; retryAt: number } | undefined;
+  // The sign-in `desktop disconnect` is about to remove, and until when, on
+  // the clock that only moves forward, the service stays off it.
+  let leaving: { signIn: string; until: number } | undefined;
   let cachedDeviceCommands: ExecutionCommandRecord[] = [];
   let runtime: ShellRuntimeState = loadShellRuntimeState(env);
   let syncQueue: Promise<unknown> = Promise.resolve();
   let presenceQueue: Promise<void> = Promise.resolve();
-  let presencePushInFlight = false;
   // Which server said it has no work feed, and when to ask it again.
   let feedUnsupported: { baseUrl: string | undefined; recheckAt: number } | undefined;
   let feedAvailable = false;
 
   // The daemon owns the cadence of every background call to Cloud.
+  // The key of the sign-in last read from disk (`desktopSignInKey`). It
+  // holds a browser sign-in's local id or a hash of an API key: never log
+  // it, answer with it or store it.
   let connectionKey: string | undefined;
   let quotaPausedUntil = 0;
   let presenceUpdatedAtMs = 0;
@@ -1381,6 +1664,15 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   };
   const presenceRetry = { failures: 0, retryAt: 0 };
   let presenceRefusedUntil = 0;
+  let visibility: PresenceVisibility = { state: "unknown" };
+  // Sign-ins whose Cloud took a push without saying that presence is visible
+  // to its member only, after saying so when asked. Nothing more goes out on
+  // them while this service runs, and they are not asked again: the read
+  // would say the same and the sessions would go out once more.
+  const presenceContradicted = new Set<string>();
+  // How many push answers in a row could not be read, by sign-in. Cloud may
+  // hold the sessions of such a push.
+  const unreadableAnswers = new Map<string, number>();
 
   function feedSupport(status: DesktopConnectionStatus): ShellFeedSupport {
     if (feedUnsupported && feedUnsupported.baseUrl === status.baseUrl) return "unsupported";
@@ -1402,14 +1694,37 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     presenceRetry.failures = 0;
     presenceRetry.retryAt = 0;
     presenceRefusedUntil = 0;
+    visibility = { state: "unknown" };
+    // What an earlier sign-in's Cloud holds ends with its lease.
+    sent = undefined;
     deviceRoutes.unavailableUntil = 0;
     logged.clear();
   }
 
-  function noteConnection(status: DesktopConnectionStatus): void {
-    const key = [status.authMode, status.baseUrl, status.orgId, status.accountId].join("\n");
+  function noteConnection(key: string): void {
     if (connectionKey !== undefined && connectionKey !== key) resetCloudState();
     connectionKey = key;
+  }
+
+  function mark(t: number): Mark {
+    return { at: t, steadyAt: monotonic() };
+  }
+
+  /**
+   * How long ago `from` was. The clock that only moves forward measures it,
+   * so a wall clock set back cannot stretch it; the wall clock adds the time
+   * a suspend hid from the other.
+   */
+  function since(from: Mark, t: number): number {
+    return Math.max(monotonic() - from.steadyAt, t - from.at);
+  }
+
+  /** How long presence Cloud took may go unrenewed: two minutes, or less
+   * when its answer named a shorter lease, down to a floor. A longer lease
+   * changes nothing. */
+  function renewWithinMs(taken: { leaseMs?: number }): number {
+    if (taken.leaseMs === undefined) return PRESENCE_LEASE_RENEW_MS;
+    return Math.min(PRESENCE_LEASE_RENEW_MS, Math.max(PRESENCE_RENEW_MIN_MS, (taken.leaseMs * 2) / 3));
   }
 
   function cadence() {
@@ -1500,21 +1815,162 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     };
   }
 
+  /** Whether Cloud said, on this connection, that presence is visible to its member only. */
+  function presenceVisibleNow(): "member" | "not_member" | "not_answered" | "contradicted" | "answer_unreadable" | "checking" {
+    if (opts.presencePrivate) return opts.presencePrivate() ? "member" : "not_member";
+    if (connectionKey !== undefined && presenceContradicted.has(connectionKey)) return "contradicted";
+    // What one connection's Cloud said does not carry over to another.
+    if (visibility.state === "member") return visibility.connection === connectionKey ? "member" : "checking";
+    return visibility.state === "unknown" || visibility.state === "unreadable" ? "checking" : visibility.state;
+  }
+
+  /** Stop sending presence to a Cloud that did not say it is visible to its member only. */
+  function holdForVisibility(why: Exclude<PresenceVisibilityAnswer, "member">, t: number): void {
+    visibility = { state: "not_member", why, recheckAt: t + PRESENCE_VISIBILITY_RECHECK_MS };
+    note(
+      "presence visibility",
+      `MindGraph Cloud did not say that session presence is visible to you and your organization's owners and admins only (${PRESENCE_NOT_MEMBER_DETAIL[why]}); it is held, and ${PRESENCE_ASKED_AGAIN_TEXT}.`,
+    );
+  }
+
+  /** Send nothing more on a sign-in whose Cloud took a push without saying
+   * what it said when asked, and do not ask it again. */
+  function contradicted(signIn: string, why: "absent" | "other_value"): void {
+    presenceContradicted.add(signIn);
+    if (sent?.signIn === signIn) sent = undefined;
+    if (visibility.state === "member" && visibility.connection === signIn) visibility = { state: "unknown" };
+    note(
+      "presence visibility",
+      `MindGraph Cloud took session presence without saying that it is visible to you and your organization's owners and admins only (${PRESENCE_NOT_MEMBER_DETAIL[why]}), after saying so when asked. Nothing more is sent on this sign-in until this service restarts.`,
+    );
+  }
+
+  /**
+   * Count a push answer that could not be read. Cloud may have taken the
+   * sessions and did not say who can read them: after
+   * `PRESENCE_UNREADABLE_LIMIT` in a row, replace what it may hold with an
+   * empty list and hold the sign-in for an hour, after which Cloud is asked
+   * again once there is presence to send. An answer that can be read starts
+   * the count again.
+   */
+  async function unreadableAnswer(signIn: string, t: number): Promise<void> {
+    const inARow = (unreadableAnswers.get(signIn) ?? 0) + 1;
+    unreadableAnswers.set(signIn, inARow);
+    if (inARow < PRESENCE_UNREADABLE_LIMIT) return;
+    if (sent?.signIn === signIn) sent = undefined;
+    if (!disconnected && connectionKey === signIn) {
+      visibility = { state: "answer_unreadable", recheckAt: t + PRESENCE_VISIBILITY_RECHECK_MS };
+    }
+    note(
+      "presence visibility",
+      `MindGraph Cloud's answer to session presence could not be read ${PRESENCE_UNREADABLE_LIMIT} times in a row, so it did not say who can read it; presence is withdrawn and held, and ${PRESENCE_ASKED_AGAIN_TEXT}.`,
+    );
+    await withdrawPresence(signIn);
+  }
+
+  /**
+   * Ask Cloud who can read presence, when that is not known and asking is
+   * due. Only called with presence to send; never while the sign-in, the
+   * quota, a refusal or a backoff holds calls back, and never on a sign-in
+   * whose Cloud contradicted itself.
+   */
+  async function ensurePresenceVisibility(t: number): Promise<void> {
+    const askedOn = connectionKey;
+    if (opts.presencePrivate || askedOn === undefined) return;
+    const known = presenceVisibleNow();
+    if (known === "member" || known === "contradicted") return;
+    if ("recheckAt" in visibility && visibility.recheckAt > t) return;
+    if (backgroundBlock() || presenceRefusedUntil > t || presenceRetry.retryAt > t) return;
+    // The answer counts only for the connection that was asked: not after a
+    // disconnect, and not for a sign-in that replaced it meanwhile.
+    const sameConnection = (): boolean => {
+      currentConnection();
+      return !disconnected && connectionKey === askedOn;
+    };
+    let answer: PresenceVisibilityAnswer;
+    try {
+      answer = await readPresenceVisibility(askedOn);
+    } catch (error) {
+      if (!sameConnection()) return;
+      if (error instanceof ShellHttpError && isViewerDenied(error.status, error.body)) {
+        presenceRefusedUntil = t + DEVICE_ROUTE_RECHECK_MS;
+        note(
+          "presence",
+          "MindGraph Cloud does not permit this member to publish session presence (read-only viewer).",
+        );
+        return;
+      }
+      const kind = cloudFailure("presence", error);
+      if (kind === "server") {
+        presenceRetry.failures += 1;
+        presenceRetry.retryAt = t + shellBackoffMs(presenceRetry.failures);
+      }
+      // A refusal that is no server failure will not change by the minute.
+      // It is no answer either: it says nothing about who can read presence.
+      if (error instanceof ShellHttpError && (kind === "http" || kind === "denied")) {
+        visibility = { state: "not_answered", status: error.status, recheckAt: t + PRESENCE_VISIBILITY_RECHECK_MS };
+        note(
+          "presence visibility",
+          `MindGraph Cloud did not answer whether session presence is visible to you and your organization's owners and admins only (HTTP ${error.status}); presence is held, and ${PRESENCE_ASKED_AGAIN_TEXT}.`,
+        );
+        return;
+      }
+      visibility = { state: "unreadable", recheckAt: Math.max(presenceRetry.retryAt, t + SHELL_MIN_POLL_MS) };
+      return;
+    }
+    if (!sameConnection()) return;
+    presenceRetry.failures = 0;
+    presenceRetry.retryAt = 0;
+    logged.delete("presence");
+    if (answer === "member") {
+      visibility = { state: "member", confirmedAt: t, connection: askedOn };
+      logged.delete("presence visibility");
+    } else {
+      holdForVisibility(answer, t);
+    }
+  }
+
   /** Why session presence is not sent to Cloud right now, if it is held back. */
   function presenceHold(t: number): string | undefined {
-    // Nothing about a session leaves this machine while other
-    // members could read it. Checked before anything else.
-    if (!presencePrivate()) return "Session presence was not sent: it is held until MindGraph Cloud keeps it private to you.";
     const blocked = backgroundBlock();
     if (blocked === "needs_sign_in") return `Session presence was not sent. ${SIGN_IN_AGAIN_TEXT}`;
     if (blocked === "limit_reached") return `Session presence was not sent. ${QUOTA_TEXT}`;
+    // Nothing about a session leaves this machine unless Cloud said that
+    // other members cannot read it.
+    const visible = presenceVisibleNow();
+    if (visible === "not_member") return PRESENCE_NOT_PRIVATE_HOLD;
+    if (visible === "not_answered" && visibility.state === "not_answered") {
+      return `Session presence was not sent: MindGraph Cloud did not answer whether it keeps presence private to you (HTTP ${visibility.status}). ${PRESENCE_ASKED_AGAIN_TEXT}.`;
+    }
+    if (visible === "contradicted") return PRESENCE_CONTRADICTED_HOLD;
+    if (visible === "answer_unreadable") return PRESENCE_ANSWER_UNREADABLE_HOLD;
     if (presenceRefusedUntil > t) {
       return "Session presence was not sent: MindGraph Cloud does not permit this member to publish it.";
+    }
+    if (visible === "checking") {
+      return "Session presence was not sent: MindGraph Cloud could not be asked whether it keeps presence private; it is asked again later.";
     }
     if (presenceRetry.retryAt > t) {
       return "Session presence was not sent: MindGraph Cloud failed recently; it is retried later.";
     }
     return undefined;
+  }
+
+  function presenceStatus(t: number): ShellPresenceStatus {
+    const confirmedAt = visibility.state === "member" ? new Date(visibility.confirmedAt).toISOString() : null;
+    const held = (reason: ShellPresenceHoldReason): ShellPresenceStatus => ({ state: "held", reason, confirmedAt });
+    const blocked = backgroundBlock();
+    if (blocked) return held(blocked);
+    const visible = presenceVisibleNow();
+    if (visible === "not_member") return held("not_private");
+    if (visible === "not_answered" && visibility.state === "not_answered") {
+      return { ...held("not_answered"), httpStatus: visibility.status };
+    }
+    if (visible === "contradicted" || visible === "answer_unreadable") return held(visible);
+    if (presenceRefusedUntil > t) return held("refused");
+    if (visible === "checking") return held("checking");
+    if (presenceRetry.retryAt > t) return held("retrying");
+    return { state: "published", reason: null, confirmedAt };
   }
 
   /** The RPC error for a session control while the sign-in or the quota holds calls back. */
@@ -1559,26 +2015,43 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (disconnected) {
       return { connected: false, authMode: "none" };
     }
-    const status = readConnectionStatus();
-    if (status.connected) noteConnection(status);
+    const { status, key } = readSignIn();
+    if (key !== undefined) noteConnection(key);
     if (!status.connected) {
       // Credentials were removed externally; clear cached in-memory snapshot immediately.
       snapshot = undefined;
       sessionPresence = [];
       activeProject = null;
       presenceUpdatedAt = null;
-      lastPushedPresenceHash = null;
-      lastPushedPresenceAtMs = 0;
+      sent = undefined;
       cachedDeviceCommands = [];
     }
     return status;
   }
 
+  /**
+   * Whether `desktop disconnect` is removing the sign-in with this key. The
+   * service then does not connect on it again, so nothing goes out on it,
+   * until the command says it is done, another sign-in is the stored one, or
+   * `DISCONNECT_HOLD_MS` has passed without the command finishing. A sign-in
+   * that is given its local id meanwhile is still the one being removed.
+   */
+  function leavingNow(key: string | undefined): boolean {
+    if (!leaving) return false;
+    if (key !== undefined && sameSignIn(leaving.signIn, key) && monotonic() < leaving.until) return true;
+    leaving = undefined;
+    return false;
+  }
+
   function clearOnDisconnect(): void {
-    const shouldClearUpstream =
-      !disconnected &&
-      (presencePushInFlight || (lastPushedPresenceHash !== null && sessionPresence.length > 0)) &&
-      readConnectionStatus().connected;
+    // Cloud may hold sessions from a push still going out, from the last one
+    // it took, from one whose answer could not be read, or from one whose
+    // withdrawal it has not taken yet.
+    const unread = connectionKey !== undefined && unreadableAnswers.has(connectionKey) ? connectionKey : undefined;
+    const pending = connectionKey !== undefined && withdrawal?.signIn === connectionKey ? connectionKey : undefined;
+    const withdrawFrom = disconnected
+      ? undefined
+      : (pushingOn ?? (sent && sent.count > 0 ? sent.signIn : undefined) ?? unread ?? pending);
     disconnected = true;
     snapshot = undefined;
     feedUnsupported = undefined;
@@ -1587,22 +2060,144 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     connectionKey = undefined;
     sessionPresence = [];
     presenceUpdatedAt = null;
-    lastPushedPresenceHash = null;
-    lastPushedPresenceAtMs = 0;
     cachedDeviceCommands = [];
     stopPolling();
     clearShellRuntimeState(env);
     runtime = { v: 1, notifiedEpisodes: [], dismissedEpisodes: [] };
-    if (shouldClearUpstream) {
-      presenceQueue = presenceQueue
-        .catch(() => undefined)
-        .then(async () => {
-          try {
-            await pushPresence([]);
-          } catch {
-            // Best-effort upstream wipe; never block or fail local disconnect.
-          }
-        });
+    if (withdrawFrom !== undefined) {
+      // Never blocks or fails the local disconnect.
+      presenceQueue = presenceQueue.catch(() => undefined).then(() => withdrawPresence(withdrawFrom));
+    }
+  }
+
+  /**
+   * Replace what Cloud holds with an empty list, which carries nothing about
+   * a session. It goes out on the sign-in that got the sessions and on no
+   * other: when that sign-in is gone nothing is sent, and Cloud's copy ends
+   * with its lease. A try that Cloud fails to take is made again later,
+   * `PRESENCE_WITHDRAW_ATTEMPTS` times in all. Never throws.
+   */
+  async function withdrawPresence(signIn: string, attempt = 1): Promise<void> {
+    withdrawal = undefined;
+    if (readSignIn().key !== signIn) return;
+    try {
+      await pushPresence([], signIn);
+    } catch (error) {
+      const kind = classifyShellError(error);
+      if (kind !== "server" && kind !== "network") return;
+      if (attempt < PRESENCE_WITHDRAW_ATTEMPTS) {
+        withdrawal = { signIn, attempts: attempt, retryAt: now() + shellBackoffMs(attempt) };
+        return;
+      }
+      note(
+        "presence withdrawal",
+        `MindGraph Cloud did not take the empty list that replaces the session presence it holds (${errorText(error)}); its copy ends with its lease.`,
+      );
+    }
+  }
+
+  /** Send a withdrawal Cloud failed to take again, once its wait is over. */
+  async function retryWithdrawal(t: number): Promise<void> {
+    if (!withdrawal || withdrawal.retryAt > t || backgroundBlock()) return;
+    await withdrawPresence(withdrawal.signIn, withdrawal.attempts + 1);
+  }
+
+  /**
+   * Bring Cloud's copy of session presence in line with `records`: asks Cloud
+   * who can read presence when that is due, and sends only on the sign-in
+   * that was asked. A `renewal` comes from the service's own schedule, not a
+   * publisher: it only sends again what this sign-in's Cloud already took,
+   * and asks nothing. Runs inside the presence queue.
+   */
+  async function syncPresence(
+    records: SessionPresenceRecord[],
+    hash: string,
+    t: number,
+    renewal = false,
+  ): Promise<{ synced: boolean; error?: string }> {
+    const outcome = await sendPresence(records, hash, t, renewal);
+    await retryWithdrawal(t);
+    return outcome;
+  }
+
+  async function sendPresence(
+    records: SessionPresenceRecord[],
+    hash: string,
+    t: number,
+    renewal: boolean,
+  ): Promise<{ synced: boolean; error?: string }> {
+    // Read the sign-in again: it may have been removed or replaced while this
+    // waited behind an earlier push, and what the old sign-in's Cloud said
+    // about presence does not carry over.
+    const live = currentConnection();
+    const signIn = connectionKey;
+    if (!live.connected || signIn === undefined) {
+      return { synced: false, error: "MindGraph disconnected during presence sync." };
+    }
+    const taken = sent?.signIn === signIn ? sent : undefined;
+    const unrenewedFor = taken && taken.count > 0 && records.length > 0 ? since(taken, t) : 0;
+    if (renewal) {
+      if (!taken || unrenewedFor < renewWithinMs(taken) || presenceVisibleNow() !== "member") return { synced: false };
+      // A publisher that stopped reporting is not renewed for ever: its sessions end with Cloud's lease.
+      if (!reported || since(reported, t) >= PRESENCE_ACTIVE_WINDOW_MS) return { synced: false };
+      // A renewal that failed is not tried again on every tick.
+      if (renewalTried && since(renewalTried, t) < PRESENCE_RENEW_MIN_MS) return { synced: false };
+    } else {
+      // Unchanged presence is sent again only to renew its lease.
+      const due = taken !== undefined && unrenewedFor >= Math.min(cadence().keepaliveMs, renewWithinMs(taken));
+      if (taken?.hash === hash && !due) return { synced: true };
+      await ensurePresenceVisibility(t);
+    }
+    // Held back, not lost: the next publish after the hold sends it.
+    const held = presenceHold(t);
+    if (held) return { synced: false, error: held };
+    if (connectionKey !== signIn) {
+      return { synced: false, error: "MindGraph's sign-in changed during presence sync; nothing was sent." };
+    }
+    pushingOn = signIn;
+    const sentAt = mark(t);
+    if (renewal) renewalTried = sentAt;
+    try {
+      const ack = await pushPresence(clonePresenceRecords(records), signIn);
+      unreadableAnswers.delete(signIn);
+      const said = ack ? ack.presenceVisibility : null;
+      if (!opts.presencePrivate && said !== PRESENCE_VISIBILITY_MEMBER) {
+        // Cloud took the push without saying that other members cannot read
+        // it: replace what it now holds with an empty list, and send this
+        // sign-in nothing more.
+        contradicted(signIn, said === null ? "absent" : "other_value");
+        if (records.length > 0) await withdrawPresence(signIn);
+        return { synced: false, error: PRESENCE_CONTRADICTED_HOLD };
+      }
+      if (!disconnected && connectionKey === signIn) {
+        sent = { ...sentAt, signIn, hash, count: records.length, ...(ack?.leaseMs ? { leaseMs: ack.leaseMs } : {}) };
+      }
+      // What Cloud has just taken stands in place of anything an empty list was to replace.
+      if (withdrawal?.signIn === signIn) withdrawal = undefined;
+      presenceRetry.failures = 0;
+      presenceRetry.retryAt = 0;
+      logged.delete("presence");
+      return { synced: true };
+    } catch (error) {
+      if (error instanceof ShellHttpError && isViewerDenied(error.status, error.body)) {
+        presenceRefusedUntil = t + DEVICE_ROUTE_RECHECK_MS;
+        note(
+          "presence",
+          "MindGraph Cloud does not permit this member to publish session presence (read-only viewer).",
+        );
+      } else if (cloudFailure("presence", error) === "server") {
+        presenceRetry.failures += 1;
+        presenceRetry.retryAt = t + shellBackoffMs(presenceRetry.failures);
+      }
+      if (error instanceof PresenceAnswerUnreadableError) await unreadableAnswer(signIn, t);
+      return {
+        synced: false,
+        error:
+          boundedString(error instanceof Error ? error.message : String(error), 200) ||
+          "Upstream presence sync failed.",
+      };
+    } finally {
+      pushingOn = undefined;
     }
   }
 
@@ -1687,14 +2282,16 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       counts,
       feed: feedSupport(status),
       sync: syncStatus(t),
+      presence: presenceStatus(t),
       ...(activeProject ? { activeProject: { ...activeProject } } : {}),
     };
   }
 
   async function runSyncOnce(): Promise<ShellSyncResult> {
-    const liveStatus = readConnectionStatus();
-    if (!liveStatus.connected) {
-      clearOnDisconnect();
+    const { status: liveStatus, key: liveKey } = readSignIn();
+    const beingRemoved = leavingNow(liveKey);
+    if (!liveStatus.connected || liveKey === undefined || beingRemoved) {
+      if (!beingRemoved) clearOnDisconnect();
       return {
         synced: false,
         connected: false,
@@ -1706,7 +2303,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     }
 
     disconnected = false;
-    noteConnection(liveStatus);
+    noteConnection(liveKey);
     runtime = loadShellRuntimeState(env);
 
     // Nothing goes to Cloud while the sign-in needs renewing or the quota pause holds.
@@ -2042,59 +2639,13 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           sessionPresence = sanitized;
           presenceUpdatedAt = updatedAt;
           presenceUpdatedAtMs = nowMs;
-          const keepaliveMs = cadence().keepaliveMs;
-
+          reported = mark(nowMs);
           const payloadHash = hashPresencePayload(sanitized);
-          let cloudSynced = true;
-          let cloudError: string | undefined;
-
+          let outcome: { synced: boolean; error?: string } = { synced: true };
           const pushTask = presenceQueue
             .catch(() => undefined)
             .then(async () => {
-              if (disconnected) {
-                cloudSynced = false;
-                cloudError = "MindGraph disconnected during presence sync.";
-                return;
-              }
-              const leaseKeepaliveDue =
-                sanitized.length > 0 && nowMs - lastPushedPresenceAtMs >= keepaliveMs;
-              if (payloadHash !== lastPushedPresenceHash || leaseKeepaliveDue) {
-                // Held back, not lost: the next publish after the hold sends it.
-                const held = presenceHold(nowMs);
-                if (held) {
-                  cloudSynced = false;
-                  cloudError = held;
-                  return;
-                }
-                presencePushInFlight = true;
-                try {
-                  await pushPresence(clonePresenceRecords(sanitized));
-                  if (!disconnected) {
-                    lastPushedPresenceHash = payloadHash;
-                    lastPushedPresenceAtMs = nowMs;
-                  }
-                  presenceRetry.failures = 0;
-                  presenceRetry.retryAt = 0;
-                  logged.delete("presence");
-                } catch (error) {
-                  cloudSynced = false;
-                  cloudError =
-                    boundedString(error instanceof Error ? error.message : String(error), 200) ||
-                    "Upstream presence sync failed.";
-                  if (error instanceof ShellHttpError && isViewerDenied(error.status, error.body)) {
-                    presenceRefusedUntil = nowMs + DEVICE_ROUTE_RECHECK_MS;
-                    note(
-                      "presence",
-                      "MindGraph Cloud does not permit this member to publish session presence (read-only viewer).",
-                    );
-                  } else if (cloudFailure("presence", error) === "server") {
-                    presenceRetry.failures += 1;
-                    presenceRetry.retryAt = nowMs + shellBackoffMs(presenceRetry.failures);
-                  }
-                } finally {
-                  presencePushInFlight = false;
-                }
-              }
+              outcome = await syncPresence(sanitized, payloadHash, nowMs);
             });
           presenceQueue = pushTask;
           await pushTask;
@@ -2103,8 +2654,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
             accepted: sanitized.length,
             deviceId,
             updatedAt,
-            cloudSynced,
-            ...(cloudError ? { cloudError } : {}),
+            cloudSynced: outcome.synced,
+            ...(outcome.error ? { cloudError: outcome.error } : {}),
           };
           return { id, ok: true, result };
         }
@@ -2386,7 +2937,16 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         }
 
         case "disconnect": {
+          // `withdraw` comes from a caller that is about to remove the stored
+          // sign-in, which is still there: the next tick must not connect on
+          // it again and send its sessions. The plain request that follows
+          // says the sign-in is gone.
+          const stored = params.withdraw === true ? readSignIn().key : undefined;
+          leaving = stored === undefined ? undefined : { signIn: stored, until: monotonic() + DISCONNECT_HOLD_MS };
           clearOnDisconnect();
+          // Such a caller is answered only once the withdrawal has gone out
+          // with the sign-in, or been given up.
+          if (params.withdraw === true) await presenceQueue.catch(() => undefined);
           return { id, ok: true, result: { disconnected: true } };
         }
 
@@ -2612,6 +3172,20 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     return due.length;
   }
 
+  function renewPresenceIfDue(): Promise<boolean> {
+    const task = presenceQueue
+      .catch(() => undefined)
+      .then(async () => {
+        const records = sessionPresence;
+        return (await syncPresence(records, hashPresencePayload(records), now(), true)).synced;
+      });
+    presenceQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
   function getState(): ShellDaemonState {
     const status = currentConnection();
     return {
@@ -2635,6 +3209,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     syncIfDue,
     refreshTokenIfDue,
     refreshRecognitionsIfDue,
+    renewPresenceIfDue,
     clearOnDisconnect,
     getState,
   };
@@ -2647,11 +3222,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 export async function queryShellDaemon<T = unknown>(
   socketPath: string,
   request: ShellRpcRequest,
-  timeoutMs = 5_000,
+  /** How long to wait for the answer, in milliseconds, or a signal that ends the wait. */
+  wait: number | AbortSignal = 5_000,
 ): Promise<ShellRpcResponse<T>> {
   if (!path.isAbsolute(socketPath)) {
     throw new Error(`queryShellDaemon requires an absolute Unix socket path, got: ${socketPath}`);
   }
+  const waited = (ms?: number) => new Error(`Timed out waiting for shell daemon response${ms === undefined ? "" : ` after ${ms}ms`}.`);
+  if (typeof wait !== "number" && wait.aborted) throw waited();
 
   return new Promise<ShellRpcResponse<T>>((resolve, reject) => {
     const socket = net.createConnection({ path: socketPath });
@@ -2662,6 +3240,7 @@ export async function queryShellDaemon<T = unknown>(
 
     const cleanup = () => {
       clearTimeout(timer);
+      if (typeof wait !== "number") wait.removeEventListener("abort", giveUp);
       socket.removeAllListeners();
     };
 
@@ -2681,9 +3260,9 @@ export async function queryShellDaemon<T = unknown>(
       resolve(response);
     };
 
-    const timer = setTimeout(() => {
-      fail(new Error(`Timed out waiting for shell daemon response after ${timeoutMs}ms.`));
-    }, timeoutMs);
+    const giveUp = () => fail(waited(typeof wait === "number" ? wait : undefined));
+    const timer = typeof wait === "number" ? setTimeout(giveUp, wait) : undefined;
+    if (typeof wait !== "number") wait.addEventListener("abort", giveUp, { once: true });
 
     socket.once("connect", () => {
       socket.write(`${JSON.stringify(request)}\n`);

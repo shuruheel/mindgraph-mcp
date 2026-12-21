@@ -278,10 +278,10 @@ describe("Omarchy shell widgets & blocker interruption engine", () => {
     expect(fs.statSync(shellCadencePath(env)).mode & 0o777).toBe(0o600);
     expect(SHELL_CADENCES).toEqual({
       normal: { activeMs: 60_000, idleMs: 600_000, keepaliveMs: 60_000 },
-      slow: { activeMs: 300_000, idleMs: 1_800_000, keepaliveMs: 300_000 },
+      slow: { activeMs: 300_000, idleMs: 1_800_000, keepaliveMs: 120_000 },
     });
     expect(describeShellCadence("slow")).toBe(
-      "Shell cadence: slow. The work feed syncs every 5 minutes while a coding session is active or the panel is open, and every 30 minutes otherwise. Session presence is renewed every 5 minutes.",
+      "Shell cadence: slow. The work feed syncs every 5 minutes while a coding session is active or the panel is open, and every 30 minutes otherwise. Session presence is renewed every 2 minutes.",
     );
     fs.writeFileSync(shellCadencePath(env), "{broken");
     expect(loadShellCadence(env)).toBe("normal");

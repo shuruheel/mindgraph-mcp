@@ -104,6 +104,10 @@ o.bind("SUPER + ALT + SHIFT + R", "Resume MindGraph project", "omarchy-launch-tu
 
 [Omarchy menu and keybinding reference](https://omarchy.org/manual/dotfiles/) · [Omarchy agent setup](https://omarchy.org/manual/ai/)
 
+### Session presence
+
+The background service (`mindgraph-shell.service`) can show your running coding sessions in the MindGraph dashboard when a tool on your desktop reports them to it. A session's presence carries its repository origin, goal, branch and next steps. Before the first send, the service asks MindGraph Cloud who can read presence, and it sends only while Cloud answers that presence is visible to you, and to your organization's owners and admins, and to no one else. A server that does not say so, or that refuses the question, gets nothing; it is asked again after an hour, when there is presence to send. If Cloud takes presence without saying so again, the service replaces what Cloud holds with an empty list and sends nothing more on that sign-in until the service is restarted. If Cloud's answers to presence cannot be read three times in a row, the service withdraws it the same way and asks Cloud again after an hour, when there is presence to send. The service renews the sessions Cloud holds at least every two minutes, so that a session whose tool reports rarely stays listed, and stops ten minutes after the tool's last report. `mindgraph-mcp desktop status` says whether presence is published or held.
+
 ### Cursor (local server)
 
 ```bash

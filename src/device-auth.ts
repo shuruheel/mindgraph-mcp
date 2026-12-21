@@ -36,6 +36,14 @@ export const LOCK_STALE_AGE_MS = REFRESH_TIMEOUT_MS + 5_000;
 /** How long a caller waits for another process's refresh. Longer than the
  * refresh timeout, so a slow but successful refresh is not cut off. */
 export const LOCK_WAIT_MS = 25_000;
+/** How long a disconnect waits for the revocation endpoint's answer. */
+export const REVOKE_TIMEOUT_MS = 8_000;
+/**
+ * How long a disconnect waits for a token renewal in flight before it removes
+ * the sign-in anyway. Shorter than `LOCK_WAIT_MS`, so that the command is done
+ * before the shell service connects on the sign-in again (`DISCONNECT_HOLD_MS`).
+ */
+export const REVOKE_LOCK_WAIT_MS = 10_000;
 
 export interface DeviceAuthRecord {
   v: 1;
@@ -44,6 +52,13 @@ export interface DeviceAuthRecord {
   orgId?: string;
   accountId?: string;
   grantId?: string;
+  /**
+   * A random id of this sign-in, made on this machine when the sign-in was
+   * written and kept when its tokens are renewed. A new sign-in has a new
+   * one, also for the same account. It tells two sign-ins apart and goes
+   * nowhere else: into no request, log or printed status.
+   */
+  signInId?: string;
   clientId: string;
   accessToken: string;
   refreshToken?: string;
@@ -377,15 +392,90 @@ export function clearDeviceAuth(env: NodeJS.ProcessEnv = process.env): boolean {
   return existed;
 }
 
-export function desktopConnectionStatus(
+/** The local id of a new browser sign-in (`DeviceAuthRecord.signInId`). */
+export function newSignInId(): string {
+  return crypto.randomUUID();
+}
+
+function signInIdOf(record: DeviceAuthRecord): string | undefined {
+  return typeof record.signInId === "string" && record.signInId ? record.signInId : undefined;
+}
+
+/**
+ * Give the stored browser sign-in a local id when it has none, as a record
+ * written by an earlier version does, and return the stored record. Called
+ * holding the token lock, and reads the file itself, so two processes never
+ * give one sign-in two ids. A refusal recorded against the file moves with
+ * it. A store that cannot be written leaves the record as it is.
+ */
+function identified(env: NodeJS.ProcessEnv): DeviceAuthRecord | undefined {
+  const latest = loadDeviceAuth(env);
+  if (!latest || signInIdOf(latest)) return latest;
+  const refused = desktopSignInRequired(env);
+  const updated: DeviceAuthRecord = { ...latest, signInId: newSignInId() };
+  try {
+    const stamp = fileStamp(saveDeviceAuth(updated, env));
+    if (refused && stamp) persistSignInRequired(env, refused.reason, stamp, refused.at);
+  } catch {
+    return latest;
+  }
+  return updated;
+}
+
+/** Where the local id is in a sign-in's key (`desktopSignInKey`). */
+const SIGN_IN_ID_AT = 4;
+
+/**
+ * What tells one sign-in from another. A browser sign-in: the server, the
+ * organization, the account and the sign-in's local id (`signInId`), which a
+ * renewal keeps and a new sign-in never shares; not its grant, and never its
+ * access token. An API key names no account, so it is told apart by a
+ * SHA-256 of the key, never by the key itself. For comparing in memory: it
+ * belongs in no log, answer or file.
+ */
+export function desktopSignInKey(signIn: {
+  authMode: DesktopConnectionStatus["authMode"];
+  baseUrl?: string;
+  orgId?: string;
+  accountId?: string;
+  signInId?: string;
+  /** The API key or access token the sign-in sends. */
+  credential?: string;
+}): string {
+  const byCredential = signIn.authMode === "api_key";
+  return JSON.stringify([
+    signIn.authMode,
+    normalizeBaseUrl(signIn.baseUrl ?? ""),
+    signIn.orgId ?? "",
+    signIn.accountId ?? "",
+    signIn.authMode === "device_grant" ? (signIn.signInId ?? "") : "",
+    byCredential && signIn.credential ? crypto.createHash("sha256").update(signIn.credential).digest("hex") : "",
+  ]);
+}
+
+/**
+ * Whether the sign-in with the key `now` is the one that had the key `then`:
+ * the same key, or a sign-in that had no local id then and has been given
+ * one since.
+ */
+export function sameSignIn(then: string, now: string): boolean {
+  if (then === now) return true;
+  const parts = JSON.parse(now) as string[];
+  parts[SIGN_IN_ID_AT] = "";
+  return then === JSON.stringify(parts);
+}
+
+/** The stored sign-in's status and its key (`desktopSignInKey`), from one
+ * read of the files. There is no key while signed out. */
+export function desktopSignIn(
   env: NodeJS.ProcessEnv = process.env,
   cloudApi = "https://api.mindgraph.cloud",
   cloudDashboard = "https://mindgraph.cloud",
-): DesktopConnectionStatus {
+): { status: DesktopConnectionStatus; key: string | undefined } {
   const device = loadDeviceAuth(env);
   if (device) {
     const needsSignIn = desktopSignInRequired(env);
-    return {
+    const status: DesktopConnectionStatus = {
       connected: true,
       authMode: "device_grant",
       baseUrl: device.baseUrl,
@@ -396,27 +486,39 @@ export function desktopConnectionStatus(
       expiresAt: device.expiresAt,
       ...(needsSignIn ? { needsSignIn } : {}),
     };
+    // The local id is in the key and not in the status, which is printed.
+    return { status, key: desktopSignInKey({ ...status, signInId: signInIdOf(device) }) };
   }
   const hook = loadHookEnv(mindgraphConfigDir(env).dir);
   if (hook.apiKey) {
-    return {
+    const status: DesktopConnectionStatus = {
       connected: true,
       authMode: "api_key",
       baseUrl: hook.baseUrl || cloudApi,
       dashboardUrl: cloudDashboard,
       orgId: hook.orgId,
     };
+    return { status, key: desktopSignInKey({ ...status, credential: hook.apiKey }) };
   }
   if (hook.baseUrl && isLoopbackUrl(hook.baseUrl)) {
-    return {
+    const status: DesktopConnectionStatus = {
       connected: true,
       authMode: "loopback",
       baseUrl: hook.baseUrl,
       dashboardUrl: cloudDashboard,
       orgId: hook.orgId,
     };
+    return { status, key: desktopSignInKey(status) };
   }
-  return { connected: false, authMode: "none" };
+  return { status: { connected: false, authMode: "none" }, key: undefined };
+}
+
+export function desktopConnectionStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  cloudApi = "https://api.mindgraph.cloud",
+  cloudDashboard = "https://mindgraph.cloud",
+): DesktopConnectionStatus {
+  return desktopSignIn(env, cloudApi, cloudDashboard).status;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -902,6 +1004,15 @@ export async function defaultRefreshGrant(
  *   changes (see `desktopSignInRequired`).
  * - SIGTERM, SIGINT and SIGHUP during a refresh wait until it has settled and
  *   the rotated pair is saved.
+ * - The account, grant and local sign-in id are those of the record the
+ *   token was read from, which may not be the one an earlier read of the
+ *   file saw. A browser record with no local id is given one first, under
+ *   the lock (not with `refresh: "never"`, nor in a store that cannot be
+ *   written). The id is for telling sign-ins apart: never send, log or
+ *   print it.
+ * - A refresh saves its new pair only while the stored record is still the
+ *   sign-in it refreshed: after a disconnect or another sign-in the pair is
+ *   dropped, so a removed sign-in is not written back.
  */
 export async function getValidDesktopToken(
   env: NodeJS.ProcessEnv = process.env,
@@ -918,10 +1029,31 @@ export async function getValidDesktopToken(
     refreshTimeoutMs?: number;
     monotonic?: MonotonicClock;
   } = {},
-): Promise<{ token: string; authMode: "device_grant" | "api_key"; baseUrl: string; orgId?: string } | undefined> {
+): Promise<
+  | {
+      token: string;
+      authMode: "device_grant" | "api_key";
+      baseUrl: string;
+      orgId?: string;
+      accountId?: string;
+      grantId?: string;
+      signInId?: string;
+    }
+  | undefined
+> {
   const now = opts.now ?? (() => Date.now());
   const skewMs = opts.skewMs ?? REFRESH_SKEW_MS;
-  const current = loadDeviceAuth(env);
+  const lock: TokenLockOptions = { staleAgeMs: opts.staleLockMs, waitMs: opts.lockWaitMs, monotonic: opts.monotonic };
+  let current = loadDeviceAuth(env);
+  if (current && !signInIdOf(current) && opts.refresh !== "never") {
+    try {
+      current = await withTokenLock(env, async () => identified(env), lock);
+    } catch (error) {
+      if (error instanceof DesktopCredentialError) throw error;
+      // The lock cannot be made in a store that cannot be written: the token
+      // still works, for a call that need not tell sign-ins apart.
+    }
+  }
 
   if (!current) {
     const hook = loadHookEnv(mindgraphConfigDir(env).dir);
@@ -939,6 +1071,9 @@ export async function getValidDesktopToken(
     authMode: "device_grant" as const,
     baseUrl: record.baseUrl,
     orgId: record.orgId,
+    accountId: record.accountId,
+    grantId: record.grantId,
+    signInId: signInIdOf(record),
   });
 
   if (current.expiresAt - now() > skewMs) return usable(current);
@@ -956,6 +1091,8 @@ export async function getValidDesktopToken(
       async () => {
         const file = deviceAuthPath(env);
         for (let attempt = 0; ; attempt += 1) {
+          // Another sign-in may have been stored meanwhile, by a version that gives it no local id.
+          identified(env);
           // Double-check after acquiring lock: another process may have just rotated it.
           const stamp = fileStamp(file);
           const latest = loadDeviceAuth(env);
@@ -988,6 +1125,17 @@ export async function getValidDesktopToken(
             }
             throw error;
           }
+          // A disconnect or another sign-in may have replaced the record while
+          // the token endpoint answered. The new pair belongs to a sign-in
+          // that is no longer the stored one: it is dropped, not saved.
+          const stored = loadDeviceAuth(env);
+          if (!stored) {
+            throw new DesktopCredentialError("needs_sign_in", "MindGraph was disconnected while refreshing credentials.");
+          }
+          if (signInIdOf(stored) !== signInIdOf(latest)) {
+            if (attempt === 0) continue;
+            throw new DesktopCredentialError("unreachable", "MindGraph's sign-in changed while refreshing credentials.");
+          }
           const updated: DeviceAuthRecord = {
             ...latest,
             accessToken: next.accessToken,
@@ -1000,7 +1148,7 @@ export async function getValidDesktopToken(
           return updated;
         }
       },
-      { staleAgeMs: opts.staleLockMs, waitMs: opts.lockWaitMs, monotonic: opts.monotonic },
+      lock,
     );
   } finally {
     // After the rotated pair is saved and the lock released: an exit signal
@@ -1012,14 +1160,58 @@ export async function getValidDesktopToken(
 }
 
 /**
+ * Run `work`, which replaces or removes the stored sign-in, holding the token
+ * lock: a renewal, or a first local id being given, that read the sign-in
+ * before is then done, and cannot write it back afterwards. When the lock
+ * cannot be had `work` runs all the same: a renewal that holds it finds the
+ * sign-in changed when it re-reads, and drops its pair.
+ */
+export async function changeStoredSignIn<T>(
+  env: NodeJS.ProcessEnv,
+  work: () => T | Promise<T>,
+  lock: TokenLockOptions = {},
+): Promise<T> {
+  // Resolved here, so that a refused home stops the call and is not taken
+  // for a lock that cannot be had.
+  tokenLockPath(env);
+  let locked = false;
+  try {
+    return await withTokenLock(
+      env,
+      async () => {
+        locked = true;
+        return work();
+      },
+      lock,
+    );
+  } catch (error) {
+    if (locked) throw error;
+    return work();
+  }
+}
+
+/**
  * Best-effort RFC 7009 remote grant revocation followed by guaranteed local
  * device-auth deletion. Offline failures still clear local state immediately
  * and report `pendingRemoteRevocation: true`.
+ *
+ * It holds the token lock from reading the record to removing it, so a
+ * renewal in flight saves its pair first and that pair's token is the one
+ * revoked. It waits `REVOKE_LOCK_WAIT_MS` for the lock, and when the lock
+ * cannot be had the sign-in is removed all the same (`changeStoredSignIn`).
  */
 export async function revokeDeviceAuth(
   env: NodeJS.ProcessEnv = process.env,
   fetchFn: typeof fetch = fetch,
+  lock: TokenLockOptions = {},
 ): Promise<RevokeResult> {
+  return changeStoredSignIn(env, () => revokeStored(env, fetchFn), {
+    ...lock,
+    waitMs: lock.waitMs ?? REVOKE_LOCK_WAIT_MS,
+  });
+}
+
+async function revokeStored(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promise<RevokeResult> {
   const current = loadDeviceAuth(env);
   if (!current) {
     return { localCleared: false, remoteRevoked: false, pendingRemoteRevocation: false };
@@ -1041,7 +1233,7 @@ export async function revokeDeviceAuth(
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body,
       redirect: "error",
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
     });
     if (res.ok) {
       remoteRevoked = true;

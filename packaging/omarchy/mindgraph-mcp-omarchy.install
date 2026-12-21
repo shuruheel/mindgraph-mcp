@@ -11,8 +11,8 @@ _run_user_systemctl() {
 post_install() {
   _run_user_systemctl "daemon-reload"
   # The shell daemon is not turned on here: MindGraph's setup (desktop welcome)
-  # turns it on for the person who signs in. It publishes no session presence
-  # until MindGraph Cloud keeps presence private to its member.
+  # turns it on for the person who signs in. It sends session presence only
+  # to a MindGraph Cloud that says who can read it; see the text below.
   cat <<'EOF'
 ==> MindGraph for Omarchy installed.
     Open the app launcher (Super + Alt + Space) and choose MindGraph.
@@ -21,9 +21,10 @@ post_install() {
     Setup turns on the background shell daemon (bar sync, and the sign-in
     renewal session hooks rely on), or turn it on yourself:
       systemctl --user enable --now mindgraph-shell.service
-    It holds back session presence (each session's repository origin, goal,
-    branch and next steps), which every member of your MindGraph organization
-    could read, until MindGraph Cloud keeps presence private to its member.
+    It sends session presence (each session's repository origin, goal, branch
+    and next steps) only to a MindGraph Cloud that says presence is visible to
+    you, and to your organization's owners and admins, and to no one else; it
+    asks before the first send.
 EOF
 }
 
@@ -32,9 +33,11 @@ post_upgrade() {
   _run_user_systemctl "try-restart mindgraph-shell.service"
   cat <<'EOF'
 ==> Run /usr/bin/mindgraph-mcp desktop reconcile to move your apps to this version.
-    mindgraph-shell.service holds back session presence until MindGraph Cloud
-    keeps it private to its member. Session hooks rely on it to renew the
-    sign-in; to stop it anyway:
+    mindgraph-shell.service sends session presence (each session's repository
+    origin, goal, branch and next steps) only to a MindGraph Cloud that says
+    presence is visible to you, and to your organization's owners and admins,
+    and to no one else; it asks before the first send. Session hooks rely on
+    the service to renew the sign-in; to stop it anyway:
       systemctl --user disable --now mindgraph-shell.service
 EOF
 }

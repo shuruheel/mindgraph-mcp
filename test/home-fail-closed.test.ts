@@ -14,6 +14,7 @@ import {
   clearDeviceAuth,
   desktopConnectionStatus,
   getValidDesktopToken,
+  changeStoredSignIn,
   loadDeviceAuth,
   revokeDeviceAuth,
   saveDeviceAuth,
@@ -144,6 +145,10 @@ describe("a refused MINDGRAPH_HOME fails closed", () => {
     expectRefused("writeConsent", () => writeConsent(() => undefined, { env }));
     expectRefused("shell daemon", () => createShellDaemon({ env, notify: () => {} }));
     await expect(revokeDeviceAuth(env, async () => new Response(null, { status: 200 }))).rejects.toThrow(HOME_REFUSED);
+    // Not taken for a lock that cannot be had: what would change the sign-in does not run.
+    let changed = false;
+    await expect(changeStoredSignIn(env, () => void (changed = true))).rejects.toThrow(HOME_REFUSED);
+    expect(changed).toBe(false);
     await expect(getValidDesktopToken(env)).rejects.toThrow(HOME_REFUSED);
     await expect(resolveDesktopCredentials(env)).rejects.toThrow(HOME_REFUSED);
     // The consent store reports the refusal as "off everywhere" instead.

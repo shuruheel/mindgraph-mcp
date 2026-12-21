@@ -18,6 +18,9 @@ import {
   LOCK_STALE_AGE_MS,
   LOCK_WAIT_MS,
   REFRESH_TIMEOUT_MS,
+  REVOKE_LOCK_WAIT_MS,
+  changeStoredSignIn,
+  clearDeviceAuth,
   currentLockPlace,
   desktopConnectionStatus,
   desktopSignInRequired,
@@ -25,6 +28,7 @@ import {
   getValidDesktopToken,
   loadDeviceAuth,
   processStartTime,
+  revokeDeviceAuth,
   saveDeviceAuth,
   staleTokenLockReason,
   tokenLockPath,
@@ -57,7 +61,7 @@ beforeAll(() => {
 void (async () => {
   try {
     const result = await getValidDesktopToken(process.env);
-    process.stdout.write(JSON.stringify({ ok: true, token: result?.token ?? null }) + "\\n");
+    process.stdout.write(JSON.stringify({ ok: true, token: result?.token ?? null, signInId: result?.signInId ?? null }) + "\\n");
   } catch (error) {
     const e = error as { code?: string; message?: string };
     process.stdout.write(JSON.stringify({ ok: false, code: e?.code ?? null, message: String(e?.message) }) + "\\n");
@@ -89,7 +93,7 @@ afterEach(async () => {
 interface ChildResult {
   code: number | null;
   signal: NodeJS.Signals | null;
-  out: { ok: boolean; token?: string | null; code?: string | null } | undefined;
+  out: { ok: boolean; token?: string | null; signInId?: string | null; code?: string | null } | undefined;
 }
 
 function startHolder(): { child: ChildProcess; done: Promise<ChildResult> } {
@@ -473,6 +477,173 @@ describe("a refused sign-in stops refreshes in every process", () => {
     expect(result?.token).toBe(fresh.accessToken);
     expect(desktopSignInRequired(env)).toBeUndefined();
     expect(fs.existsSync(deviceAuthStatePath(env))).toBe(false);
+  });
+});
+
+describe("a stored sign-in that has no local id", () => {
+  /** A signed-in desktop as an earlier version stored it. */
+  function olderSession(): DeviceAuthRecord {
+    const { signInId: _signInId, ...record } = fake.issueDeviceSession();
+    saveDeviceAuth(record, env);
+    return record;
+  }
+
+  it("two readers that waited for the lock give it one id between them", async () => {
+    olderSession();
+    // Both have read the record without an id by the time either can take the lock.
+    const lock = writeLock(lockFor(process.pid));
+    const readers = [getValidDesktopToken(env), getValidDesktopToken(env)];
+    expect(loadDeviceAuth(env)?.signInId).toBeUndefined();
+    fs.rmSync(lock);
+    const [a, b] = await Promise.all(readers);
+    const id = loadDeviceAuth(env)?.signInId;
+    expect(id).toBeTruthy();
+    expect([a?.signInId, b?.signInId]).toEqual([id, id]);
+    expect(refreshes()).toBe(0);
+  });
+
+  it("two processes give it one id between them", async () => {
+    const before = olderSession();
+    const [a, b] = await Promise.all([startHolder().done, startHolder().done]);
+    const id = loadDeviceAuth(env)?.signInId;
+    expect(id).toBeTruthy();
+    expect(a.out).toEqual({ ok: true, token: before.accessToken, signInId: id });
+    expect(b.out).toEqual(a.out);
+  }, 30_000);
+});
+
+describe("a renewal while the sign-in is removed or replaced", () => {
+  /** A renewal whose answer from the token endpoint arrives when the test says. */
+  function renewalInFlight(monotonic?: () => bigint) {
+    let answer!: () => void;
+    let sent!: () => void;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    const out = new Promise<void>((resolve) => (sent = resolve));
+    const renewal = getValidDesktopToken(env, {
+      monotonic,
+      refresh: async () => {
+        sent();
+        await answered;
+        return { accessToken: "atk_renewed", refreshToken: "rtk_renewed", expiresAt: Date.now() + 3_600_000 };
+      },
+    });
+    return { renewal, out, answer };
+  }
+
+  function revoking() {
+    const tokens: Array<string | null> = [];
+    const fetchFn = (async (_url: unknown, init?: RequestInit) => {
+      tokens.push(new URLSearchParams(String(init?.body)).get("token"));
+      return new Response("", { status: 200 });
+    }) as typeof fetch;
+    return { tokens, fetchFn };
+  }
+
+  it("a disconnect waits for a renewal in flight, revokes the pair it saved, and the sign-in stays removed", async () => {
+    expiredSession();
+    const { renewal, out, answer } = renewalInFlight();
+    await out;
+    const { tokens, fetchFn } = revoking();
+    const revoke = revokeDeviceAuth(env, fetchFn);
+    answer();
+    expect((await renewal)?.token).toBe("atk_renewed");
+    expect(await revoke).toMatchObject({ localCleared: true, remoteRevoked: true });
+    expect(tokens).toEqual(["rtk_renewed"]);
+    expect(loadDeviceAuth(env)).toBeUndefined();
+    expect(fs.existsSync(tokenLockPath(env))).toBe(false);
+  });
+
+  it("a disconnect waits ten seconds for a renewal in flight, then removes the sign-in all the same, and the renewal does not write it back", async () => {
+    const before = expiredSession();
+    // One clock for the renewal's lock and for the disconnect, which finds it five seconds later at every look.
+    let at = 0n;
+    const { renewal, out, answer } = renewalInFlight(() => at);
+    await out;
+    const { tokens, fetchFn } = revoking();
+    const looked: bigint[] = [];
+    const waiting = () => {
+      looked.push(at);
+      at += 5_000n * MS;
+      return looked.at(-1)!;
+    };
+    expect(await revokeDeviceAuth(env, fetchFn, { monotonic: waiting })).toMatchObject({ localCleared: true, remoteRevoked: true });
+    // It waited its ten seconds and no longer: not until the lock was old enough to take over.
+    expect(looked.map((ns) => Number(ns / MS))).toEqual([0, 5_000, REVOKE_LOCK_WAIT_MS]);
+    expect(tokens).toEqual([before.refreshToken]);
+    expect(loadDeviceAuth(env)).toBeUndefined();
+
+    answer();
+    await expect(renewal).rejects.toMatchObject({ code: "needs_sign_in" });
+    expect(loadDeviceAuth(env)).toBeUndefined();
+  });
+
+  it("a renewal that starts while a disconnect is revoking waits for it, then makes no token call", async () => {
+    const before = expiredSession();
+    let answer!: (response: Response) => void;
+    let sent!: () => void;
+    const out = new Promise<void>((resolve) => (sent = resolve));
+    const tokens: Array<string | null> = [];
+    const revoke = revokeDeviceAuth(env, ((_url: unknown, init?: RequestInit) => {
+      tokens.push(new URLSearchParams(String(init?.body)).get("token"));
+      sent();
+      return new Promise<Response>((resolve) => (answer = resolve));
+    }) as typeof fetch);
+    await out;
+    let renewals = 0;
+    const renewal = getValidDesktopToken(env, {
+      refresh: async () => {
+        renewals += 1;
+        return { accessToken: "atk_renewed", refreshToken: "rtk_renewed", expiresAt: Date.now() + 3_600_000 };
+      },
+    });
+    answer(new Response("", { status: 200 }));
+    expect(await revoke).toMatchObject({ localCleared: true, remoteRevoked: true });
+    await expect(renewal).rejects.toMatchObject({ code: "needs_sign_in" });
+    // No pair was made that the disconnect did not revoke.
+    expect(renewals).toBe(0);
+    expect(tokens).toEqual([before.refreshToken]);
+    expect(loadDeviceAuth(env)).toBeUndefined();
+  });
+
+  it("a new sign-in stored while a renewal is in flight waits for it, and the renewal does not put the old one back", async () => {
+    const before = expiredSession();
+    const { renewal, out, answer } = renewalInFlight();
+    await out;
+    const next = fake.issueDeviceSession();
+    const stored = changeStoredSignIn(env, () => void saveDeviceAuth(next, env));
+    // The renewal holds the lock: the new sign-in is not written beneath it.
+    expect(loadDeviceAuth(env)?.signInId).toBe(before.signInId);
+    answer();
+    // The renewal ends as the old sign-in's, and what is stored in the end is the new one.
+    expect(await renewal).toMatchObject({ token: "atk_renewed", signInId: before.signInId });
+    await stored;
+    expect(loadDeviceAuth(env)).toMatchObject({ accessToken: next.accessToken, refreshToken: next.refreshToken, signInId: next.signInId });
+    expect(fs.existsSync(tokenLockPath(env))).toBe(false);
+  });
+
+  it("a sign-in removed without a disconnect while a renewal is in flight waits for it, and stays removed", async () => {
+    expiredSession();
+    const { renewal, out, answer } = renewalInFlight();
+    await out;
+    const removed = changeStoredSignIn(env, () => void clearDeviceAuth(env));
+    expect(loadDeviceAuth(env)).toBeDefined();
+    answer();
+    expect((await renewal)?.token).toBe("atk_renewed");
+    await removed;
+    expect(loadDeviceAuth(env)).toBeUndefined();
+    expect(fs.existsSync(tokenLockPath(env))).toBe(false);
+  });
+
+  it("a new sign-in is stored all the same when the lock cannot be had: the renewal drops its pair and gives that sign-in's token", async () => {
+    expiredSession();
+    const { renewal, out, answer } = renewalInFlight();
+    await out;
+    const next = fake.issueDeviceSession();
+    await changeStoredSignIn(env, () => void saveDeviceAuth(next, env), { waitMs: 0 });
+    expect(loadDeviceAuth(env)?.signInId).toBe(next.signInId);
+    answer();
+    expect(await renewal).toMatchObject({ token: next.accessToken, signInId: next.signInId });
+    expect(loadDeviceAuth(env)).toMatchObject({ accessToken: next.accessToken, refreshToken: next.refreshToken, signInId: next.signInId });
   });
 });
 

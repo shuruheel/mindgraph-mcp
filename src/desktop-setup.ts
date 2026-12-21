@@ -14,6 +14,7 @@ import { consentFor, loadConsentStore, writeConsent, type PinnedRepository } fro
 import { displayPath, runOn, type ConsentIo } from "./consent-cli.js";
 import { nodeGit, planConsent, printable, remoteRepositoryId } from "./consent-plan.js";
 import {
+  changeStoredSignIn,
   clearDeviceAuth,
   getValidDesktopToken,
   normalizeBaseUrl,
@@ -32,7 +33,10 @@ export type DesktopIo = Pick<ConsentIo, "ask" | "out" | "stdin" | "stdout" | "en
     choose?: (question: string, items: CheckboxItem[], footer?: string) => Promise<number[] | undefined>;
     /** How the apps' registered command is chosen: `devCommand` from an
      * interactive `desktop setup --dev-command`, and fakes in tests. */
-    agentCommand?: AgentCommandOptions };
+    agentCommand?: AgentCommandOptions;
+    /** The signal that ends `disconnect`'s wait for the shell service to
+     * withdraw session presence (tests); a three-second timeout by default. */
+    withdrawWaitSignal?: () => AbortSignal };
 export const CLOUD_API = "https://api.mindgraph.cloud";
 
 export function record(value: unknown): Record<string, unknown> {
@@ -248,21 +252,25 @@ export async function setupConnection(
         return;
       }
     }
-    checkConnection(io, saved);
     const dir = mindgraphConfigDir(io.env).dir;
-    if (deviceRecord) {
-      saveDeviceAuth(deviceRecord, io.env);
-      updateHookConfig(raw => {
-        delete raw.apiKey;
-        raw.baseUrl = next.baseUrl;
-        raw.agentId = next.agentId;
-        if (next.orgId) raw.orgId = next.orgId;
-        else delete raw.orgId;
-      }, { dir, env: io.env });
-    } else {
-      clearDeviceAuth(io.env);
-      saveHookEnv({ ...next, orgId: next.orgId ?? null }, dir);
-    }
+    // Holding the token lock: a renewal that read the sign-in being replaced
+    // is done first, and cannot write it back over the new connection.
+    await changeStoredSignIn(io.env, () => {
+      checkConnection(io, saved);
+      if (deviceRecord) {
+        saveDeviceAuth(deviceRecord, io.env);
+        updateHookConfig(raw => {
+          delete raw.apiKey;
+          raw.baseUrl = next.baseUrl;
+          raw.agentId = next.agentId;
+          if (next.orgId) raw.orgId = next.orgId;
+          else delete raw.orgId;
+        }, { dir, env: io.env });
+      } else {
+        clearDeviceAuth(io.env);
+        saveHookEnv({ ...next, orgId: next.orgId ?? null }, dir);
+      }
+    });
   }
   io.out(printable(`Verified graph access at ${new URL(next.baseUrl).host} · ${next.orgId || "this connection's default organization"}`));
   return next;

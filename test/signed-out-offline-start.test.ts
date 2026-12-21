@@ -13,7 +13,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { runDesktop } from "../src/desktop.js";
 import type { DesktopIo } from "../src/desktop-setup.js";
-import { loadDeviceAuth, saveDeviceAuth } from "../src/device-auth.js";
+import { loadDeviceAuth, saveDeviceAuth, tokenLockPath } from "../src/device-auth.js";
 import { CONSENT_OFF_INSTRUCTION } from "../src/instructions.js";
 import { NEEDS_SIGN_IN_TEXT, UNREACHABLE_TEXT } from "../src/sign-in-refusal.js";
 import { built, git, makeRepo, tempDir } from "./fixtures/consent.js";
@@ -186,6 +186,18 @@ async function welcome(s: Setup): Promise<string[]> {
   expect(answers).toEqual([]);
   return shown;
 }
+
+describe("a sign-in from welcome", () => {
+  it("is stored holding the token lock: a lock that a process which is gone left behind is cleared away", async () => {
+    const s = await setup();
+    const lock = tokenLockPath(s.env);
+    fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(lock, "999999:crashed\n", { mode: 0o600 });
+    await welcome(s);
+    expect(loadDeviceAuth(s.env)?.baseUrl).toBe(s.fake.baseUrl);
+    expect(fs.existsSync(lock)).toBe(false);
+  });
+});
 
 describe.runIf(built(CLI))("desktop-agent with no usable sign-in", () => {
   it.each(["claude-code", "codex"])(

@@ -25,7 +25,7 @@ import { clearRecognitions, loadRecognitionEntries } from "./recognition-store.j
 import { desktopConnectionStatus, loadDeviceAuth, revokeDeviceAuth } from "./device-auth.js";
 import { mindgraphConfigDir, mindgraphRuntimeDir, updateHookConfig } from "./hook-env.js";
 import { clearShellRuntimeState, describeShellCadence, formatBarStatus, isBarState, SERVICE_STOPPED_TEXT, loadShellCadence, saveShellCadence, SHELL_CADENCE_NAMES, type BarDecisionInput, type BarLaneInput, type BarServer, type BarState, loadWidgetPreferences, saveWidgetPreferences, WIDGET_KINDS, type BlockerSummary, type ShellCadence, type WidgetKind } from "./shell-widgets.js";
-import { createShellDaemon, PRESENCE_HELD_TEXT, presenceIsPrivate, queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
+import { createShellDaemon, PRESENCE_SERVICE_STOPPED_TEXT, PRESENCE_UNSTATED_TEXT, presenceStatusText, queryShellDaemon, shellSocketPath, type ShellPresenceHoldReason, type ShellPresenceStatus } from "./shell-daemon.js";
 import { inspectUserHooks, installedHookRunnerVersion, PACKAGED_HOOK_BIN } from "./hook-installer.js";
 import { sessionConsent } from "./session-consent.js";
 import { isVoidAgentLink, loadConsentStore, pathContains, removeVoidAgentLinks, resolveConsent, writeConsent, type ConsentDecision, type ConsentRoot, type PinnedRepository } from "./consent.js";
@@ -113,7 +113,12 @@ export const SHELL_SYNC_TICK_MS = 15_000;
  * begins syncing on the next tick.
  */
 export function startShellSync(
-  daemon: { syncIfDue(): Promise<unknown>; refreshTokenIfDue?(): Promise<unknown>; refreshRecognitionsIfDue?(): Promise<unknown> },
+  daemon: {
+    syncIfDue(): Promise<unknown>;
+    refreshTokenIfDue?(): Promise<unknown>;
+    refreshRecognitionsIfDue?(): Promise<unknown>;
+    renewPresenceIfDue?(): Promise<unknown>;
+  },
   tickMs: number = SHELL_SYNC_TICK_MS,
 ): () => void {
   const sync = () => {
@@ -124,6 +129,8 @@ export function startShellSync(
     // The hooks read recognition from a file; active repositories are
     // re-checked here now and then.
     void daemon.refreshRecognitionsIfDue?.().catch(() => undefined);
+    // A session whose publisher reports rarely is renewed here, inside Cloud's lease.
+    void daemon.renewPresenceIfDue?.().catch(() => undefined);
   };
   sync();
   const timer = setInterval(sync, tickMs);
@@ -280,6 +287,14 @@ async function recall(io: DesktopIo, client: MindGraph, repo: PinnedRepository):
   io.out(display(renderContext(result, 6000) ?? "No matching records in this Space."));
 }
 
+/**
+ * How long `desktop disconnect` waits for the shell service to withdraw session
+ * presence. With the revoke's waits (`REVOKE_LOCK_WAIT_MS` for a token renewal
+ * in flight, `REVOKE_TIMEOUT_MS` for the answer), the command is done before
+ * the shell service connects on the sign-in again (`DISCONNECT_HOLD_MS`).
+ */
+export const DISCONNECT_WITHDRAW_WAIT_MS = 3_000;
+
 async function disconnectDesktop(io: DesktopIo): Promise<void> {
   humanSetup(io);
   const status = desktopConnectionStatus(io.env, CLOUD_API);
@@ -293,6 +308,18 @@ async function disconnectDesktop(io: DesktopIo): Promise<void> {
     return;
   }
   checkConnection(io, saved);
+  // Session presence can only be withdrawn with the sign-in that sent it, so
+  // the shell service does that first. One that is not running or takes too
+  // long is not waited for: Cloud then drops the sessions when their lease ends.
+  try {
+    await queryShellDaemon(
+      shellSocketPath(io.env),
+      { id: "withdraw", method: "disconnect", params: { withdraw: true } },
+      io.withdrawWaitSignal?.() ?? DISCONNECT_WITHDRAW_WAIT_MS,
+    );
+  } catch {
+    // Not running, or not done in time.
+  }
   const revoked = await revokeDeviceAuth(io.env);
   const configDir = mindgraphConfigDir(io.env).dir;
   updateHookConfig(raw => {
@@ -783,24 +810,58 @@ function serviceReport(env: NodeJS.ProcessEnv): ServiceReport {
 
 type SignInState = "connected" | "needs_sign_in" | "unreachable" | "signed_out";
 
+/** What the shell service said about session presence: `unstated` when it
+ * answered without saying, as a release from before this report does; null
+ * when no service answered. */
+type ServicePresence = ShellPresenceStatus | "unstated" | null;
+
 /** The local sign-in state; the running shell service's view when it
- * answers on its socket. No network call. */
-async function signInReport(env: NodeJS.ProcessEnv): Promise<{ state: SignInState; authMode: string | null; checkedByService: boolean }> {
+ * answers on its socket, with what it says about session presence. No
+ * network call. */
+async function signInReport(env: NodeJS.ProcessEnv): Promise<{ state: SignInState; authMode: string | null; checkedByService: boolean; presence: ServicePresence }> {
   const status = desktopConnectionStatus(env, CLOUD_API);
-  if (!status.connected) return { state: "signed_out", authMode: null, checkedByService: false };
+  if (!status.connected) return { state: "signed_out", authMode: null, checkedByService: false, presence: null };
   // Recorded by whichever process the token endpoint refused.
-  if (status.needsSignIn) return { state: "needs_sign_in", authMode: status.authMode, checkedByService: false };
+  if (status.needsSignIn) return { state: "needs_sign_in", authMode: status.authMode, checkedByService: false, presence: null };
+  let presence: ServicePresence = null;
   try {
     const res = await queryShellDaemon(shellSocketPath(env), { id: "doctor", method: "get_summary" }, 800);
-    const state = res.ok ? (res.result as { state?: unknown } | undefined)?.state : undefined;
+    presence = "unstated";
+    const summary = res.ok ? (res.result as { state?: unknown; presence?: ShellPresenceStatus } | undefined) : undefined;
+    const state = summary?.state;
     if (isBarState(state)) {
       const mapped: SignInState = state === "needs_sign_in" ? "needs_sign_in" : state === "offline" ? "unreachable" : state === "signed_out" ? "signed_out" : "connected";
-      return { state: mapped, authMode: status.authMode, checkedByService: true };
+      const said = summary?.presence;
+      if (said && (said.state === "published" || said.state === "held")) presence = said;
+      return { state: mapped, authMode: status.authMode, checkedByService: true, presence };
     }
   } catch {
     // The service is not running: report the stored sign-in.
   }
-  return { state: "connected", authMode: status.authMode, checkedByService: false };
+  return { state: "connected", authMode: status.authMode, checkedByService: false, presence };
+}
+
+interface PresenceReport {
+  state: "published" | "held" | "unknown" | "not_running";
+  reason: ShellPresenceHoldReason | "signed_out" | null;
+  text: string;
+}
+
+/** What `desktop status` and `desktop doctor` say about session presence:
+ * the running shell service's own answer, else why nothing is sent, or that
+ * the service did not say. */
+function presenceReport(signIn: { state: SignInState; presence: ServicePresence }): PresenceReport {
+  const said = signIn.presence;
+  if (said && said !== "unstated") return { state: said.state, reason: said.reason, text: presenceStatusText(said) };
+  if (signIn.state === "signed_out") {
+    return { state: "held", reason: "signed_out", text: "Session presence: not sent while MindGraph is signed out" };
+  }
+  if (signIn.state === "needs_sign_in") {
+    return { state: "held", reason: "needs_sign_in", text: presenceStatusText({ state: "held", reason: "needs_sign_in", confirmedAt: null }) };
+  }
+  // Some earlier releases held presence and some sent it, so neither is claimed.
+  if (said === "unstated") return { state: "unknown", reason: null, text: PRESENCE_UNSTATED_TEXT };
+  return { state: "not_running", reason: null, text: PRESENCE_SERVICE_STOPPED_TEXT };
 }
 
 /** How MindGraph treats a session started in this folder. */
@@ -860,7 +921,8 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
   const cwd = io.cwd || process.cwd();
   const apps = doctorApps(io.env, cwd, io.agentCommand);
   const service = serviceReport(io.env);
-  const signIn = await signInReport(io.env);
+  const { presence: servicePresence, ...signIn } = await signInReport(io.env);
+  const presence = presenceReport({ state: signIn.state, presence: servicePresence });
   const folder = await folderReport(cwd, io.env);
   const expectPackaged = apps.canonical === PACKAGED_HOOK_BIN;
   const hooks = (["claude-code", "codex"] as const).map(harness => inspectUserHooks(harness, io.env, expectPackaged));
@@ -880,7 +942,8 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
     hooks,
     runner: { build: installedHookRunnerVersion() ?? null },
     recognition: { entries: loadRecognitionEntries(io.env).length },
-    presence: presenceIsPrivate() ? "published" : "held",
+    presence: presence.state,
+    presenceReason: presence.reason,
   };
   if (rest[0] === "--json") {
     io.out(JSON.stringify(report));
@@ -914,7 +977,7 @@ async function runDoctor(rest: string[], io: DesktopIo): Promise<void> {
   }
   io.out(`Hook runner: ${report.runner.build ? `build ${report.runner.build}` : "none"}`);
   io.out(`Recognised repositories for hooks: ${report.recognition.entries}`);
-  io.out(report.presence === "held" ? PRESENCE_HELD_TEXT : "Session presence: published (private to you)");
+  io.out(presence.text);
 }
 
 /** `desktop setup --dev-command <absolute cli.js>`: only at a terminal. */
@@ -1081,13 +1144,13 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
     const refusal = evalHomeRefusal(io.env);
     if (refusal) throw new Error(refusal);
     const status = desktopConnectionStatus(io.env, CLOUD_API);
-    const presence = presenceIsPrivate() ? "published" : "held";
+    const presence = status.connected ? presenceReport(await signInReport(io.env)) : undefined;
     const folder = status.connected ? await folderReport(io.cwd || process.cwd(), io.env) : undefined;
     if (rest[0] === "--json") {
-      io.out(JSON.stringify({ ...status, build: BUILD_ID, ...(status.connected ? { presence, folder } : {}) }));
+      io.out(JSON.stringify({ ...status, build: BUILD_ID, ...(presence ? { presence: presence.state, presenceReason: presence.reason, folder } : {}) }));
     } else {
       io.out(status.connected ? `connected (${status.authMode})` : "signed_out");
-      if (status.connected) io.out(presence === "held" ? PRESENCE_HELD_TEXT : "Session presence: published (private to you)");
+      if (presence) io.out(presence.text);
       if (folder) io.out(printable(folderLine(folder)));
     }
     return;

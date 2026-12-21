@@ -8,6 +8,7 @@ import { configureSelectedAgents, selectCodingApps } from "../src/desktop-agent.
 import { sessionConsent } from "../src/session-consent.js";
 import { loadConsentStore, writeConsent } from "../src/consent.js";
 import { connection, graphClient, linkProject, setupConnection } from "../src/desktop-setup.js";
+import { loadDeviceAuth, saveDeviceAuth, tokenLockPath } from "../src/device-auth.js";
 import { loadHookEnv, mindgraphRuntimeDir } from "../src/hook-env.js";
 import { updateMenu } from "../src/omarchy-menu.js";
 import { loadDesktopExclusions, projectSpaceUid } from "../src/checkout-recognition.js";
@@ -675,6 +676,26 @@ it("asks the shell daemon at once and then on every tick whether a sync is due, 
   }
 });
 
+it("asks the shell daemon at once and then on every tick to renew the presence it holds, surviving a failure", async () => {
+  vi.useFakeTimers();
+  try {
+    let asked = 0;
+    const daemon = {
+      syncIfDue: async () => undefined,
+      renewPresenceIfDue: () => { asked += 1; return asked === 2 ? Promise.reject(new Error("offline")) : Promise.resolve(false); },
+    };
+    const stop = startShellSync(daemon);
+    expect(asked).toBe(1);
+    await vi.advanceTimersByTimeAsync(SHELL_SYNC_TICK_MS * 2);
+    expect(asked).toBe(3);
+    stop();
+    await vi.advanceTimersByTimeAsync(SHELL_SYNC_TICK_MS * 2);
+    expect(asked).toBe(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("stores the shell cadence and keeps bar-status's flags strict", async () => {
   const nonTty = { ...io, stdin: { isTTY: false }, stdout: { isTTY: false } };
   await runDesktop(["shell-cadence"], nonTty);
@@ -695,6 +716,35 @@ it("stores the shell cadence and keeps bar-status's flags strict", async () => {
   for (const args of [["bar-status", "--json", "--json"], ["bar-status", "--bogus"], ["status", "--panel"]]) {
     await expect(runDesktop(args, nonTty)).rejects.toThrow("Usage: mindgraph-mcp desktop");
   }
+});
+
+it("removes a stored browser sign-in holding the token lock when another connection is chosen", async () => {
+  saveDeviceAuth(
+    {
+      v: 1,
+      baseUrl: "http://127.0.0.1:18900",
+      dashboardUrl: "http://127.0.0.1:18900",
+      clientId: "client-1",
+      accessToken: "atk_not_real",
+      expiresAt: Date.now() + 3_600_000,
+      scopes: [],
+      signInId: "sign-in-1",
+      updatedAt: new Date().toISOString(),
+    },
+    io.env,
+  );
+  // A lock that a process which is gone left behind: whoever takes the lock next clears it away.
+  const lock = tokenLockPath(io.env);
+  fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(lock, "999999:crashed\n", { mode: 0o600 });
+  respond(route => {
+    if (route === "/nodes") return { items: [], has_more: false };
+    throw new Error(route);
+  });
+  answers = ["3", "http://127.0.0.1:18901", "", "y"];
+  expect(await setupConnection({ ...io, secret: async () => "" }, connection(io))).toMatchObject({ baseUrl: "http://127.0.0.1:18901" });
+  expect(loadDeviceAuth(io.env)).toBeUndefined();
+  expect(fs.existsSync(lock)).toBe(false);
 });
 
 it("keeps the saved connection when the person declines moving the enabled checkouts", async () => {

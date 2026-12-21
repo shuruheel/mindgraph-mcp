@@ -41,7 +41,7 @@ import { mindgraphRuntimeDir } from "../src/hook-env.js";
 import type { HookClient } from "../src/claude-hooks.js";
 import { loadRecognitionEntries, recordRecognition, type RecognitionEntry } from "../src/recognition-store.js";
 import { isMindgraphTool, MINDGRAPH_TOOL_MATCHER, MINDGRAPH_TOOL_PREFIX_RE } from "../src/server-names.js";
-import { createShellDaemon, PRESENCE_HELD_TEXT, queryShellDaemon, RECOGNITION_REFRESH_MS } from "../src/shell-daemon.js";
+import { createShellDaemon, PRESENCE_SERVICE_STOPPED_TEXT, queryShellDaemon, RECOGNITION_REFRESH_MS } from "../src/shell-daemon.js";
 import { formatBarStatus, SERVICE_STOPPED_TEXT } from "../src/shell-widgets.js";
 import { scopeCacheTenant } from "../src/workspace-scope.js";
 import { built, git, makeRepo, tempDir } from "./fixtures/consent.js";
@@ -637,14 +637,14 @@ describe("the shell service and presence", () => {
     expect(formatBarStatus({ connected: true }).tooltip).not.toContain(SERVICE_STOPPED_TEXT);
   });
 
-  it("status says presence is held", async () => {
+  it("status says presence is not sent while the shell service is not running", async () => {
     saveDeviceAuth(device(), env);
     const shown: string[] = [];
     await runDesktop(["status"], desktopIo(tmp, shown));
-    expect(shown).toEqual(["connected (device_grant)", PRESENCE_HELD_TEXT, `This folder: ${ORGANIZATION_FOLDER_TEXT}`]);
+    expect(shown).toEqual(["connected (device_grant)", PRESENCE_SERVICE_STOPPED_TEXT, `This folder: ${ORGANIZATION_FOLDER_TEXT}`]);
   });
 
-  it("the daemon sends no presence while it is held, and everything else works", async () => {
+  it("the daemon asks a Cloud that does not say presence is private, sends it none, and everything else works", async () => {
     const fake = await CloudRulesFake.start({});
     cleanup.push(() => fake.close());
     const daemonEnv = { ...env, MINDGRAPH_EVAL: "1", XDG_RUNTIME_DIR: path.join(tmp, "run") };
@@ -665,7 +665,8 @@ describe("the shell service and presence", () => {
     await daemon.syncNow();
     const presence = fake.requests.filter((r) => /\/sessions$/.test(r.path) && r.method === "PUT");
     expect(presence).toEqual([]);
-    expect(fake.requests.some((r) => r.path.startsWith("/v1/work-dashboard/"))).toBe(true);
+    expect(fake.requests.some((r) => r.method === "GET" && r.path === "/v1/work-dashboard/sessions")).toBe(true);
+    expect(fake.requests.some((r) => r.path === "/v1/work-dashboard/widgets")).toBe(true);
   }, 30_000);
 
   it("the daemon re-checks the entry of the repository the MCP server reports, at most every 30 minutes", async () => {

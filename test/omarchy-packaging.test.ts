@@ -61,7 +61,7 @@ describe("mindgraph-mcp-omarchy.install", () => {
     );
   });
 
-  it("does not turn on the shell daemon, and says presence is held back", () => {
+  it("does not turn on the shell daemon, and says who can read the presence it sends", () => {
     const script = path.join(pkgDir, "mindgraph-mcp-omarchy.install");
     const calls = (fn: string) =>
       execFileSync(
@@ -69,13 +69,19 @@ describe("mindgraph-mcp-omarchy.install", () => {
         ["-c", `source "$1"; _run_user_systemctl() { printf 'systemctl %s\\n' "$*"; }; ${fn}`, "bash", script],
         { env: cleanEnv(), encoding: "utf8" },
       );
+    const presenceRule =
+      "sends session presence (each session's repository origin, goal, branch and next steps) only to a MindGraph Cloud " +
+      "that says presence is visible to you, and to your organization's owners and admins, and to no one else; " +
+      "it asks before the first send.";
+    const unwrapped = (text: string) => text.replace(/\s+/g, " ");
     const install = calls("post_install");
     expect(install).toContain("systemctl daemon-reload");
     expect(install).not.toMatch(/^systemctl enable/m);
-    expect(install).toContain("could read, until MindGraph Cloud keeps presence private to its member");
+    expect(unwrapped(install)).toContain(`It ${presenceRule}`);
     expect(install).toContain("systemctl --user enable --now mindgraph-shell.service");
     const upgrade = calls("post_upgrade");
     expect(upgrade).not.toMatch(/^systemctl enable/m);
+    expect(unwrapped(upgrade)).toContain(`mindgraph-shell.service ${presenceRule}`);
     expect(upgrade).toContain("systemctl --user disable --now mindgraph-shell.service");
     expect(fs.readFileSync(path.join(pkgDir, "install"), "utf8")).not.toMatch(
       /^\s*systemctl --user enable/m,
