@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.42.0 (2026-12-21)
+
+Context and topic reads now return direct matches unless you ask for graph neighbors. Codex sessions can opt in to prompt recall from a repository's pinned Space. On Omarchy, the background service can send session presence to MindGraph Cloud, but only when Cloud says who can read it.
+
+### Added
+
+- **Codex prompt recall (off by default).** Run `install-hooks --harness codex --scope user --prompt-recall` in a repository where MindGraph is on and a Space is pinned, then review the hook with `/hooks`. On each prompt, MindGraph picks up to eight keywords from the first 600 characters and searches that Space once. Up to three direct hits, within 2,000 characters, are added as quoted history with UIDs and marked as possible matches. Short acknowledgements, slash commands, fenced code and prompts with recognized credentials are skipped. Automatic reconnection or workspace-level permission alone leaves recall off. A missing Space, a timeout or an unexpected response adds nothing. The Claude Code hook is unchanged and has its own opt-in.
+- **Session presence on Omarchy.** `mindgraph-shell.service` can now send your running coding sessions (repository origin, goal, branch and next steps) to the MindGraph dashboard. Before the first send it asks Cloud who can read presence, and sends only while Cloud answers that presence is visible to you and your organization's owners and admins, and to no one else. Any other answer, a refusal or no answer within ten seconds holds presence, and Cloud is asked again after an hour. Previously the service never sent presence.
+- `desktop status` and `desktop doctor` say whether presence is sent or held, and why. The JSON output carries `presence` and `presenceReason`.
+
+### Changed
+
+- **`graph_expansion_limit` defaults to `0`.** `mindgraph_retrieve` with `action: "context"` and `mindgraph_memory` topic reads return direct keyword and hybrid matches only. They previously added up to three graph neighbors. Pass a positive `graph_expansion_limit` to reserve neighbor slots within the node budget. Explicit foraging options are unchanged. Claude Code prompt recall also requests direct matches only.
+- Cloud's answer about presence applies only to the sign-in it was asked on. Signing in again, even as the same account, asks Cloud afresh. If Cloud later contradicts an earlier answer, the service withdraws presence and holds that sign-in until the service restarts.
+- `desktop disconnect` withdraws presence before it revokes and removes the sign-in, and can take up to about 13 seconds longer. A token renewal that loses to a disconnect ends with "MindGraph was disconnected while refreshing credentials." and no longer writes the removed sign-in back.
+- The stored browser sign-in gains a local `signInId` field. It never leaves the machine, and an older record is given one on first use.
+
+### Before you upgrade
+
+- If you rely on graph neighbors in context or topic reads, pass `graph_expansion_limit` explicitly.
+- A Cloud that does not answer the presence question receives no presence.
+- Codex prompt recall needs 0.42.0. While the release is on the npm `next` tag, run the install command with `mindgraph-mcp@0.42.0`.
+
 ## 0.41.0 (2026-12-14)
 
 Preview a single conversation turn with `mindgraph-mcp curator-review < turn.json`. The command sends the text you supply to your configured server for a dry run. It cannot apply suggestions.
