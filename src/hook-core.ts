@@ -725,7 +725,10 @@ function renderBrief(
     .map((item) => nodeLine(item, 350))
     .filter(Boolean);
   if (knowledgeLines.length) {
-    optional.push(`Relevant knowledge:\n${knowledgeLines.join("\n")}`);
+    const heading = brief?.knowledge_may_be_replaced
+      ? "Relevant knowledge (some may be out of date: MindGraph could not check for replacements)"
+      : "Relevant knowledge";
+    optional.push(`${heading}:\n${knowledgeLines.join("\n")}`);
   }
   const targets = Array.isArray(brief?.code_targets) ? brief!.code_targets : [];
   const targetLabels = targets

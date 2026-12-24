@@ -575,6 +575,26 @@ describe("CodegraphAdapter index completeness marker", () => {
 });
 
 describe("mindgraph_code", () => {
+  it("marks replaced items in recall and lists them last, hiding nothing", async () => {
+    const step = (uid: string) => ({ node_uid: uid, label: uid });
+    const steps = [step("anchor"), step("old"), step("current")];
+    const recall = async (answer: Record<string, unknown>) => {
+      const client = { traverse: vi.fn(async () => answer) } as unknown as MindGraph;
+      const args = { action: "recall", anchor_uids: ["anchor"], agent_id: "agent" };
+      const result = await handleCodeTool(client, args, new CodegraphAdapter({ env: adapterEnv({}) }));
+      return JSON.parse(result.content[0].text).context[0].graph;
+    };
+    const marked = await recall({ steps, replaced_uids: ["old"], replaced_check_complete: true });
+    expect(marked).toEqual({
+      steps: [step("anchor"), step("current"), { ...step("old"), replaced: true }],
+    });
+    const unsure = await recall({ steps, replaced_uids: [], replaced_check_complete: false });
+    expect(unsure.steps).toEqual(steps);
+    expect(unsure.note).toContain("the check did not finish");
+    // A server that does not report replacements.
+    expect(await recall({ steps })).toEqual({ steps });
+  });
+
   it("does not write when resolution is ambiguous", async () => {
     const entity = vi.fn();
     const client = {
