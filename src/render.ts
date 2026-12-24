@@ -567,7 +567,13 @@ export function resumeKnowledge(payload: Rec): { items: Rec[]; unreadable: boole
     : [groups?.lessons, groups?.risks].filter((list) => list !== undefined && list !== null);
   const items = lists.flatMap((list) => (Array.isArray(list) ? list.map(obj) : [undefined]));
   const readable = items.filter((item): item is Rec => Boolean(item));
-  return { items: readable, unreadable: lists.length === 0 || readable.length < items.length };
+  const unknown =
+    groups !== undefined &&
+    Object.entries(groups).some(([key, value]) => key !== "lessons" && key !== "risks" && value !== null);
+  return {
+    items: readable,
+    unreadable: unknown || lists.length === 0 || readable.length < items.length,
+  };
 }
 
 export const KNOWLEDGE_UNREADABLE =

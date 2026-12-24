@@ -760,7 +760,8 @@ function contextWarnings(
   if (text(payload?.warning)) {
     warnings.push({ code: "source_warning", message: text(payload?.warning)! });
   }
-  if (payload && resumeKnowledge(payload).unreadable) {
+  // A conversation brief holds the resume answer under `work`.
+  if ([payload, obj(payload?.work)].some((work) => work && resumeKnowledge(work).unreadable)) {
     warnings.push({ code: "knowledge_unreadable", message: KNOWLEDGE_UNREADABLE });
   }
   return warnings;

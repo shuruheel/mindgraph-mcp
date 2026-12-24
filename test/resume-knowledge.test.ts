@@ -57,12 +57,16 @@ describe("the lessons of a resumed task", () => {
   it.each([
     ["a text", "none"],
     ["other groups", { insights: [LESSON] }],
+    ["an unknown group beside a known one", { lessons: [], insights: [LESSON] }],
     ["a group that is no list", { lessons: { first: LESSON } }],
     ["a list of texts", ["Drain the queue first"]],
   ])("are reported as unreadable when the server sends %s", async (_name, knowledge) => {
     const { text, warnings } = await resume({ knowledge });
     expect(text).toContain(KNOWLEDGE_UNREADABLE);
     expect(warnings).toContain("knowledge_unreadable");
+    const brief = await resume({ knowledge }, "brief");
+    expect(brief.text).toContain(KNOWLEDGE_UNREADABLE);
+    expect(brief.warnings).toContain("knowledge_unreadable");
   });
 
   it("keep what can be read beside what cannot", async () => {
