@@ -3,7 +3,7 @@ import type { Tool } from "@modelcontextprotocol/server";
 import type { MindGraph } from "mindgraph";
 import type { OnDecision } from "./consent.js";
 import { nodeGit } from "./consent-plan.js";
-import { renderContext, renderResumeContext } from "./render.js";
+import { KNOWLEDGE_UNREADABLE, renderContext, renderResumeContext, resumeKnowledge } from "./render.js";
 import { skillBriefLine } from "./skill-tool.js";
 import {
   CHANGED_MARK,
@@ -414,12 +414,9 @@ function resumeCandidates(raw: unknown): Rec[] {
       if (item) items.push(item);
     }
   }
-  const knowledge = obj(payload.knowledge);
-  for (const key of ["lessons", "risks"] as const) {
-    for (const value of Array.isArray(knowledge?.[key]) ? knowledge[key] : []) {
-      const item = compactItem(value, key.replace(/s$/, ""));
-      if (item) items.push(item);
-    }
+  for (const value of resumeKnowledge(payload).items) {
+    const item = compactItem(value, nodeType(value) === "RiskAssessment" ? "risk" : "lesson");
+    if (item) items.push(item);
   }
   return items;
 }
@@ -762,6 +759,9 @@ function contextWarnings(
   }
   if (text(payload?.warning)) {
     warnings.push({ code: "source_warning", message: text(payload?.warning)! });
+  }
+  if (payload && resumeKnowledge(payload).unreadable) {
+    warnings.push({ code: "knowledge_unreadable", message: KNOWLEDGE_UNREADABLE });
   }
   return warnings;
 }

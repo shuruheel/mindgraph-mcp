@@ -11,7 +11,12 @@ import {
   type OffDecision,
   type OnDecision,
 } from "./consent.js";
-import { renderOtherEligibleWork } from "./render.js";
+import {
+  KNOWLEDGE_UNCHECKED,
+  KNOWLEDGE_UNREADABLE,
+  renderOtherEligibleWork,
+  resumeKnowledge,
+} from "./render.js";
 import {
   resolveRepositoryScope,
   WORKSPACE_RESUME_LIMIT,
@@ -718,17 +723,18 @@ function renderBrief(
   // repositories' work is the reason the brief exists.
   const otherWork = renderOtherEligibleWork(brief, meta.repositoryNames);
   if (otherWork) optional.push(otherWork);
-  const knowledge = Array.isArray(brief?.knowledge) ? brief!.knowledge : [];
+  const { items: knowledge, unreadable } = resumeKnowledge(brief ?? {});
   if (knowledge.length > 5) bounded = true;
   const knowledgeLines = knowledge
     .slice(0, 5)
     .map((item) => nodeLine(item, 350))
     .filter(Boolean);
+  if (knowledgeLines.length && brief?.knowledge_may_be_replaced) {
+    knowledgeLines.unshift(KNOWLEDGE_UNCHECKED);
+  }
+  if (unreadable) knowledgeLines.unshift(KNOWLEDGE_UNREADABLE);
   if (knowledgeLines.length) {
-    const heading = brief?.knowledge_may_be_replaced
-      ? "Relevant knowledge (some may be out of date: MindGraph could not check for replacements)"
-      : "Relevant knowledge";
-    optional.push(`${heading}:\n${knowledgeLines.join("\n")}`);
+    optional.push(`Relevant knowledge:\n${knowledgeLines.join("\n")}`);
   }
   const targets = Array.isArray(brief?.code_targets) ? brief!.code_targets : [];
   const targetLabels = targets

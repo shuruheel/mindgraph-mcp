@@ -555,6 +555,26 @@ function resumeSection(
   return items.length > 0 ? { heading, items } : undefined;
 }
 
+/** The lessons and risks of a `resume_work` response. Servers send one list; the older
+ * readers here expected `{lessons, risks}`, so both are read. `unreadable` is set when the
+ * server sent something else, which must be said and never shown as "no lessons". */
+export function resumeKnowledge(payload: Rec): { items: Rec[]; unreadable: boolean } {
+  const sent = payload.knowledge;
+  if (sent === undefined || sent === null) return { items: [], unreadable: false };
+  const groups = obj(sent);
+  const lists = Array.isArray(sent)
+    ? [sent]
+    : [groups?.lessons, groups?.risks].filter((list) => list !== undefined && list !== null);
+  const items = lists.flatMap((list) => (Array.isArray(list) ? list.map(obj) : [undefined]));
+  const readable = items.filter((item): item is Rec => Boolean(item));
+  return { items: readable, unreadable: lists.length === 0 || readable.length < items.length };
+}
+
+export const KNOWLEDGE_UNREADABLE =
+  "This task's lessons and risks could not all be read: MindGraph sent them in a form this version does not know. Do not take this as none; updating mindgraph-mcp may help.";
+export const KNOWLEDGE_UNCHECKED =
+  "Some of these may be out of date: MindGraph could not check for replacements.";
+
 /** Render the authoritative task-first `mindgraph_plan(resume_work)` response.
  * This deliberately preserves its task, lease, blocker, and execution ordering
  * instead of turning continuation into a recency search. */
@@ -622,17 +642,16 @@ export function renderResumeContext(
       "Blocker",
     ),
   );
-  const knowledge = obj(payload.knowledge);
+  const knowledge = resumeKnowledge(payload);
+  const lessons = resumeSection("## Relevant lessons and risks", knowledge.items, state, "Knowledge");
+  const notes = [
+    ...(knowledge.unreadable ? [`- ${KNOWLEDGE_UNREADABLE}`] : []),
+    ...(lessons && payload.knowledge_may_be_replaced ? [`- ${KNOWLEDGE_UNCHECKED}`] : []),
+  ];
   push(
-    resumeSection(
-      "## Relevant lessons and risks",
-      [
-        ...(Array.isArray(knowledge?.lessons) ? knowledge.lessons : []),
-        ...(Array.isArray(knowledge?.risks) ? knowledge.risks : []),
-      ],
-      state,
-      "Knowledge",
-    ),
+    notes.length > 0
+      ? { heading: "## Relevant lessons and risks", items: [...notes, ...(lessons?.items ?? [])] }
+      : lessons,
   );
   push(
     resumeSection(
