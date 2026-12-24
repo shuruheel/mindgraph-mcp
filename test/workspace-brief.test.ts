@@ -192,12 +192,12 @@ describe("H2 — the work brief covers the workspace, not one folder", () => {
       const { client } = hookClient({ ...WORKSPACE_BRIEF, ...fields });
       return sessionStart(workspace, client, workspaceOn(workspace, workspace));
     };
-    const lesson = { uid: "lesson-1", label: "Drain first", summary: "s", node_type: "Lesson", confidence: 0.9 };
+    const lesson = { uid: "lesson-1", label: "Check the date", summary: "s", node_type: "Lesson", confidence: 0.9 };
     const checked = await start({ knowledge: [lesson], knowledge_may_be_replaced: false });
-    expect(checked).toContain("Drain first [lesson-1]");
+    expect(checked).toContain("Check the date [lesson-1]");
     expect(checked).not.toContain(KNOWLEDGE_UNCHECKED);
     expect(await start({ knowledge: [lesson], knowledge_may_be_replaced: true })).toContain(KNOWLEDGE_UNCHECKED);
-    expect(await start({ knowledge: { lessons: [lesson] } })).toContain("Drain first [lesson-1]");
+    expect(await start({ knowledge: { lessons: [lesson] } })).toContain("Check the date [lesson-1]");
     expect(await start({ knowledge: "none" })).toContain(KNOWLEDGE_UNREADABLE);
   });
 

@@ -6,15 +6,15 @@ import { KNOWLEDGE_UNCHECKED, KNOWLEDGE_UNREADABLE } from "../src/render.js";
 // the_work_brief_leaves_replaced_lessons_out checks the same list on the server side).
 const LESSON = {
   uid: "lesson-1",
-  label: "Drain the queue first",
-  summary: "Stopping early lost two jobs.",
+  label: "Check the date first",
+  summary: "The first draft had the wrong year.",
   node_type: "Lesson",
   confidence: 0.9,
 };
 const RISK = {
   uid: "risk-1",
-  label: "Restart loses jobs",
-  summary: "In-memory jobs stop.",
+  label: "Two rooms share a name",
+  summary: "Guests may go to the wrong one.",
   node_type: "RiskAssessment",
   confidence: 0.7,
 };
@@ -59,7 +59,7 @@ describe("the lessons of a resumed task", () => {
     ["other groups", { insights: [LESSON] }],
     ["an unknown group beside a known one", { lessons: [], insights: [LESSON] }],
     ["a group that is no list", { lessons: { first: LESSON } }],
-    ["a list of texts", ["Drain the queue first"]],
+    ["a list of texts", ["Check the date first"]],
   ])("are reported as unreadable when the server sends %s", async (_name, knowledge) => {
     const { text, warnings } = await resume({ knowledge });
     expect(text).toContain(KNOWLEDGE_UNREADABLE);
