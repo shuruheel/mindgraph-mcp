@@ -35,7 +35,7 @@ type StoredCodeRef = Omit<ResolvedCodeRef, "repoRoot">;
 
 export type CodeClient = {
   entity: (request: Record<string, unknown>) => Promise<EntityResponse>;
-  traverse: (request: Record<string, unknown>) => Promise<unknown>;
+  traverse: MindGraph["traverse"];
   getNode: (uid: string) => Promise<{
     uid: string;
     props?: Record<string, unknown>;
@@ -269,7 +269,7 @@ export async function handleCodeTool(
               await codeClient.traverse({
                 action: "neighborhood",
                 start_uid: uid,
-                depth: 2,
+                max_depth: 2,
                 max_nodes: Math.min(limit ?? 20, 20),
               }),
             ),
@@ -311,12 +311,14 @@ export async function handleCodeTool(
         const graphRefs: ResolvedCodeRef[] = [];
         let unavailableRepositories: string[] = [];
         if (targetUid) {
-          graphContext = await codeClient.traverse({
-            action: "neighborhood",
-            start_uid: targetUid,
-            depth: 2,
-            max_nodes: 50,
-          });
+          graphContext = replacedLast(
+            await codeClient.traverse({
+              action: "neighborhood",
+              start_uid: targetUid,
+              max_depth: 2,
+              max_nodes: 50,
+            }),
+          );
           const fromGraph = await codeRefsFromGraphContext(
             codeClient,
             adapter,
@@ -629,7 +631,7 @@ async function joinMaterialized(
         await client.traverse({
           action: "neighborhood",
           start_uid: uid,
-          depth: 2,
+          max_depth: 2,
           max_nodes: 20,
         }),
       ),
