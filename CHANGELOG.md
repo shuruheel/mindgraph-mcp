@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- `mindgraph_code` `recall`, `expand` and `affected` read two steps around a symbol, Task or Execution, as intended. They read up to five, because the depth was sent under a name the server does not know. Answers get shorter: items that share only the repository or a session with your code are left out more often. `affected` also stops analyzing code that is linked only that way at a greater distance. For a wider read, use `mindgraph_retrieve` `neighborhood` with `max_depth`.
+- `mindgraph_code` `recall` and `expand` read two steps around a symbol, as intended. They read up to five, because the depth was sent under a name the server does not know. Answers get shorter: items further away, for example those that share only the repository or a session with your code, are left out. For code attached to a plan step, the step and its plan are still shown, but not the task. For a wider read, use `mindgraph_retrieve` `neighborhood` with `max_depth`. `affected` still reads five steps.
 - `mindgraph_memory` in `resume`, `continuity` and `brief` mode shows the task's lessons and risks. They were dropped without a word, because the tool expected another shape than the server sends. A shape it does not know is now reported (`knowledge_unreadable`) instead of being shown as none.
 
 ## 0.42.0 (2026-12-21)

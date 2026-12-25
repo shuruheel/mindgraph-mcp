@@ -595,7 +595,7 @@ describe("mindgraph_code", () => {
     expect(await recall({ steps })).toEqual({ steps });
   });
 
-  it("reads two steps of the graph in recall, expand and affected, and marks replaced items", async () => {
+  it("reads two steps of the graph in recall and expand, five in affected, and marks replaced items", async () => {
     const codeRef = {
       repoId: "github.com/example/repo",
       path: "src/module.ts",
@@ -609,7 +609,7 @@ describe("mindgraph_code", () => {
     const node = { uid: "anchor", props: { attributes: { code_ref: codeRef } } };
     const steps = [{ node_uid: "old" }, { node_uid: "anchor" }];
     const marked = { steps: [{ node_uid: "anchor" }, { node_uid: "old", replaced: true }] };
-    const run = async (args: Record<string, unknown>) => {
+    const run = async (args: Record<string, unknown>, depth: number) => {
       const traverse = vi.fn(async () => ({
         steps,
         replaced_uids: ["old"],
@@ -633,22 +633,22 @@ describe("mindgraph_code", () => {
       // The server reads `max_depth` and walks five steps when it is missing.
       const requests = traverse.mock.calls as unknown as Array<[Record<string, unknown>]>;
       for (const [request] of requests) {
-        expect(request).toMatchObject({ action: "neighborhood", max_depth: 2 });
+        expect(request).toMatchObject({ action: "neighborhood", max_depth: depth });
         expect(request).not.toHaveProperty("depth");
       }
       return { answer: JSON.parse(result.content[0].text), reads: requests.length };
     };
 
-    const recall = await run({ action: "recall", anchor_uids: ["anchor"] });
+    const recall = await run({ action: "recall", anchor_uids: ["anchor"] }, 2);
     expect(recall.reads).toBe(1);
     expect(recall.answer.context[0].graph).toEqual(marked);
 
-    const expand = await run({ action: "expand", anchor_uids: ["anchor"] });
+    const expand = await run({ action: "expand", anchor_uids: ["anchor"] }, 2);
     expect(expand.reads).toBe(1);
     expect(expand.answer.materialized[0].graph).toEqual(marked);
 
     // Once for the task, once for the code its change reaches.
-    const affected = await run({ action: "affected", task_uid: "task" });
+    const affected = await run({ action: "affected", task_uid: "task" }, 5);
     expect(affected.reads).toBe(2);
     expect(affected.answer.graph_context).toEqual(marked);
     expect(affected.answer.materialized[0].graph).toEqual(marked);
