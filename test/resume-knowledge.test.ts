@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { handleMemoryTool } from "../src/memory-tool.js";
 import { KNOWLEDGE_UNCHECKED, KNOWLEDGE_UNREADABLE } from "../src/render.js";
@@ -88,5 +89,35 @@ describe("the lessons of a resumed task", () => {
     expect(unchecked.text).toContain(KNOWLEDGE_UNCHECKED);
     const checked = await resume({ knowledge: [LESSON], knowledge_may_be_replaced: false });
     expect(checked.text).not.toContain(KNOWLEDGE_UNCHECKED);
+  });
+});
+
+// A `resume_work` response recorded from a local test server, with made-up data. The Hermes
+// plugin tests against the same file. Record it again when the server's format changes.
+const RECORDED = JSON.parse(
+  readFileSync(new URL("./fixtures/resume-work.json", import.meta.url), "utf8"),
+) as Record<string, unknown> & { knowledge: Array<{ uid: string }> };
+
+describe("a recorded server response", () => {
+  it.each(["resume", "brief"])("is shown in full with mode %s", async (mode) => {
+    const { text, warnings } = await resume(RECORDED, mode);
+    for (const label of [
+      "Send the invitations",
+      "Host the summer dinner",
+      "Check the guest list",
+      "Print the cards",
+      "Check the date first",
+      "Two rooms share a name",
+    ]) {
+      expect(text).toContain(label);
+    }
+    expect(text).not.toContain(KNOWLEDGE_UNREADABLE);
+    expect(text).not.toContain(KNOWLEDGE_UNCHECKED);
+    expect(warnings).not.toContain("knowledge_unreadable");
+  });
+
+  it("types its lesson and its risk", async () => {
+    const { types } = await resume(RECORDED);
+    expect(RECORDED.knowledge.map((item) => types.get(item.uid))).toEqual(["lesson", "risk"]);
   });
 });
