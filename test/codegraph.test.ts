@@ -595,6 +595,65 @@ describe("mindgraph_code", () => {
     expect(await recall({ steps })).toEqual({ steps });
   });
 
+  it("reads two steps of the graph in recall and expand, five in affected, and marks replaced items", async () => {
+    const codeRef = {
+      repoId: "github.com/example/repo",
+      path: "src/module.ts",
+      language: "typescript",
+      kind: "function",
+      qualifiedName: "module.target",
+      signature: null,
+      startLine: 10,
+      endLine: 20,
+    };
+    const node = { uid: "anchor", props: { attributes: { code_ref: codeRef } } };
+    const steps = [{ node_uid: "old" }, { node_uid: "anchor" }];
+    const marked = { steps: [{ node_uid: "anchor" }, { node_uid: "old", replaced: true }] };
+    const run = async (args: Record<string, unknown>, depth: number) => {
+      const traverse = vi.fn(async () => ({
+        steps,
+        replaced_uids: ["old"],
+        replaced_check_complete: true,
+      }));
+      const client = {
+        traverse,
+        entity: vi.fn(async () => ({ status: "existing", uid: "anchor" })),
+        getNode: vi.fn(async (uid: string) => (uid === "anchor" ? node : { uid, props: {} })),
+      } as unknown as MindGraph;
+      const related = JSON.stringify([queryHit().node]);
+      const adapter = new CodegraphAdapter({
+        env: adapterEnv({
+          FAKE_CODEGRAPH_QUERY: JSON.stringify([queryHit()]),
+          FAKE_CODEGRAPH_CALLERS: `{"callers":${related}}`,
+          FAKE_CODEGRAPH_IMPACT: `{"affected":${related}}`,
+        }),
+      });
+      const result = await handleCodeTool(client, { ...args, agent_id: "agent" }, adapter);
+      expect(result.isError).not.toBe(true);
+      // The server reads `max_depth` and walks five steps when it is missing.
+      const requests = traverse.mock.calls as unknown as Array<[Record<string, unknown>]>;
+      for (const [request] of requests) {
+        expect(request).toMatchObject({ action: "neighborhood", max_depth: depth });
+        expect(request).not.toHaveProperty("depth");
+      }
+      return { answer: JSON.parse(result.content[0].text), reads: requests.length };
+    };
+
+    const recall = await run({ action: "recall", anchor_uids: ["anchor"] }, 2);
+    expect(recall.reads).toBe(1);
+    expect(recall.answer.context[0].graph).toEqual(marked);
+
+    const expand = await run({ action: "expand", anchor_uids: ["anchor"] }, 2);
+    expect(expand.reads).toBe(1);
+    expect(expand.answer.materialized[0].graph).toEqual(marked);
+
+    // Once for the task, once for the code its change reaches.
+    const affected = await run({ action: "affected", task_uid: "task" }, 5);
+    expect(affected.reads).toBe(2);
+    expect(affected.answer.graph_context).toEqual(marked);
+    expect(affected.answer.materialized[0].graph).toEqual(marked);
+  });
+
   it("does not write when resolution is ambiguous", async () => {
     const entity = vi.fn();
     const client = {

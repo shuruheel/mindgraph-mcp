@@ -33,9 +33,13 @@ export type EntityResponse = {
 
 type StoredCodeRef = Omit<ResolvedCodeRef, "repoRoot">;
 
+/** `affected` looks for code, which can be several steps from a Task or Execution: on a
+ * plan step (Task, Plan, PlanStep, code) or on a lesson of the Task. */
+const AFFECTED_DEPTH = 5;
+
 export type CodeClient = {
   entity: (request: Record<string, unknown>) => Promise<EntityResponse>;
-  traverse: (request: Record<string, unknown>) => Promise<unknown>;
+  traverse: MindGraph["traverse"];
   getNode: (uid: string) => Promise<{
     uid: string;
     props?: Record<string, unknown>;
@@ -269,7 +273,7 @@ export async function handleCodeTool(
               await codeClient.traverse({
                 action: "neighborhood",
                 start_uid: uid,
-                depth: 2,
+                max_depth: 2,
                 max_nodes: Math.min(limit ?? 20, 20),
               }),
             ),
@@ -297,6 +301,7 @@ export async function handleCodeTool(
           [...expanded.callers, ...expanded.callees],
           agentId,
           Math.min(limit ?? 20, 20),
+          2,
         );
         return ok({ anchor: target.ref, ...expanded, materialized: joined });
       }
@@ -311,12 +316,14 @@ export async function handleCodeTool(
         const graphRefs: ResolvedCodeRef[] = [];
         let unavailableRepositories: string[] = [];
         if (targetUid) {
-          graphContext = await codeClient.traverse({
-            action: "neighborhood",
-            start_uid: targetUid,
-            depth: 2,
-            max_nodes: 50,
-          });
+          graphContext = replacedLast(
+            await codeClient.traverse({
+              action: "neighborhood",
+              start_uid: targetUid,
+              max_depth: AFFECTED_DEPTH,
+              max_nodes: 50,
+            }),
+          );
           const fromGraph = await codeRefsFromGraphContext(
             codeClient,
             adapter,
@@ -360,6 +367,7 @@ export async function handleCodeTool(
           structural,
           agentId,
           Math.min(limit ?? 50, 50),
+          AFFECTED_DEPTH,
         );
         return ok({
           target_uid: targetUid,
@@ -617,6 +625,7 @@ async function joinMaterialized(
   refs: ResolvedCodeRef[],
   agentId: string,
   limit: number,
+  maxDepth: number,
 ): Promise<Array<{ ref: ResolvedCodeRef; anchor_uid: string; graph: unknown }>> {
   const joined = [];
   for (const ref of uniqueRefs(refs).slice(0, limit)) {
@@ -629,7 +638,7 @@ async function joinMaterialized(
         await client.traverse({
           action: "neighborhood",
           start_uid: uid,
-          depth: 2,
+          max_depth: maxDepth,
           max_nodes: 20,
         }),
       ),

@@ -4,11 +4,12 @@
 
 ### Changed
 
-- `mindgraph_code` `recall` and `expand` mark items that were replaced or invalidated with `replaced: true` and list them last. Nothing is hidden. This needs a MindGraph server that reports them; an older server's answer is unchanged.
+- `mindgraph_code` `recall`, `expand` and `affected` mark items that were replaced or invalidated with `replaced: true` and list them last. Nothing is hidden. This needs a MindGraph server that reports them; an older server's answer is unchanged.
 - The session work brief and `mindgraph_memory` resume say when MindGraph could not check a task's lessons for replacements.
 
 ### Fixed
 
+- `mindgraph_code` `recall` and `expand` read two steps around a symbol, as intended. They read up to five, because the depth was sent under a name the server does not know. Answers get shorter: items further away, for example those that share only the repository or a session with your code, are left out. For code attached to a plan step, the step and its plan are still shown, but not the task. For a wider read, use `mindgraph_retrieve` `neighborhood` with `max_depth`. `affected` still reads five steps.
 - `mindgraph_memory` in `resume`, `continuity` and `brief` mode shows the task's lessons and risks. They were dropped without a word, because the tool expected another shape than the server sends. A shape it does not know is now reported (`knowledge_unreadable`) instead of being shown as none.
 
 ## 0.42.0 (2026-12-21)
