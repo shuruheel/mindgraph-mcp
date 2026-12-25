@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- `mindgraph_code` `recall` and `expand` mark items that were replaced or invalidated with `replaced: true` and list them last. Nothing is hidden. This needs a MindGraph server that reports them; an older server's answer is unchanged.
+- The session work brief and `mindgraph_memory` resume say when MindGraph could not check a task's lessons for replacements.
+
+### Fixed
+
+- `mindgraph_memory` in `resume`, `continuity` and `brief` mode shows the task's lessons and risks. They were dropped without a word, because the tool expected another shape than the server sends. A shape it does not know is now reported (`knowledge_unreadable`) instead of being shown as none.
+
 ## 0.42.0 (2026-12-21)
 
 Context and topic reads now return direct matches unless you ask for graph neighbors. Codex sessions can opt in to prompt recall from a repository's pinned Space. On Omarchy, the background service can send session presence to MindGraph Cloud, but only when Cloud says who can read it.

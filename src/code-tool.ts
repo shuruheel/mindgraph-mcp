@@ -265,12 +265,14 @@ export async function handleCodeTool(
         const context = await Promise.all(
           [...materialized].map(async (uid) => ({
             anchor_uid: uid,
-            graph: await codeClient.traverse({
-              action: "neighborhood",
-              start_uid: uid,
-              depth: 2,
-              max_nodes: Math.min(limit ?? 20, 20),
-            }),
+            graph: replacedLast(
+              await codeClient.traverse({
+                action: "neighborhood",
+                start_uid: uid,
+                depth: 2,
+                max_nodes: Math.min(limit ?? 20, 20),
+              }),
+            ),
           })),
         );
         return ok({
@@ -623,15 +625,39 @@ async function joinMaterialized(
     joined.push({
       ref,
       anchor_uid: uid,
-      graph: await client.traverse({
-        action: "neighborhood",
-        start_uid: uid,
-        depth: 2,
-        max_nodes: 20,
-      }),
+      graph: replacedLast(
+        await client.traverse({
+          action: "neighborhood",
+          start_uid: uid,
+          depth: 2,
+          max_nodes: 20,
+        }),
+      ),
     });
   }
   return joined;
+}
+
+/** Mark the items the server lists as replaced or invalidated and put them last. They stay
+ * in the answer: they are part of the code's history. An older server lists none. */
+export function replacedLast(graph: unknown): unknown {
+  if (!graph || typeof graph !== "object") return graph;
+  const { replaced_uids, replaced_check_complete, ...rest } = graph as Record<string, unknown>;
+  if (!Array.isArray(rest.steps) || !Array.isArray(replaced_uids)) return graph;
+  const replaced = new Set(replaced_uids);
+  const current: unknown[] = [];
+  const old: unknown[] = [];
+  for (const step of rest.steps as Array<Record<string, unknown>>) {
+    if (replaced.has(step?.node_uid)) old.push({ ...step, replaced: true });
+    else current.push(step);
+  }
+  return {
+    ...rest,
+    steps: [...current, ...old],
+    ...(replaced_check_complete === false
+      ? { note: "Some items may have been replaced without being marked: the check did not finish." }
+      : {}),
+  };
 }
 
 async function codeRefsFromGraphContext(

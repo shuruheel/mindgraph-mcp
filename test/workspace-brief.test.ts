@@ -1,3 +1,4 @@
+import { KNOWLEDGE_UNCHECKED, KNOWLEDGE_UNREADABLE } from "../src/render.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -183,6 +184,21 @@ describe("H2 — the work brief covers the workspace, not one folder", () => {
     expect(resume).not.toHaveProperty("limit");
     expect(context).not.toContain("Other eligible work");
     expect(context).not.toContain("Repository:");
+  });
+
+  it("shows a task's lessons, and says when they were not checked or not readable", async () => {
+    const { workspace } = workspaceUnderParent();
+    const start = async (fields: Record<string, unknown>) => {
+      const { client } = hookClient({ ...WORKSPACE_BRIEF, ...fields });
+      return sessionStart(workspace, client, workspaceOn(workspace, workspace));
+    };
+    const lesson = { uid: "lesson-1", label: "Check the date", summary: "s", node_type: "Lesson", confidence: 0.9 };
+    const checked = await start({ knowledge: [lesson], knowledge_may_be_replaced: false });
+    expect(checked).toContain("Check the date [lesson-1]");
+    expect(checked).not.toContain(KNOWLEDGE_UNCHECKED);
+    expect(await start({ knowledge: [lesson], knowledge_may_be_replaced: true })).toContain(KNOWLEDGE_UNCHECKED);
+    expect(await start({ knowledge: { lessons: [lesson] } })).toContain("Check the date [lesson-1]");
+    expect(await start({ knowledge: "none" })).toContain(KNOWLEDGE_UNREADABLE);
   });
 
   it("a server that predates the list still yields the one-task brief", async () => {
