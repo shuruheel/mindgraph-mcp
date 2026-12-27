@@ -123,6 +123,57 @@ function detailOf(n: RecordValue, props: RecordValue, label: string): string {
   return "";
 }
 
+function indexConflicts(payload: RecordValue): {
+  blockingUids: Set<string>;
+  defeaterEdges: Set<string>;
+} {
+  const blockingUids = new Set<string>();
+  const defeaterEdges = new Set<string>();
+  const rawConflicts = payload.conflicts;
+  if (!Array.isArray(rawConflicts)) return { blockingUids, defeaterEdges };
+  for (const raw of rawConflicts) {
+    const conflict = object(raw);
+    if (!conflict) continue;
+    const kind = text(conflict.kind);
+    const aUid = text(conflict.a_uid);
+    const bUid = text(conflict.b_uid);
+    if ((kind === "refutes" || kind === "undercuts") && aUid && bUid) {
+      // Defeat edges are directed from a_uid (defeating evidence) to b_uid
+      // (defeated/undercut target). Withhold the target, not an unchallenged defeater.
+      blockingUids.add(bUid);
+      defeaterEdges.add(`${kind}\0${aUid}\0${bUid}`);
+    } else {
+      for (const [k, v] of Object.entries(conflict)) {
+        if (k.endsWith("_uid")) {
+          const ref = text(v);
+          if (ref) blockingUids.add(ref);
+        }
+      }
+    }
+  }
+  return { blockingUids, defeaterEdges };
+}
+
+function hasBlockingConflict(
+  uid: string,
+  node: RecordValue,
+  props: RecordValue,
+  blockingUids: Set<string>,
+  defeaterEdges: Set<string>,
+): boolean {
+  if (blockingUids.has(uid) || props.conflict) return true;
+  const marker = node.conflict;
+  if (!marker) return false;
+  const record = object(marker);
+  if (!record || record.counterpart_unavailable) return true;
+  const kind = text(record.kind);
+  const other = text(record.with);
+  if ((kind === "refutes" || kind === "undercuts") && other && defeaterEdges.has(`${kind}\0${uid}\0${other}`)) {
+    return false;
+  }
+  return true;
+}
+
 export function renderCodexRecall(
   response: unknown,
   query: string,
@@ -145,6 +196,7 @@ export function renderCodexRecall(
     return;
   const nodes = object(payload.graph)?.nodes;
   if (!Array.isArray(nodes)) return;
+  const { blockingUids: blockingConflictUids, defeaterEdges } = indexConflicts(payload);
   const seen = new Set<string>();
   const hits: Array<{ uid: string; line: string; node: RecordValue; anchors: number }> = [];
   const lines = [
@@ -165,6 +217,7 @@ export function renderCodexRecall(
     )
       continue;
     if (
+      hasBlockingConflict(uid, n, p, blockingConflictUids, defeaterEdges) ||
       [n, p].some(
         (x) =>
           (x.space_uid !== undefined && x.space_uid !== space) ||
@@ -177,7 +230,7 @@ export function renderCodexRecall(
           x.retracted ||
           x.retracts_target ||
           x.stale ||
-          x.conflict ||
+          x.unresolved_evidence ||
           (Array.isArray(x.later_statements) && x.later_statements.length > 0) ||
           x.current === false ||
           x.currently_valid === false ||

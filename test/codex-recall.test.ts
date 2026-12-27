@@ -16,12 +16,13 @@ const history = {
   props: { content: "The last request may belong to a different job." },
 };
 const question = "Investigate flaky concurrent ingestion tests in worker.ts";
-const envelope = (nodes: unknown[]) => ({
+const envelope = (nodes: unknown[], conflicts?: unknown[]) => ({
   contract: "memory.v1",
   standing_checked: true,
   scope: { space_uid: space },
   include_org_space: false,
   graph: { nodes },
+  ...(conflicts ? { conflicts } : {}),
 });
 const dirs: string[] = [];
 function setup() {
@@ -222,6 +223,83 @@ describe("Codex task recall", () => {
     expect(block).not.toContain("abcdef1234567890");
     expect(block).not.toContain("\u200b");
     expect(block?.length).toBeLessThanOrEqual(2000);
+  });
+
+  it("keeps unchallenged defeat-edge evidence while withholding defeated targets and symmetric or uncorroborated conflicts", () => {
+    const q = codexQuery(question);
+    for (const kind of ["refutes", "undercuts"] as const) {
+      const shown: Array<[string, string]> = [];
+      const defeater = {
+        ...history,
+        conflict: { with: "other", kind, resolution_status: "unresolved" },
+      };
+      const block = renderCodexRecall(
+        envelope([defeater], [{ kind, a_uid: "old-fix", b_uid: "other", resolution_status: "unresolved" }]),
+        q,
+        space,
+        shown,
+      );
+      expect(block).toContain("old-fix");
+      expect(shown).toEqual([["old-fix", space]]);
+
+      // Defeated / undercut target (`b_uid`) is still withheld.
+      expect(
+        renderCodexRecall(
+          envelope([defeater], [{ kind, a_uid: "other", b_uid: "old-fix", resolution_status: "unresolved" }]),
+          q,
+          space,
+          [],
+        ),
+      ).toBeUndefined();
+
+      // Uncorroborated defeat marker without a matching `conflicts` entry fails closed.
+      expect(renderCodexRecall(envelope([defeater]), q, space, [])).toBeUndefined();
+      expect(
+        renderCodexRecall(
+          envelope([defeater], [{ kind, a_uid: "old-fix", b_uid: "different", resolution_status: "unresolved" }]),
+          q,
+          space,
+          [],
+        ),
+      ).toBeUndefined();
+    }
+
+    // Multi-conflict, symmetric, self-edge, unavailable counterpart, malformed and props.conflict all fail closed.
+    const refuter = { ...history, conflict: { with: "other", kind: "refutes", resolution_status: "unresolved" } };
+    for (const [node, conflicts] of [
+      [
+        refuter,
+        [
+          { kind: "refutes", a_uid: "old-fix", b_uid: "other" },
+          { kind: "refutes", a_uid: "third", b_uid: "old-fix" },
+        ],
+      ],
+      [
+        refuter,
+        [
+          { kind: "refutes", a_uid: "old-fix", b_uid: "other" },
+          { kind: "undercuts", a_uid: "third", b_uid: "old-fix" },
+        ],
+      ],
+      [
+        refuter,
+        [
+          { kind: "refutes", a_uid: "old-fix", b_uid: "other" },
+          { kind: "contradicts", a_uid: "old-fix", b_uid: "third" },
+        ],
+      ],
+      [refuter, [{ kind: "refutes", a_uid: "old-fix", b_uid: "old-fix" }]],
+      [refuter, [{ kind: "refutes", a_uid: "old-fix" }]],
+      [history, [{ kind: "contradicts", a_uid: "old-fix", b_uid: "other" }]],
+      [history, [{ kind: "unreviewed_fan_in", a_uid: "old-fix", b_uid: "other" }]],
+      [{ ...history, conflict: { resolution_status: "unresolved", counterpart_unavailable: true } }, undefined],
+      [{ ...history, unresolved_evidence: true }, undefined],
+      [{ ...history, props: { ...history.props, conflict: { with: "other", kind: "refutes" } } }, [
+        { kind: "refutes", a_uid: "old-fix", b_uid: "other" },
+      ]],
+    ] as const) {
+      expect(renderCodexRecall(envelope([node], conflicts ? [...conflicts] : undefined), q, space, [])).toBeUndefined();
+    }
   });
 
   it("requires topic support even on the first direct hit and shows reason and outcome", () => {
