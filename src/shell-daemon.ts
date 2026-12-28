@@ -27,7 +27,12 @@ import {
   peerBrokerLockPath,
   releasePeerBrokerLock,
 } from "./peer-broker.js";
-import { computeTenantNamespace } from "./peer-format.js";
+import { computeTenantNamespace, type PeerDeliveryMode } from "./peer-format.js";
+import {
+  createPeerRemoteClient,
+  parsePeerDeliveryMode,
+  type PeerRemoteClient,
+} from "./peer-remote.js";
 import { clearRuntimeConsentCache, forgetRecognitionsAt, resolveRuntimeConsent } from "./checkout-recognition.js";
 import { loadRecognitionEntries } from "./recognition-store.js";
 import {
@@ -323,6 +328,8 @@ export interface SessionPresenceRecord {
   wk_left: number | null;
   digest: string;
   observed_at: number;
+  peer_delivery_mode?: PeerDeliveryMode;
+  capabilities?: { peer_delivery_mode?: PeerDeliveryMode };
 }
 
 export interface ShellPresenceResponse {
@@ -494,6 +501,16 @@ export interface ShellDaemonOptions {
   onEphemeralExit?: () => void;
   /** Injectable PID liveness probe for peer GC (tests). */
   pidAlive?: (pid: number) => boolean;
+  /** Injectable fetch implementation for cross-device peer relay HTTP/SSE (tests). */
+  fetchFn?: typeof fetch;
+  /** Injectable desktop OAuth resolver for cross-device peer relay (tests). */
+  getRemoteAuth?: (tenantNs: string) => Promise<DesktopToken | undefined>;
+  /** Remote peer discovery cache TTL in ms (default 5_000; tests). */
+  remoteCacheTtlMs?: number;
+  /** Idle SSE close delay in ms after last local peer exits (default 60_000; tests). */
+  sseIdleCloseMs?: number;
+  /** Initial SSE reconnect backoff base in ms (default 500; tests). */
+  sseReconnectBaseMs?: number;
 }
 
 export interface ShellDaemon {
@@ -908,6 +925,12 @@ function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
         ? "objective_only"
         : "unassigned";
 
+  const peerDeliveryMode =
+    parsePeerDeliveryMode(raw.peer_delivery_mode) ??
+    (isRecord(raw.capabilities)
+      ? parsePeerDeliveryMode(raw.capabilities.peer_delivery_mode)
+      : undefined);
+
   // Explicitly construct allowlisted fields only (never carries raw `cwd` paths).
   return {
     session_key: sessionKey,
@@ -948,6 +971,12 @@ function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
     wk_left: boundedPercent(raw.wk_left),
     digest: boundedString(raw.digest, 32),
     observed_at: observedAt,
+    ...(peerDeliveryMode
+      ? {
+          peer_delivery_mode: peerDeliveryMode,
+          capabilities: { peer_delivery_mode: peerDeliveryMode },
+        }
+      : {}),
   };
 }
 
@@ -992,6 +1021,7 @@ function clonePresenceRecords(sessions: SessionPresenceRecord[]): SessionPresenc
     ...s,
     binding: { ...s.binding },
     details: [...s.details],
+    ...(s.capabilities ? { capabilities: { ...s.capabilities } } : {}),
   }));
 }
 
@@ -1642,13 +1672,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let disconnected = false;
   const ephemeral = opts.ephemeral === true;
   const ephemeralIdleMs = opts.ephemeralIdleMs ?? 60_000;
-  const peerBroker = new PeerBroker({
-    env,
-    localDeviceId: deviceId || stableAgentId(),
-    defaultDeviceLabel: deviceIdentity?.display_name || os.hostname() || "local",
-    now,
-    pidAlive: opts.pidAlive,
-  });
+  let cockpitPresence: SessionPresenceRecord[] = [];
   let snapshot: ShellSummarySnapshot | undefined;
   let sessionPresence: SessionPresenceRecord[] = [];
   let activeProject: ActiveProjectSummary | null = null;
@@ -1673,6 +1697,158 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   // Which server said it has no work feed, and when to ask it again.
   let feedUnsupported: { baseUrl: string | undefined; recheckAt: number } | undefined;
   let feedAvailable = false;
+
+  const remotePeerClient: PeerRemoteClient = createPeerRemoteClient({
+    env,
+    localDeviceId: deviceId,
+    getAuthForTenant: async (tenantNs: string) => {
+      if (opts.getRemoteAuth) return opts.getRemoteAuth(tenantNs);
+      const { status, key } = readSignIn();
+      if (
+        disconnected ||
+        !status.connected ||
+        status.authMode !== "device_grant" ||
+        !key ||
+        leavingNow(key)
+      ) {
+        return undefined;
+      }
+      if (tenantNsFromSignInKey(key) !== tenantNs) return undefined;
+      if (backgroundBlock()) return undefined;
+      const tok = await getValidDesktopToken(env, { now });
+      return tok && tok.authMode === "device_grant" ? tok : undefined;
+    },
+    onInboundCommand: (tenantNs, cmd) => peerBroker.receiveRemotePeerMessage(tenantNs, cmd),
+    fetchFn: opts.fetchFn,
+    now,
+    cacheTtlMs: opts.remoteCacheTtlMs,
+    sseIdleCloseMs: opts.sseIdleCloseMs,
+    sseReconnectBaseMs: opts.sseReconnectBaseMs,
+    log,
+  });
+
+  function activeDeviceGrantTenantNs(): string | undefined {
+    if (disconnected) return undefined;
+    const { status, key } = readSignIn();
+    if (!status.connected || status.authMode !== "device_grant" || !key || leavingNow(key)) {
+      return undefined;
+    }
+    return tenantNsFromSignInKey(key);
+  }
+
+  function buildMergedPresence(): SessionPresenceRecord[] {
+    const merged = clonePresenceRecords(cockpitPresence);
+    const activeNs = activeDeviceGrantTenantNs();
+    if (!activeNs) return merged;
+
+    const localPeers = peerBroker.exportPresenceForTenant(activeNs);
+    if (localPeers.length === 0) return merged;
+
+    const byKey = new Map<string, number>();
+    for (let i = 0; i < merged.length; i += 1) {
+      byKey.set(merged[i].session_key, i);
+    }
+
+    for (const lp of localPeers) {
+      const existingIdx = byKey.get(lp.session_key);
+      if (existingIdx !== undefined) {
+        // Preserve every Cockpit field and ticket/lane binding untouched;
+        // enrich with allowlisted live `peer_delivery_mode`.
+        merged[existingIdx] = {
+          ...merged[existingIdx],
+          peer_delivery_mode: lp.peer_delivery_mode,
+          capabilities: {
+            ...merged[existingIdx].capabilities,
+            peer_delivery_mode: lp.peer_delivery_mode,
+          },
+        };
+      } else {
+        merged.push({
+          session_key: lp.session_key,
+          mindgraph_session_uid: "",
+          binding: {
+            objective_uid: "",
+            lane_id: "",
+            task_uid: "",
+            binding_mode: "unassigned",
+            binding_kind: "unassigned",
+          },
+          harness: boundedString(lp.harness, 32) || "generic",
+          host_label: boundedString(lp.host_label, 48),
+          repo_id: boundedString(lp.repo_id, 160),
+          branch: boundedString(lp.branch, 64),
+          state: lp.state,
+          alignment: "unassigned",
+          drift_note: "",
+          needs_attention: "none",
+          blocker: "",
+          goal_inferred: "",
+          ...(lp.current_step ? { current_step: boundedString(lp.current_step, 160) } : {}),
+          last_done: "",
+          next_step: "",
+          summary: "",
+          details: [],
+          ctx_used: null,
+          wk_left: null,
+          digest: "",
+          observed_at: lp.observed_at,
+          peer_delivery_mode: lp.peer_delivery_mode,
+          capabilities: { peer_delivery_mode: lp.peer_delivery_mode },
+        });
+      }
+    }
+
+    return merged.slice(0, 64);
+  }
+
+  function handleLocalPeersChanged(changedTenantNs?: string): void {
+    const { status, key } = readSignIn();
+    if (
+      disconnected ||
+      !status.connected ||
+      status.authMode !== "device_grant" ||
+      !key ||
+      leavingNow(key)
+    ) {
+      remotePeerClient.setLocalPeersActive(false, undefined);
+      return;
+    }
+    noteConnection(key);
+    const activeNs = tenantNsFromSignInKey(key);
+    if (!activeNs) {
+      remotePeerClient.setLocalPeersActive(false, undefined);
+      return;
+    }
+    if (changedTenantNs !== undefined && changedTenantNs !== activeNs) return;
+
+    const liveCount = peerBroker.livePeerCountForTenant(activeNs);
+    remotePeerClient.setLocalPeersActive(liveCount > 0, activeNs);
+
+    // Publish the merged authoritative device snapshot on active/idle/listening/detach
+    // transitions (including non-Omarchy `mindgraph-cli` installs).
+    const nowMs = now();
+    const merged = buildMergedPresence();
+    sessionPresence = merged;
+    presenceUpdatedAt = new Date(nowMs).toISOString();
+    presenceUpdatedAtMs = nowMs;
+    reported = mark(nowMs);
+    const payloadHash = hashPresencePayload(merged);
+    presenceQueue = presenceQueue
+      .catch(() => undefined)
+      .then(async () => {
+        await syncPresence(merged, payloadHash, nowMs);
+      });
+  }
+
+  const peerBroker = new PeerBroker({
+    env,
+    localDeviceId: deviceId || stableAgentId(),
+    defaultDeviceLabel: deviceIdentity?.display_name || os.hostname() || "local",
+    now,
+    pidAlive: opts.pidAlive,
+    remoteBridge: remotePeerClient,
+    onLocalPeersChanged: handleLocalPeersChanged,
+  });
 
   // The daemon owns the cadence of every background call to Cloud.
   // The key of the sign-in last read from disk (`desktopSignInKey`). It
@@ -1779,6 +1955,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       // D1.1: When switching desktop accounts (not a same-sign-in refresh/id backfill),
       // immediately drop the previous account's peer registrations, leases, and active waits.
       if (!sameSignIn(connectionKey, key)) {
+        cockpitPresence = [];
+        remotePeerClient.reset();
         const prevNs = tenantNsFromSignInKey(connectionKey);
         peerBroker.unregisterNamespace(prevNs ? { tenant_ns: prevNs } : { all: true });
       }
@@ -2100,11 +2278,13 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (!status.connected) {
       // Credentials were removed externally; clear cached in-memory snapshot immediately.
       snapshot = undefined;
+      cockpitPresence = [];
       sessionPresence = [];
       activeProject = null;
       presenceUpdatedAt = null;
       sent = undefined;
       cachedDeviceCommands = [];
+      remotePeerClient.reset();
     }
     return status;
   }
@@ -2138,9 +2318,11 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     feedAvailable = false;
     resetCloudState();
     connectionKey = undefined;
+    cockpitPresence = [];
     sessionPresence = [];
     presenceUpdatedAt = null;
     cachedDeviceCommands = [];
+    remotePeerClient.reset();
     stopPolling();
     clearShellRuntimeState(env);
     runtime = { v: 1, notifiedEpisodes: [], dismissedEpisodes: [] };
@@ -2563,7 +2745,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         case "resolve_peer_by_pid":
           return { id, ok: true, result: peerBroker.resolvePeerByPid(params) };
         case "list_peers":
-          return { id, ok: true, result: peerBroker.listPeers(params) };
+          return { id, ok: true, result: await peerBroker.listPeers(params) };
         case "send_peer_message":
           return { id, ok: true, result: await peerBroker.sendPeerMessage(params, signal) };
         case "lease_peer_inbox":
@@ -2575,7 +2757,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         case "set_peers_paused":
           return { id, ok: true, result: peerBroker.setPeersPaused(params) };
         case "get_peers_status":
-          return { id, ok: true, result: peerBroker.getPeersStatus(params) };
+          return {
+            id,
+            ok: true,
+            result: {
+              ...peerBroker.getPeersStatus(params),
+              remote_stream_active: remotePeerClient.isStreamActive(),
+            },
+          };
 
         case "get_summary": {
           // If an ephemeral daemon receives a widget summary request, enable polling.
@@ -2747,16 +2936,18 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           }
           const nowMs = now();
           const updatedAt = new Date(nowMs).toISOString();
-          sessionPresence = sanitized;
+          cockpitPresence = sanitized;
+          const merged = buildMergedPresence();
+          sessionPresence = merged;
           presenceUpdatedAt = updatedAt;
           presenceUpdatedAtMs = nowMs;
           reported = mark(nowMs);
-          const payloadHash = hashPresencePayload(sanitized);
+          const payloadHash = hashPresencePayload(merged);
           let outcome: { synced: boolean; error?: string } = { synced: true };
           const pushTask = presenceQueue
             .catch(() => undefined)
             .then(async () => {
-              outcome = await syncPresence(sanitized, payloadHash, nowMs);
+              outcome = await syncPresence(merged, payloadHash, nowMs);
             });
           presenceQueue = pushTask;
           await pushTask;
@@ -3288,6 +3479,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   async function stop(): Promise<void> {
     stopPolling();
     stopEphemeralIdleTimer();
+    remotePeerClient.stop();
     peerBroker.shutdown();
     const srv = server;
     server = undefined;
@@ -3362,8 +3554,17 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     const task = presenceQueue
       .catch(() => undefined)
       .then(async () => {
-        const records = sessionPresence;
-        return (await syncPresence(records, hashPresencePayload(records), now(), true)).synced;
+        const t = now();
+        const merged = buildMergedPresence();
+        sessionPresence = merged;
+        const activeNs = activeDeviceGrantTenantNs();
+        if (activeNs && peerBroker.livePeerCountForTenant(activeNs) > 0) {
+          const latestPeerSeen = peerBroker.mostRecentPeerSeenMs(activeNs);
+          if (latestPeerSeen !== undefined && t - latestPeerSeen < PRESENCE_ACTIVE_WINDOW_MS) {
+            reported = mark(t);
+          }
+        }
+        return (await syncPresence(merged, hashPresencePayload(merged), t, true)).synced;
       });
     presenceQueue = task.then(
       () => undefined,

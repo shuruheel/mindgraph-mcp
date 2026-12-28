@@ -374,6 +374,7 @@ export async function handlePeersTool(
           peers: resp.result.peers,
           paused: resp.result.paused,
           pausedAt: resp.result.paused_at,
+          remoteOffline: resp.result.remote_status === "unreachable",
           truncated: resp.result.truncated,
           totalCount: resp.result.total_count,
         });
