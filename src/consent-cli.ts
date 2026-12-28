@@ -5,6 +5,7 @@ import {
   worksAtOrganizationLevel,
 } from "./checkout-recognition.js";
 import { loadDeviceAuth } from "./device-auth.js";
+import { notifyUnregisterCheckout } from "./peer-client.js";
 import { sessionConsent } from "./session-consent.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -753,6 +754,9 @@ export async function runOff(target: string | undefined, io: ConsentIo): Promise
   // The hooks' recognition entries for this checkout go too, so the next
   // hook event here reads "off" without asking MindGraph Cloud.
   forgetRecognitionsAt(directory, io.env);
+  // Synchronously drop any live local peer registrations, leases, and waits for this checkout.
+  const unregisterTarget = action?.unpin?.root ?? action?.entry.root ?? (decision.state === "on" ? decision.root : undefined) ?? directory;
+  await notifyUnregisterCheckout(unregisterTarget, io.env);
   if (!action) {
     if (decision.state === "on" && decision.reason === "reconnected") {
       io.out("Automatic reconnect is off for this checkout.");

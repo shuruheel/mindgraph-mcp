@@ -345,7 +345,7 @@ describe("scope check", () => {
     const out = await runClaudeHook(
       { session_id: "s1", cwd: r.root, hook_event_name: "UserPromptSubmit", prompt: "how does the deploy pipeline rollback work" },
       c,
-      { runtimeDir: r.runtimeDir, consent: consentOn(r.root, [pinned(r.root, SPACE)]) },
+      { runtimeDir: r.runtimeDir, consent: consentOn(r.root, [pinned(r.root, SPACE)]), promptRecall: true },
     );
     expect((out.hookSpecificOutput as { additionalContext: string }).additionalContext).toContain("rule c2");
     const scope = readHookStats("s1", { runtimeDir: r.runtimeDir })!.scope;

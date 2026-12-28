@@ -30,6 +30,7 @@ import {
   withRepositorySpace,
 } from "./repository-space.js";
 import { handleSyncTool, SYNC_TOOL } from "./sync-tool.js";
+import { handlePeersTool, PEERS_TOOL } from "./peers-tool.js";
 import { proposeSkill } from "./skill-tool.js";
 import {
   handleNavigateTool,
@@ -1421,6 +1422,7 @@ export const TOOLS: Tool[] = [
   NAVIGATE_TOOL,
   SYNC_TOOL,
   CODE_TOOL,
+  PEERS_TOOL,
 ];
 
 const INVOCATION_CONTEXT_SCHEMA = {
@@ -1451,9 +1453,9 @@ for (const tool of TOOLS) {
   }
 }
 
-/** Tools that read the local checkout and run git: listed, and runnable, only
- * in the local coding profile. */
-const LOCAL_CODING_TOOLS = new Set(["mindgraph_code", "mindgraph_sync"]);
+/** Tools that read the local checkout, run git, or talk to the local peer
+ * broker: listed, and runnable, only in the local coding profile. */
+const LOCAL_CODING_TOOLS = new Set(["mindgraph_code", "mindgraph_sync", "mindgraph_peers"]);
 
 export function toolsForProfile(
   profile = process.env.MINDGRAPH_PROFILE || "general",
@@ -1482,7 +1484,9 @@ export function localCodingToolRefusal(
   if (runsLocalCode(context)) return undefined;
   const payload = {
     error:
-      "mindgraph_code and mindgraph_sync run only in the local coding setup (npx -y mindgraph-mcp@latest install-code).",
+      name === "mindgraph_peers"
+        ? "mindgraph_peers runs only in the local coding setup (npx -y mindgraph-mcp@latest install-code)."
+        : "mindgraph_code and mindgraph_sync run only in the local coding setup (npx -y mindgraph-mcp@latest install-code).",
     code: "not_available",
     retriable: false,
   };
@@ -1498,7 +1502,7 @@ export function localCodingToolRefusal(
  * repository or repository Space, and memory over a repository's own Space
  * (`open`, `index`, `scope: "workspace"`). */
 export function repositoryScopedAction(name: string, args: Record<string, unknown>): string | undefined {
-  if (name === "mindgraph_code" || name === "mindgraph_sync") return name;
+  if (name === "mindgraph_code" || name === "mindgraph_sync" || name === "mindgraph_peers") return name;
   if (Array.isArray(args.code_refs) && args.code_refs.length > 0) return "A call with code_refs";
   if (typeof args.repo === "string" && args.repo) return "A call that names repo";
   if (typeof args.repo_space_uid === "string" && args.repo_space_uid) return "A call that names repo_space_uid";
@@ -1717,6 +1721,15 @@ export async function handleTool(
         break;
       case "mindgraph_sync":
         result = await handleSyncTool(client, args, runtime);
+        break;
+      case "mindgraph_peers":
+        result = await handlePeersTool(args, {
+          harness: memoryConfig.harness || "generic",
+          baseUrl: memoryConfig.baseUrl,
+          orgId: memoryConfig.orgId,
+          consent: runtime.consent,
+          signal: runtime.signal,
+        });
         break;
       default:
         result = err(`Unknown tool: ${name}`);

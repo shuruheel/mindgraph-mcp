@@ -523,11 +523,11 @@ describe("Claude hook installer", () => {
     );
     const first = installClaudeHooks("project", root);
     const second = installClaudeHooks("project", root);
-    // Seven events: per-prompt recall (UserPromptSubmit) is opt-in.
-    expect(first.added).toBe(7);
+    // Eight events: UserPromptSubmit is installed unconditionally for local peer delivery.
+    expect(first.added).toBe(8);
     expect(second.added).toBe(0);
     const removed = uninstallClaudeHooks("project", root);
-    expect(removed.removed).toBe(7);
+    expect(removed.removed).toBe(8);
     const settings = JSON.parse(
       fs.readFileSync(path.join(settingsDir, "settings.json"), "utf8"),
     );
@@ -556,17 +556,25 @@ describe("Claude hook installer", () => {
     expect(afterRefresh.slice(0, 2)).toEqual([["echo foreign"], ["echo shared"]]);
     expect(afterRefresh).toHaveLength(3);
 
+    // Re-installing with recall off keeps UserPromptSubmit for local peer delivery
+    // while preserving the foreign hooks alongside it.
     const off = installClaudeHooks("project", root, {});
-    expect(off.removedEvents).toEqual(["UserPromptSubmit"]);
+    expect(off.removedEvents).toEqual([]);
     const settings = read();
-    expect(commands(settings.hooks.UserPromptSubmit)).toEqual([
+    expect(commands(settings.hooks.UserPromptSubmit).slice(0, 2)).toEqual([
       ["echo foreign"],
       ["echo shared"],
     ]);
+    expect(settings.hooks.UserPromptSubmit).toHaveLength(3);
     expect(settings.hooks.UserPromptSubmit[1].matcher).toBe("");
 
-    // Nothing owned is left, so a second plain install reports no removal.
-    expect(installClaudeHooks("project", root, {}).removedEvents).toEqual([]);
+    // Uninstalling removes only MindGraph's hook and leaves both foreign hooks intact.
+    uninstallClaudeHooks("project", root);
+    const afterUninstall = read();
+    expect(commands(afterUninstall.hooks.UserPromptSubmit)).toEqual([
+      ["echo foreign"],
+      ["echo shared"],
+    ]);
   });
 });
 

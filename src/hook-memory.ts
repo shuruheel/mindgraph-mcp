@@ -232,13 +232,16 @@ function messageText(content: unknown): string | undefined {
 }
 
 /** Harness-injected text that is not conversation: slash-command echoes,
- * local command output, and system reminders. */
+ * local command output, system reminders, and injected peer/channel envelopes. */
 function stripHarnessNoise(text: string): string {
   return text
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
     .replace(/<local-command-(stdout|stderr)>[\s\S]*?<\/local-command-\1>/g, "")
     .replace(/<command-(name|message|args)>[\s\S]*?<\/command-\1>/g, "")
     .replace(/<local-command-caveat>[\s\S]*?<\/local-command-caveat>/g, "")
+    .replace(/<peer_message\b[^>]*>[\s\S]*?<\/peer_message>/gi, "")
+    .replace(/<channel\b[^>]*>[\s\S]*?<\/channel>/gi, "")
+    .replace(/^Reply with mindgraph_peers action="reply" thread_id="[^"]*" \(or continue if no reply is needed\)\.\s*$/gm, "")
     .trim();
 }
 

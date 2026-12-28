@@ -1129,11 +1129,22 @@ export async function runDesktop(args: string[], io: DesktopIo): Promise<void> {
   if (action === "shell-daemon") {
     const refusal = evalHomeRefusal(io.env);
     if (refusal) throw new Error(refusal);
-    const daemon = createShellDaemon({ env: io.env });
+    const ephemeral = rest.includes("--ephemeral");
+    const socketFlagIdx = rest.indexOf("--socket");
+    const socketPath =
+      socketFlagIdx !== -1 && rest[socketFlagIdx + 1] ? rest[socketFlagIdx + 1] : undefined;
+    let resolveExit: (() => void) | undefined;
+    const daemon = createShellDaemon({
+      env: io.env,
+      ...(socketPath ? { socketPath } : {}),
+      ephemeral,
+      onEphemeralExit: () => resolveExit?.(),
+    });
     await daemon.start();
     io.out(`MindGraph shell daemon listening on ${daemon.socketPath}`);
-    const stopSync = startShellSync(daemon);
+    const stopSync = ephemeral ? () => {} : startShellSync(daemon);
     await new Promise<void>(resolve => {
+      resolveExit = resolve;
       const stop = () => { stopSync(); void daemon.stop().finally(resolve); };
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);

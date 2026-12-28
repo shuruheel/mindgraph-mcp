@@ -180,6 +180,7 @@ export function renderCodexRecall(
   space: string,
   shown: Array<[string, string]>,
   root?: string,
+  maxChars = MAX_CHARS,
 ): string | undefined {
   const payload = object(response);
   if (
@@ -301,9 +302,10 @@ export function renderCodexRecall(
       /* Leave unverified notes out, keeping independent evidence. */
     }
   }
+  const charLimit = Math.min(MAX_CHARS, Math.max(0, Math.floor(maxChars)));
   for (const { uid, line, anchors } of hits) {
     if (anchors && !verified.has(uid)) continue;
-    if (lines.join("\n").length + 1 + line.length > MAX_CHARS) break;
+    if (lines.join("\n").length + 1 + line.length > charLimit) break;
     lines.push(line);
     shown.push([uid, space]);
     if (shown.length === MAX_ITEMS) break;

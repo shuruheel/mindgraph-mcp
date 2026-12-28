@@ -67,7 +67,8 @@ describe("Codex task recall", () => {
     const file = installCodexHooks("project", cwd).path;
     const settings = () => JSON.parse(fs.readFileSync(file, "utf8"));
     const base = settings();
-    expect(base.hooks.UserPromptSubmit).toBeUndefined();
+    // UserPromptSubmit is installed unconditionally for local peer delivery.
+    expect(base.hooks.UserPromptSubmit).toHaveLength(1);
     const foreign = { hooks: [{ type: "command", command: "echo untouched" }] };
     base.hooks.UserPromptSubmit = [foreign];
     fs.writeFileSync(file, JSON.stringify(base));
@@ -78,7 +79,8 @@ describe("Codex task recall", () => {
     expect(entries[1].hooks[0].command).toContain("codex");
     expect(settings().hooks.PreCompact).toBeUndefined();
     installCodexHooks("project", cwd, undefined, { promptRecall: false });
-    expect(settings().hooks.UserPromptSubmit).toEqual([foreign]);
+    expect(settings().hooks.UserPromptSubmit).toHaveLength(2);
+    expect(settings().hooks.UserPromptSubmit[0]).toEqual(foreign);
     saveHookEnv({ codexPromptRecall: false });
     expect(loadHookEnv().curatorMode).toBe("live");
     expect(resolvedHookFeatures(loadHookEnv(), "codex").promptRecall).toBe(false);

@@ -500,6 +500,38 @@ export function refreshOwnedClaudeHooks(
   return refreshed;
 }
 
+/** Mirror of `refreshOwnedClaudeHooks` for Codex `hooks.json` files that
+ * already carry MindGraph-owned entries. Never installs into files without
+ * owned hooks; no-ops in eval mode. */
+export function refreshOwnedCodexHooks(
+  projectDir = process.cwd(),
+  codexHomeDir?: string,
+  scopes: HookScope[] = ["user", "project"],
+): string[] {
+  const refreshed: string[] = [];
+  if (evalMode()) return refreshed;
+  for (const scope of scopes) {
+    try {
+      const file = settingsPath("codex", scope, projectDir, codexHomeDir);
+      if (!fs.existsSync(file)) continue;
+      if (!fs.readFileSync(file, "utf8").includes(OWNER_MARKER)) continue;
+      installHooks(
+        "codex",
+        scope,
+        projectDir,
+        codexHomeDir,
+        undefined,
+        { promptRecall: loadHookEnv().codexPromptRecall === true },
+        { keepRunner: true },
+      );
+      refreshed.push(file);
+    } catch {
+      // Self-heal must never break server startup.
+    }
+  }
+  return refreshed;
+}
+
 /** A one-line warning when the pinned hook runner and the running server
  * come from different package versions; undefined when they match or the
  * runner's version is unrecorded. */
@@ -681,19 +713,20 @@ function desiredEntries(
     ],
   };
   if (harness === "codex") {
-    return features.promptRecall === true
-      ? { ...common, UserPromptSubmit: [{ hooks: [ownedHook(harness, 5, 3_000)] }] }
-      : common;
+    // Installed unconditionally so local peer inbox drain & human-turn hop
+    // reset run even when Codex Cloud prompt recall is off.
+    return {
+      ...common,
+      UserPromptSubmit: [{ hooks: [ownedHook(harness, 5, 3_000)] }],
+    };
   }
   return {
     ...common,
     TaskCreated: [{ hooks: [ownedHook(harness, 3)] }],
     TaskCompleted: [{ hooks: [ownedHook(harness, 3)] }],
-    // Opt-in bounded recall per prompt: the core gives up at 4s and fails
-    // open, so a 5s budget never holds the prompt longer than that.
-    ...(features.promptRecall === true
-      ? { UserPromptSubmit: [{ hooks: [ownedHook(harness, 5)] }] }
-      : {}),
+    // Installed unconditionally so local peer inbox drain & human-turn hop
+    // reset run even when Cloud prompt recall is off (promptRecall defaults off).
+    UserPromptSubmit: [{ hooks: [ownedHook(harness, 5)] }],
     // Opt-in transcript capture or session curator before compaction.
     ...(features.capture === true ||
     (features.curatorMode !== undefined && features.curatorMode !== "off")
@@ -785,7 +818,7 @@ function installHooks(
   });
   // A disabled optional event loses its owned hooks; foreign hooks stay,
   // including one that shares an entry with ours.
-  for (const optional of ["UserPromptSubmit", "PreCompact"]) {
+  for (const optional of ["PreCompact"]) {
     if (optional in desired || !Array.isArray(hooks[optional])) continue;
     const { kept, removed } = stripOwnedHooks(hooks[optional] as unknown[]);
     if (removed === 0) continue;

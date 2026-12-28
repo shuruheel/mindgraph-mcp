@@ -30,6 +30,7 @@ const TTL_MS = 10 * 60_000;
 interface PendingCall {
   harnessSessionId: string;
   projectDir?: string;
+  toolUseId?: string;
   fills: Record<string, unknown>;
   createdAt: number;
 }
@@ -38,6 +39,10 @@ export interface CallLedgerOptions {
   runtimeDir?: string;
   now?: () => number;
   projectDir?: string;
+  /** Exact Claude Code tool_use_id (`PreToolUse.tool_use_id` <-> `_meta["claudecode/toolUseId"]`). */
+  toolUseId?: string;
+  /** Remove the matched record atomically on resolve (used for peer calls). */
+  consume?: boolean;
   /** Server side: apply a record only when its project directory is known
    * and is this server's (an organization-level session, whose hooks record
    * nothing, must never pick up another session's record). */
@@ -81,6 +86,10 @@ function sessionKey(sessionId: string): string {
   return crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
 }
 
+function toolUseKey(toolUseId: string): string {
+  return `tool-use-${crypto.createHash("sha256").update(toolUseId).digest("hex")}.json`;
+}
+
 function prune(dir: string, now: number): void {
   let names: string[];
   try {
@@ -115,19 +124,134 @@ export function recordPendingCall(
     const record: PendingCall = {
       harnessSessionId,
       projectDir: options.projectDir ?? process.env.CLAUDE_PROJECT_DIR,
+      ...(options.toolUseId ? { toolUseId: options.toolUseId } : {}),
       fills,
       createdAt: now,
     };
+    const serialized = JSON.stringify(record);
     const file = path.join(
       dir,
       `${callKey(toolName, toolInput)}.${sessionKey(harnessSessionId)}.json`,
     );
     const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 });
+    fs.writeFileSync(temporary, serialized, { mode: 0o600 });
     fs.renameSync(temporary, file);
+    if (options.toolUseId) {
+      const toolUseFile = path.join(dir, toolUseKey(options.toolUseId));
+      const tmpToolUse = `${toolUseFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(tmpToolUse, serialized, { mode: 0o600 });
+      fs.renameSync(tmpToolUse, toolUseFile);
+    }
   } catch {
     // Disposable bookkeeping.
   }
+}
+
+export interface ResolvedToolUseCall {
+  harnessSessionId: string;
+  projectDir?: string;
+  fills: Record<string, unknown>;
+}
+
+/**
+ * Exact lookup by Claude Code `tool_use_id` (`PreToolUse.tool_use_id` <-> `_meta["claudecode/toolUseId"]`).
+ * Consumes (unlinks) the record when `options.consume` is true (default true for peer correlation).
+ */
+export function resolvePendingCallByToolUseId(
+  toolUseId: string,
+  options: CallLedgerOptions = {},
+): ResolvedToolUseCall | undefined {
+  if (!toolUseId) return undefined;
+  const now = (options.now ?? Date.now)();
+  const dir = callsDir(options);
+  const file = path.join(dir, toolUseKey(toolUseId));
+  let record: PendingCall;
+  try {
+    record = JSON.parse(fs.readFileSync(file, "utf8")) as PendingCall;
+  } catch {
+    return undefined;
+  }
+  if (
+    typeof record.createdAt !== "number" ||
+    now - record.createdAt > TTL_MS ||
+    typeof record.harnessSessionId !== "string" ||
+    !record.harnessSessionId ||
+    !record.fills ||
+    typeof record.fills !== "object"
+  ) {
+    return undefined;
+  }
+  const projectDir = options.projectDir ?? process.env.CLAUDE_PROJECT_DIR;
+  if (options.requireProjectDir) {
+    if (!projectDir || !record.projectDir || !sameDirectory(record.projectDir, projectDir)) {
+      return undefined;
+    }
+  } else if (projectDir && record.projectDir && !sameDirectory(record.projectDir, projectDir)) {
+    return undefined;
+  }
+  if (options.consume !== false) {
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      // Another concurrent caller consumed it first: fail closed for single-use correlation.
+      return undefined;
+    }
+  }
+  return {
+    harnessSessionId: record.harnessSessionId,
+    projectDir: record.projectDir,
+    fills: record.fills,
+  };
+}
+
+/**
+ * Verify and consume a session-specific pending call record (used to confirm
+ * Codex `PreToolUse.updatedInput` even when two tabs issue identical argument-less calls).
+ */
+export function consumePendingCallForSession(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  harnessSessionId: string,
+  options: CallLedgerOptions = {},
+): ResolvedToolUseCall | undefined {
+  if (!harnessSessionId) return undefined;
+  const now = (options.now ?? Date.now)();
+  const dir = callsDir(options);
+  const file = path.join(
+    dir,
+    `${callKey(toolName, toolInput)}.${sessionKey(harnessSessionId)}.json`,
+  );
+  let record: PendingCall;
+  try {
+    record = JSON.parse(fs.readFileSync(file, "utf8")) as PendingCall;
+  } catch {
+    return undefined;
+  }
+  if (
+    record.harnessSessionId !== harnessSessionId ||
+    typeof record.createdAt !== "number" ||
+    now - record.createdAt > TTL_MS ||
+    !record.fills ||
+    typeof record.fills !== "object"
+  ) {
+    return undefined;
+  }
+  const projectDir = options.projectDir ?? process.env.CLAUDE_PROJECT_DIR;
+  if (projectDir && record.projectDir && !sameDirectory(record.projectDir, projectDir)) {
+    return undefined;
+  }
+  if (options.consume !== false) {
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      return undefined;
+    }
+  }
+  return {
+    harnessSessionId: record.harnessSessionId,
+    projectDir: record.projectDir,
+    fills: record.fills,
+  };
 }
 
 /** Server side: the fields the hook recorded for this exact call, or

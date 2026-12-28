@@ -181,7 +181,7 @@ describe("the stable packaged hook command", () => {
       encoding: "utf8",
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("Removed 5 MindGraph Codex hooks");
+    expect(result.stdout).toContain("Removed 6 MindGraph Codex hooks");
     expect(fs.readFileSync(file, "utf8")).not.toContain("--owner mindgraph");
   });
 
@@ -222,7 +222,7 @@ describe("the stable packaged hook command", () => {
         `[hooks.state.${JSON.stringify(`${file}:stop:0:0`)}]\ntrusted_hash = "y"\n`,
     );
     const report = inspectUserHooks("codex", { ...env, CODEX_HOME: codexHome }, true);
-    expect(report).toMatchObject({ owned: 5, form: "packaged", canonical: true, codexReview: { reviewed: 2, enabled: 1 } });
+    expect(report).toMatchObject({ owned: 6, form: "packaged", canonical: true, codexReview: { reviewed: 2, enabled: 1 } });
     expect(inspectUserHooks("codex", { ...env, CODEX_HOME: codexHome }, false).canonical).toBe(false);
   });
 });

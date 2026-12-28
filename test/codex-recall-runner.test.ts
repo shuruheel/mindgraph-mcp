@@ -80,7 +80,8 @@ it("installs an independent Codex opt-in, runs the pinned command and revokes ev
       const data = JSON.parse(fs.readFileSync(path.join(home, "hooks.json"), "utf8"));
       return { text: result.stdout, hook: data.hooks.UserPromptSubmit?.[0]?.hooks?.[0] };
     };
-    expect((await install()).hook).toBeUndefined();
+    // UserPromptSubmit is installed unconditionally for local peer delivery, while codexPromptRecall stays off.
+    expect((await install()).hook).toBeDefined();
     const enabled = await install("--prompt-recall");
     expect(enabled.text).toContain("eight keywords");
     expect((await install()).hook).toEqual(enabled.hook);
@@ -142,7 +143,7 @@ it("installs an independent Codex opt-in, runs the pinned command and revokes ev
     // A plausible body without a verified contract must be ignored.
     expect(await submit("thread-with-incompatible-header")).toEqual({});
     expect(requests).toHaveLength(2);
-    expect((await install("--no-prompt-recall")).hook).toBeUndefined();
+    expect((await install("--no-prompt-recall")).hook).toBeDefined();
     expect(loadHookEnv()).toMatchObject({
       codexPromptRecall: false,
       curatorMode: "live",

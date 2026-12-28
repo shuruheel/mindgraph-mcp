@@ -53,6 +53,13 @@ import {
   mcpAddFailureOutput,
   parseArgs,
 } from "./cli-args.js";
+import {
+  ackPeerDelivery,
+  drainLocalPeerPrompt,
+  type PeerDeliveryAck,
+} from "./hook-core.js";
+import { resolveLocalTenantNamespace } from "./peer-client.js";
+import { peersStatusSummaryLine, runPeersCli } from "./peers-cli.js";
 import { httpSkillsApi, skillsPull, skillsPush } from "./skills-cli.js";
 import {
   claudeHookOutput,
@@ -332,10 +339,12 @@ function uninstallClaudeCode(): void {
   }
 }
 
-function printStatus(): void {
+async function printStatus(): Promise<void> {
   // This directory's consent state comes first: it decides whether anything
   // below does work here.
   for (const line of consentStatusLines(process.cwd())) console.log(line);
+  const peersLine = await peersStatusSummaryLine().catch(() => undefined);
+  if (peersLine) console.log(peersLine);
   const skills = statusSummary();
   if (skills) console.log(skills);
   const gateWarning = (() => {
@@ -585,6 +594,8 @@ USAGE:
                                  preview and print suggestions without writing
   mindgraph-mcp status           Show this directory's consent state and the
                                  installation status
+  mindgraph-mcp peers [status|watch|pause|resume]
+                                 Inspect, watch, pause, or resume local peer messaging
   mindgraph-mcp skills pull [--dir .claude/skills]
                                  Write your org's published+granted skills as
                                  SKILL.md directories (allowlisted frontmatter
@@ -1237,13 +1248,47 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify(wire(offOutput(input, decision)))}\n`);
         break;
       }
+      // Run local peer inbox drain + human-turn hop reset on UserPromptSubmit BEFORE
+      // Codex `!hasCodexRecallPin(decision)` early-exit and before Cloud credential loading.
+      // Connects only if shell.sock already exists (never spawns; <=150ms fail-open).
+      const peerTenantNs = resolveLocalTenantNamespace(process.env);
+      const preDrainedPeers =
+        input.hook_event_name === "UserPromptSubmit"
+          ? await drainLocalPeerPrompt(input, decision, {
+              harness: hookHarness,
+              peerTenantNs,
+            })
+          : undefined;
+      const emitPreDrainedAndExit = (): boolean => {
+        if (!preDrainedPeers || preDrainedPeers.messages.length === 0) return false;
+        const payload = wire({
+          kind: "context",
+          context: preDrainedPeers.context,
+          event: "UserPromptSubmit",
+          ...(preDrainedPeers.notice ? { notice: preDrainedPeers.notice } : {}),
+        });
+        process.stdout.write(`${JSON.stringify(payload)}\n`, () => {
+          void ackPeerDelivery(preDrainedPeers.ack, 100).finally(() => process.exit(0));
+        });
+        return true;
+      };
       if (hookHarness === "codex" && input.hook_event_name === "UserPromptSubmit" && !hasCodexRecallPin(decision)) {
-        process.stdout.write("{}\n");
+        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
         break;
       }
       // The destination comes only from the user's owner-only config
       // (device-auth.json or hooks.json); the hook environment cannot redirect it.
       const stored = loadHookEnv();
+      const features = resolvedHookFeatures(stored, hookHarness);
+      // When UserPromptSubmit has Cloud prompt recall disabled, emit any local peer
+      // messages without touching Cloud credentials or building an HTTP client.
+      if (
+        input.hook_event_name === "UserPromptSubmit" &&
+        (process.env.MINDGRAPH_HOOK_PROMPT_RECALL === "off" || features.promptRecall !== true)
+      ) {
+        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
+        break;
+      }
       let creds;
       try {
         // A hook never refreshes the token: it runs often and may be killed
@@ -1259,7 +1304,7 @@ async function main(): Promise<void> {
           harness: hookHarness,
         });
         console.error(`mindgraph-hook: ${message}`);
-        process.stdout.write("{}\n");
+        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
         break;
       }
       const hookApiKey = creds.apiKey;
@@ -1274,12 +1319,12 @@ async function main(): Promise<void> {
           harness: hookHarness,
         });
         console.error(`mindgraph-hook: ${evalRefusal}`);
-        process.stdout.write("{}\n");
+        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
         break;
       }
       if (!hookApiKey && !isLoopbackUrl(hookBaseUrl)) {
         recordHookHealth(hookHarness, "no-api-key");
-        process.stdout.write("{}\n");
+        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
         break;
       }
       const authenticated = watchAuthenticatedSuccess(hookBaseUrl);
@@ -1299,7 +1344,7 @@ async function main(): Promise<void> {
               ? { timeoutMs: 3_000 }
               : {}),
         });
-        const features = resolvedHookFeatures(stored, hookHarness);
+        let pendingPeerAck: PeerDeliveryAck | undefined;
         const hookOptions = {
           consent: decision,
           // Recall runs only for an explicit opt-in: a UserPromptSubmit entry
@@ -1309,6 +1354,12 @@ async function main(): Promise<void> {
           curatorMode: features.curatorMode,
           curatorTargetWriteRate: stored.curatorTargetWriteRate,
           curatorReceipts: stored.curatorReceipts === true,
+          peerTenantNs,
+          preDrainedPeers,
+          deferPeerAck: true,
+          onPeerAck: (ack: PeerDeliveryAck) => {
+            pendingPeerAck = ack;
+          },
           // The curator's turns are sent by a detached worker started from
           // this same runner (MINDGRAPH_HOOK_CURATOR_DISPATCH=sync keeps them
           // inside the hook).
@@ -1329,11 +1380,7 @@ async function main(): Promise<void> {
         // Cleared only by an authenticated success: a local-only event keeps
         // the last error (for example token-expired) visible.
         if (authenticated.succeeded()) recordHookSuccess(hookHarness);
-        process.stdout.write(`${JSON.stringify(output)}\n`, () => {
-          // A recall that hit its deadline can leave a socket open that keeps
-          // the process alive past the 5s hook budget; the answer is already
-          // written, so exit instead of waiting for it.
-          // The same holds for the session block's bounded memory read.
+        const finishExit = () => {
           if (
             input.hook_event_name === "UserPromptSubmit" ||
             input.hook_event_name === "SessionStart" ||
@@ -1342,6 +1389,14 @@ async function main(): Promise<void> {
               (input.hook_event_name === "PreCompact" || input.hook_event_name === "SessionEnd"))
           ) {
             process.exit(0);
+          }
+        };
+        process.stdout.write(`${JSON.stringify(output)}\n`, () => {
+          // D3: flush stdout FIRST, then ack emitted message_ids (100ms best-effort).
+          if (pendingPeerAck) {
+            void ackPeerDelivery(pendingPeerAck, 100).finally(finishExit);
+          } else {
+            finishExit();
           }
         });
       } catch (error) {
@@ -1426,8 +1481,20 @@ async function main(): Promise<void> {
     }
 
     case "status":
-      printStatus();
+      await printStatus();
       break;
+
+    case "peers": {
+      const code = await runPeersCli(process.argv.slice(3), {
+        cwd: process.cwd(),
+        env: process.env,
+        stdin: process.stdin,
+        stdout: process.stdout,
+        out: (line) => console.log(line),
+        err: (line) => console.error(line),
+      });
+      process.exit(code);
+    }
 
     case "on":
     case "off": {

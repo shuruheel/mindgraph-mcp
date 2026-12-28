@@ -523,7 +523,7 @@ describe("session block: what the read covers", () => {
     const prompt = await runClaudeHook(
       { session_id: "s1", cwd: root, hook_event_name: "UserPromptSubmit", prompt: "how does the deploy pipeline rollback work" },
       c,
-      { runtimeDir: first.runtimeDir, consent: consentOn(root, [pinned(root)]), budgetTokens: 600 },
+      { runtimeDir: first.runtimeDir, consent: consentOn(root, [pinned(root)]), budgetTokens: 600, promptRecall: true },
     );
     const text = (prompt.hookSpecificOutput as { additionalContext: string }).additionalContext;
     expect(text).toMatch(/recalled lines? left out: this context's 600-token memory budget is spent\./);
@@ -541,7 +541,7 @@ describe("session block: what the read covers", () => {
       const out = await runClaudeHook(
         { session_id: "s1", cwd: root, hook_event_name: "UserPromptSubmit", prompt: "and the deploy pipeline rollback order" },
         c,
-        { runtimeDir: first.runtimeDir, consent: consentOn(root, [pinned(root)]), budgetTokens: 600 },
+        { runtimeDir: first.runtimeDir, consent: consentOn(root, [pinned(root)]), budgetTokens: 600, promptRecall: true },
       );
       const used = fs
         .readdirSync(first.runtimeDir)

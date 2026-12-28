@@ -340,9 +340,9 @@ describe("Codex hook installer", () => {
 
     const first = installCodexHooks("project", root);
     const second = installCodexHooks("project", root);
-    expect(first.added).toBe(5);
+    expect(first.added).toBe(6);
     expect(second).toEqual(
-      expect.objectContaining({ added: 0, updated: 5 }),
+      expect.objectContaining({ added: 0, updated: 6 }),
     );
 
     const file = path.join(hooksDir, "hooks.json");
@@ -372,7 +372,7 @@ describe("Codex hook installer", () => {
       .flat()
       .flatMap((entry) => entry.hooks)
       .filter((hook) => hook.command.includes("--owner mindgraph"));
-    expect(owned).toHaveLength(5);
+    expect(owned).toHaveLength(6);
     expect(owned.every((hook) => hook.command.includes("--harness codex"))).toBe(
       true,
     );
@@ -386,7 +386,7 @@ describe("Codex hook installer", () => {
     expect(settings.hooks.SessionEnd[0].hooks[0].timeout).toBe(3);
 
     const removed = uninstallCodexHooks("project", root);
-    expect(removed.removed).toBe(5);
+    expect(removed.removed).toBe(6);
     const after = JSON.parse(fs.readFileSync(file, "utf8"));
     expect(after.hooks.Stop[0].hooks[0].command).toBe("echo foreign");
   });

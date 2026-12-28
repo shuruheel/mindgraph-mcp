@@ -75,6 +75,148 @@ import {
   type IndexItem,
   type IndexState,
 } from "./session-block.js";
+import {
+  queryPeerBrokerIfRunning,
+  resolveHookHarnessPid,
+  resolveLocalTenantNamespace,
+} from "./peer-client.js";
+import {
+  formatPeerHumanNotice,
+  formatPeerMessagesContext,
+  type PeerMessageEnvelope,
+} from "./peer-format.js";
+
+export interface PeerDeliveryAck {
+  tenantNs: string;
+  sessionId: string;
+  deliveryId: string | null;
+  messageIds: string[];
+  socketPath?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface PreDrainedPeers {
+  messages: PeerMessageEnvelope[];
+  context: string;
+  notice?: string;
+  ack?: PeerDeliveryAck;
+}
+
+const CODEX_COMBINED_CONTEXT_LIMIT = 3_000;
+const CODEX_PEER_SUB_BUDGET = 2_000;
+const HOOK_PEER_TIMEOUT_MS = 150;
+const HOOK_PEER_ACK_TIMEOUT_MS = 100;
+
+export async function ackPeerDelivery(
+  ack: PeerDeliveryAck | undefined,
+  timeoutMs = HOOK_PEER_ACK_TIMEOUT_MS,
+): Promise<void> {
+  if (!ack || ack.messageIds.length === 0) return;
+  await queryPeerBrokerIfRunning(
+    {
+      id: "hook-peer-ack",
+      method: "ack_peer_message",
+      params: {
+        tenant_ns: ack.tenantNs,
+        harness_session_id: ack.sessionId,
+        delivery_id: ack.deliveryId,
+        message_ids: ack.messageIds,
+      },
+    },
+    { env: ack.env, socketPath: ack.socketPath, timeoutMs },
+  );
+}
+
+function peerCheckoutMeta(input: HookInput, decision: OnDecision): {
+  checkoutRoot: string;
+  repo: string;
+  branch: string;
+} {
+  const checkoutRoot = decision.repo?.root ?? decision.root;
+  const repo = path.basename(checkoutRoot);
+  const branch = gitSnapshot(input.cwd || checkoutRoot).branch ?? "";
+  return { checkoutRoot, repo, branch };
+}
+
+/**
+ * Local-only `UserPromptSubmit` peer drain + human-turn hop reset.
+ * Connects ONLY when `shell.sock` already exists (`<= 150 ms`, never spawns,
+ * makes zero Cloud calls). Exported so `cli.ts` can run it for Codex BEFORE
+ * `!hasCodexRecallPin(decision)` skips Cloud recall.
+ */
+export async function drainLocalPeerPrompt(
+  input: HookInput,
+  decision: OnDecision,
+  options: {
+    harness: HookHarness;
+    peerSocketPath?: string;
+    peerTenantNs?: string;
+    peerEnv?: NodeJS.ProcessEnv;
+  },
+): Promise<PreDrainedPeers | undefined> {
+  if (!input.session_id || input.agent_id) return undefined;
+  const env = options.peerEnv ?? process.env;
+  const tenantNs = options.peerTenantNs ?? resolveLocalTenantNamespace(env);
+  const { checkoutRoot, repo, branch } = peerCheckoutMeta(input, decision);
+  const pid = resolveHookHarnessPid(options.harness, env);
+  const codex = options.harness === "codex";
+
+  const hb = await queryPeerBrokerIfRunning(
+    {
+      id: "hook-peer-hb-prompt",
+      method: "heartbeat_peer",
+      params: {
+        tenant_ns: tenantNs,
+        harness_session_id: input.session_id,
+        harness: options.harness,
+        repo,
+        branch,
+        checkout_root: checkoutRoot,
+        ...(pid ? { pid } : {}),
+        run_state: "active",
+        reset_human_turn: true,
+      },
+    },
+    { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+  );
+  if (!hb) return undefined;
+
+  const lease = await queryPeerBrokerIfRunning<{
+    delivery_id: string | null;
+    messages: PeerMessageEnvelope[];
+    remaining_count: number;
+    paused?: boolean;
+  }>(
+    {
+      id: "hook-peer-lease-prompt",
+      method: "lease_peer_inbox",
+      params: {
+        tenant_ns: tenantNs,
+        harness_session_id: input.session_id,
+        lease_ms: 10_000,
+        max_messages: 20,
+        ...(codex ? { max_chars: CODEX_PEER_SUB_BUDGET } : {}),
+      },
+    },
+    { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+  );
+  if (!lease?.ok || !lease.result || lease.result.paused || lease.result.messages.length === 0) {
+    return { messages: [], context: "" };
+  }
+
+  const messages = lease.result.messages;
+  const context = formatPeerMessagesContext(messages);
+  const notice = !codex ? formatPeerHumanNotice(messages[0]) : undefined;
+  const ack: PeerDeliveryAck = {
+    tenantNs,
+    sessionId: input.session_id,
+    deliveryId: lease.result.delivery_id,
+    messageIds: messages.map((m) => m.message_id),
+    socketPath: options.peerSocketPath,
+    env,
+  };
+  return { messages, context, notice, ack };
+}
 
 export interface HookInput {
   session_id: string;
@@ -84,6 +226,7 @@ export interface HookInput {
   model?: string;
   turn_id?: string;
   tool_name?: string;
+  tool_use_id?: string;
   tool_input?: Record<string, unknown>;
   tool_response?: unknown;
   stop_hook_active?: boolean;
@@ -237,6 +380,17 @@ export interface HookRuntimeOptions {
   /** One line for the developer at session start (`systemMessage`). Off
    * unless set, or MINDGRAPH_HOOK_SESSION_NOTICE=on. */
   sessionNotice?: boolean;
+  /** Optional local peer broker socket path override (tests). */
+  peerSocketPath?: string;
+  /** Optional local peer namespace override (tests / cli.ts). */
+  peerTenantNs?: string;
+  /** Optional env override for local peer broker queries (tests). */
+  peerEnv?: NodeJS.ProcessEnv;
+  /** Pre-drained peer messages from `cli.ts` so `UserPromptSubmit` does not drain twice. */
+  preDrainedPeers?: PreDrainedPeers;
+  /** When true, defer `ack_peer_message` to `onPeerAck` so `cli.ts` flushes stdout first. */
+  deferPeerAck?: boolean;
+  onPeerAck?: (ack: PeerDeliveryAck) => void;
 }
 
 interface CoreHookRuntimeOptions extends HookRuntimeOptions {
@@ -907,6 +1061,30 @@ async function sessionStart(
   const agentId = resolveAgentId(options);
   const harnessLabel = options.harness === "claude-code" ? "Claude Code" : "Codex";
   const nowSeconds = (options.now || (() => Date.now() / 1000))();
+  // Register with the local peer broker if shell.sock already exists (never spawns, <=150ms fail-open).
+  if (input.session_id && !input.agent_id) {
+    const peerEnv = options.peerEnv ?? process.env;
+    const tenantNs = options.peerTenantNs ?? resolveLocalTenantNamespace(peerEnv);
+    const { checkoutRoot, repo, branch } = peerCheckoutMeta(input, options.decision);
+    const pid = resolveHookHarnessPid(options.harness, peerEnv);
+    void queryPeerBrokerIfRunning(
+      {
+        id: "hook-peer-reg",
+        method: "register_peer",
+        params: {
+          tenant_ns: tenantNs,
+          harness_session_id: input.session_id,
+          harness: options.harness,
+          repo,
+          branch,
+          checkout_root: checkoutRoot,
+          ...(pid ? { pid } : {}),
+          run_state: "active",
+        },
+      },
+      { env: peerEnv, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+    ).catch(() => {});
+  }
   // The one bounded memory read runs beside the session and work requests.
   const indexRead = readIndex(input, client, options);
   const opened = object(
@@ -1358,23 +1536,25 @@ async function preTool(
   ) {
     updatedInput.expected_version = ledger.taskVersion;
   }
-  if (options.harness === "claude-code") {
-    // H1: Claude Code's auto mode refuses a call whose input a hook changed,
-    // so the fields travel beside the call instead of inside it. The server
-    // resolves them by tool name + the model's own arguments.
-    const fills = Object.fromEntries(
-      Object.entries(updatedInput).filter(
-        ([key, value]) => key === "invocation_context" || original[key] !== value,
-      ),
-    );
-    recordPendingCall(
-      input.tool_name || "",
-      original,
-      input.session_id,
-      fills,
-      { runtimeDir: options.runtimeDir, now: options.now },
-    );
-  }
+  // Record in call-ledger for BOTH Claude Code (H1 + tool_use_id correlation)
+  // and Codex (per-session verification for mindgraph_peers calls).
+  const fills = Object.fromEntries(
+    Object.entries(updatedInput).filter(
+      ([key, value]) => key === "invocation_context" || original[key] !== value,
+    ),
+  );
+  recordPendingCall(
+    input.tool_name || "",
+    original,
+    input.session_id,
+    fills,
+    {
+      runtimeDir: options.runtimeDir,
+      now: options.now,
+      projectDir: input.cwd || process.env.CLAUDE_PROJECT_DIR,
+      toolUseId: input.tool_use_id,
+    },
+  );
   return { kind: "rewrite", updatedInput };
 }
 
@@ -1653,7 +1833,79 @@ async function postTool(
       }
     }
   }
-  return actionText ? { kind: "context", context: actionText, event: "PostToolUse" } : NOOP;
+  // Refresh local peer broker active state if shell.sock already exists (never spawns).
+  // Claude Code PostToolUse may also lease unread peer messages.
+  let peerContext = "";
+  let peerNotice: string | undefined;
+  let peerAck: PeerDeliveryAck | undefined;
+  if (input.session_id && !input.agent_id) {
+    const peerEnv = options.peerEnv ?? process.env;
+    const tenantNs = options.peerTenantNs ?? resolveLocalTenantNamespace(peerEnv);
+    const { checkoutRoot, repo, branch } = peerCheckoutMeta(input, options.decision);
+    const pid = resolveHookHarnessPid(options.harness, peerEnv);
+    const hb = await queryPeerBrokerIfRunning(
+      {
+        id: "hook-peer-hb-post",
+        method: "heartbeat_peer",
+        params: {
+          tenant_ns: tenantNs,
+          harness_session_id: input.session_id,
+          harness: options.harness,
+          repo,
+          branch,
+          checkout_root: checkoutRoot,
+          ...(pid ? { pid } : {}),
+          run_state: "active",
+        },
+      },
+      { env: peerEnv, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+    );
+    if (hb && options.harness === "claude-code") {
+      const lease = await queryPeerBrokerIfRunning<{
+        delivery_id: string | null;
+        messages: PeerMessageEnvelope[];
+        paused?: boolean;
+      }>(
+        {
+          id: "hook-peer-lease-post",
+          method: "lease_peer_inbox",
+          params: {
+            tenant_ns: tenantNs,
+            harness_session_id: input.session_id,
+            lease_ms: 10_000,
+            max_messages: 10,
+          },
+        },
+        { env: peerEnv, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+      );
+      if (lease?.ok && lease.result && !lease.result.paused && lease.result.messages.length > 0) {
+        peerContext = formatPeerMessagesContext(lease.result.messages);
+        peerNotice = formatPeerHumanNotice(lease.result.messages[0]);
+        peerAck = {
+          tenantNs,
+          sessionId: input.session_id,
+          deliveryId: lease.result.delivery_id,
+          messageIds: lease.result.messages.map((m) => m.message_id),
+          socketPath: options.peerSocketPath,
+          env: peerEnv,
+        };
+      }
+    }
+  }
+  const combinedPost = [peerContext, actionText].filter(Boolean).join("\n\n");
+  if (combinedPost) {
+    if (peerAck) {
+      if (options.deferPeerAck) options.onPeerAck?.(peerAck);
+      else await ackPeerDelivery(peerAck);
+    }
+    return {
+      kind: "context",
+      context: combinedPost,
+      event: "PostToolUse",
+      ...(peerNotice ? { notice: peerNotice } : {}),
+    };
+  }
+  return NOOP;
 }
 
 /**
@@ -1720,12 +1972,51 @@ function payloadIsError(payload: Record<string, unknown> | undefined): boolean {
   return Boolean(payload && payload.error);
 }
 
-function stop(
+async function stop(
   input: HookInput,
-  options: CoreHookRuntimeOptions,
-): HookCoreOutput {
+  options: GatedHookRuntimeOptions,
+): Promise<HookCoreOutput> {
   if (input.stop_hook_active) return NOOP;
-  return withLedger(input.session_id, options, (ledger) => {
+  const peerEnv = options.peerEnv ?? process.env;
+  const tenantNs = options.peerTenantNs ?? resolveLocalTenantNamespace(peerEnv);
+
+  // Check unread reply_expected peer messages within hop limits before going idle.
+  let peerContext = "";
+  let peerAck: PeerDeliveryAck | undefined;
+  if (input.session_id && !input.agent_id) {
+    const lease = await queryPeerBrokerIfRunning<{
+      delivery_id: string | null;
+      messages: PeerMessageEnvelope[];
+      paused?: boolean;
+    }>(
+      {
+        id: "hook-peer-lease-stop",
+        method: "lease_peer_inbox",
+        params: {
+          tenant_ns: tenantNs,
+          harness_session_id: input.session_id,
+          lease_ms: 10_000,
+          max_messages: 10,
+          reply_expected_only: true,
+          for_stop_hook: true,
+        },
+      },
+      { env: peerEnv, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+    );
+    if (lease?.ok && lease.result && !lease.result.paused && lease.result.messages.length > 0) {
+      peerContext = formatPeerMessagesContext(lease.result.messages);
+      peerAck = {
+        tenantNs,
+        sessionId: input.session_id,
+        deliveryId: lease.result.delivery_id,
+        messageIds: lease.result.messages.map((m) => m.message_id),
+        socketPath: options.peerSocketPath,
+        env: peerEnv,
+      };
+    }
+  }
+
+  const checkpointReason = withLedger(input.session_id, options, (ledger) => {
     const changed =
       ledger.mutatingOperations >= 2 ||
       (ledger.baselineWorktree !== "unknown" &&
@@ -1737,15 +2028,38 @@ function stop(
       ledger.memoryWritten ||
       ledger.stopNudged
     ) {
-      return NOOP;
+      return undefined;
     }
     ledger.stopNudged = true;
-    return {
-      kind: "block",
-      reason:
-        "Substantial work is still uncheckpointed. Checkpoint the active iteration, capture one durable lesson/decision/risk, or explicitly state that nothing durable changed. If a local harness task should become authoritative outside this list, promote it once with a stable idempotency key; otherwise do not copy it.",
-    };
+    return "Substantial work is still uncheckpointed. Checkpoint the active iteration, capture one durable lesson/decision/risk, or explicitly state that nothing durable changed. If a local harness task should become authoritative outside this list, promote it once with a stable idempotency key; otherwise do not copy it.";
   });
+
+  // Merge unread reply_expected peer messages FIRST + checkpoint nudge into 1 Stop block.
+  const merged = [peerContext, checkpointReason].filter(Boolean).join("\n\n");
+  if (merged) {
+    if (peerAck) {
+      if (options.deferPeerAck) options.onPeerAck?.(peerAck);
+      else await ackPeerDelivery(peerAck);
+    }
+    return { kind: "block", reason: merged };
+  }
+
+  // No continuation block: mark peer idle in the local broker if running.
+  if (input.session_id && !input.agent_id) {
+    await queryPeerBrokerIfRunning(
+      {
+        id: "hook-peer-idle",
+        method: "heartbeat_peer",
+        params: {
+          tenant_ns: tenantNs,
+          harness_session_id: input.session_id,
+          run_state: "idle",
+        },
+      },
+      { env: peerEnv, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+    );
+  }
+  return NOOP;
 }
 
 async function sessionEnd(
@@ -1754,6 +2068,21 @@ async function sessionEnd(
   options: GatedHookRuntimeOptions,
 ): Promise<HookCoreOutput> {
   const harnessLabel = options.harness === "claude-code" ? "Claude Code" : "Codex";
+  if (input.session_id && !input.agent_id) {
+    const peerEnv = options.peerEnv ?? process.env;
+    const tenantNs = options.peerTenantNs ?? resolveLocalTenantNamespace(peerEnv);
+    await queryPeerBrokerIfRunning(
+      {
+        id: "hook-peer-unreg",
+        method: "unregister_peer",
+        params: {
+          tenant_ns: tenantNs,
+          harness_session_id: input.session_id,
+        },
+      },
+      { env: peerEnv, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+    );
+  }
   // The anchor table lives only as long as the session.
   try {
     fs.rmSync(anchorTablePath(input.session_id, options), { force: true });
@@ -1835,36 +2164,77 @@ async function promptRecall(
   options: GatedHookRuntimeOptions,
 ): Promise<HookCoreOutput> {
   const codex = options.harness === "codex";
+  // Always drain local peer inbox + reset human-turn hop counters first (when shell.sock exists),
+  // even when Cloud prompt recall is off. Never spawns shell-daemon.
+  const drained =
+    options.preDrainedPeers ??
+    (await drainLocalPeerPrompt(input, options.decision, {
+      harness: options.harness,
+      peerSocketPath: options.peerSocketPath,
+      peerTenantNs: options.peerTenantNs,
+      peerEnv: options.peerEnv,
+    }));
+  const peerContext = drained?.context ?? "";
+  const peerNotice = drained?.notice;
+  const peerAck = drained?.ack;
+
+  const emitCombined = async (recallBlock?: string): Promise<HookCoreOutput> => {
+    const combined = [peerContext, recallBlock].filter(Boolean).join("\n\n");
+    if (!combined) return NOOP;
+    if (peerAck) {
+      if (options.deferPeerAck) options.onPeerAck?.(peerAck);
+      else await ackPeerDelivery(peerAck);
+    }
+    return {
+      kind: "context",
+      context: combined,
+      event: "UserPromptSubmit",
+      ...(peerNotice ? { notice: peerNotice } : {}),
+    };
+  };
+
+  // Both Claude Code and Codex require explicit `promptRecall === true` opt-in
+  // before making any Cloud recall request (default off).
   if (
     process.env.MINDGRAPH_HOOK_PROMPT_RECALL === "off" ||
-    (codex ? options.promptRecall !== true : options.promptRecall === false)
-  ) return NOOP;
+    options.promptRecall !== true
+  ) {
+    return emitCombined();
+  }
   const { decision } = options;
   const space = decision.space_uid ?? "";
-  if (codex && (!input.session_id || input.agent_id || !hasCodexRecallPin(decision))) return NOOP;
+  if (codex && (!input.session_id || input.agent_id || !hasCodexRecallPin(decision))) {
+    return emitCombined();
+  }
+  const codexRecallMaxChars = codex
+    ? Math.max(0, CODEX_COMBINED_CONTEXT_LIMIT - (peerContext ? peerContext.length + 2 : 0))
+    : undefined;
+  if (codex && codexRecallMaxChars !== undefined && codexRecallMaxChars <= 240) {
+    return emitCombined();
+  }
   const query = codex ? codexQuery(input.prompt) : promptRecallQuery(input.prompt);
-  if (!query) return NOOP;
+  if (!query) return emitCombined();
   try {
     if (codex) {
       const ledger = readLedger(input.session_id, options);
       const entry = ledger.budgets?.[`main#${ledger.contextEpoch ?? 0}`];
       const available = entry ? entry.limit - entry.used : options.budgetTokens ?? DEFAULT_BUDGET_TOKENS;
       // The untrusted-history header and budget notice alone need 240 characters.
-      if (available * CHARS_PER_TOKEN <= 240) return NOOP;
+      if (available * CHARS_PER_TOKEN <= 240) return emitCombined();
     }
     const request = codex
       ? codexRead(client, space, query)
       : client.retrieveContext?.(promptRecallRequest(query));
-    if (!request) return NOOP;
+    if (!request) return emitCombined();
     const response = await withDeadline(request, options.promptRecallTimeoutMs ?? 4_000);
     const shown: Array<[string, string]> = [];
     const root = codex && decision.reason === "consented_worktree"
       ? worktreeTop(decision.directory)
       : decision.repo?.root ?? decision.root;
     const recalled = codex
-      ? renderCodexRecall(response, query, space, shown, root)
+      ? renderCodexRecall(response, query, space, shown, root, codexRecallMaxChars)
       : renderPromptRecall(response, query, shown);
-    if (!recalled) return NOOP;
+    if (!recalled) return emitCombined();
     const hash = crypto.createHash("sha256").update(recalled).digest("hex");
     // Recall spends the same per-context budget as the session block: lines
     // that do not fit are cut, and the block says so.
@@ -1875,11 +2245,13 @@ async function promptRecall(
       const limit = options.budgetTokens ?? DEFAULT_BUDGET_TOKENS;
       const entry = ((ledger.budgets ??= {})[`${input.agent_id || "main"}#${ledger.contextEpoch ?? 0}`] ??= { limit, used: 0 });
       const room = Math.max(0, entry.limit - entry.used) * CHARS_PER_TOKEN;
+      const effectiveRoom =
+        codex && codexRecallMaxChars !== undefined ? Math.min(room, codexRecallMaxChars) : room;
       const lines = recalled.split("\n");
       const kept = [lines[0]];
       let cut = 0;
       for (const line of lines.slice(1)) {
-        if (cut || [...kept, line].join("\n").length + 120 > room) cut++;
+        if (cut || [...kept, line].join("\n").length + 120 > effectiveRoom) cut++;
         else kept.push(line);
       }
       // When no recalled line fits, the omission is stated once per context;
@@ -1901,11 +2273,11 @@ async function promptRecall(
       entry.used += Math.ceil(text.length / CHARS_PER_TOKEN);
       return text;
     });
-    return block ? { kind: "context", context: block, event: "UserPromptSubmit" } : NOOP;
+    return emitCombined(block);
   } catch (error) {
     recordFailOpen(input.session_id, "UserPromptSubmit",
       codex ? "scoped prompt recall unavailable" : `prompt recall: ${(error as Error)?.message}`, options);
-    return NOOP;
+    return emitCombined();
   }
 }
 
