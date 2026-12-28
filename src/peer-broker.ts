@@ -37,6 +37,8 @@ import {
 const PEERS_STATE_FILENAME = "peers-state.json";
 export const PEER_BROKER_LOCK_FILENAME = "peer-broker.lock";
 export const PEER_BROKER_LOCK_STALE_MS = 5_000;
+export const CHANNEL_WAKEUP_WINDOW_MS = 5_000;
+const CHANNEL_RECYCLE_GRACE_MS = 2_000;
 
 export function peerBrokerLockPath(sockPath: string): string {
   return path.join(path.dirname(sockPath), PEER_BROKER_LOCK_FILENAME);
@@ -159,6 +161,10 @@ interface InternalPeer {
   autonomousSends: number;
   stopContinuationsThisTurn: number;
   livePushAttached: boolean;
+  /** Short grace window keeping `live_push` steady while a channel subscriber pushes + re-subscribes. */
+  livePushGraceUntilMs?: number;
+  /** Timestamp of the last `notifications/claude/channel` push lease (5s UserPromptSubmit hop-reset guard). */
+  lastChannelPushMs?: number;
   /** Rolling FIFO dedup of recently acknowledged message IDs (cap 128). */
   seenMessageIds: string[];
   seenMessageIdSet: Set<string>;
@@ -225,6 +231,7 @@ interface InboxSubscriber {
   tenantNs: string;
   sessionId: string;
   threadId?: string;
+  mode: "wait" | "channel";
   resolve: (result: SubscribeResult) => void;
   timer: NodeJS.Timeout;
   cleanupAbort?: () => void;
@@ -366,6 +373,15 @@ export class PeerBroker {
     };
   }
 
+  private hasActiveChannelSubscriber(tenantNs: string, sessionId: string): boolean {
+    for (const sub of this.subscribers) {
+      if (sub.tenantNs === tenantNs && sub.sessionId === sessionId && sub.mode === "channel") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private hasActiveSubscriber(tenantNs: string, sessionId: string): boolean {
     for (const sub of this.subscribers) {
       if (sub.tenantNs === tenantNs && sub.sessionId === sessionId) return true;
@@ -374,7 +390,13 @@ export class PeerBroker {
   }
 
   private computeDeliveryMode(peer: InternalPeer, t: number): PeerDeliveryMode {
-    if (peer.livePushAttached) return "live_push";
+    if (
+      peer.livePushAttached ||
+      this.hasActiveChannelSubscriber(peer.tenantNs, peer.harnessSessionId) ||
+      (peer.livePushGraceUntilMs !== undefined && t < peer.livePushGraceUntilMs)
+    ) {
+      return "live_push";
+    }
     if (this.hasActiveSubscriber(peer.tenantNs, peer.harnessSessionId)) return "listening";
     if (peer.runState === "active" && t - peer.lastHookActivityMs < ACTIVE_TURN_DECAY_MS) {
       return "turn_boundary";
@@ -469,6 +491,10 @@ export class PeerBroker {
       this.subscribers.delete(sub);
       clearTimeout(sub.timer);
       sub.cleanupAbort?.();
+      if (sub.mode === "channel") {
+        const peer = this.peers.get(peerMapKey(sub.tenantNs, sub.sessionId));
+        if (peer) peer.livePushGraceUntilMs = undefined;
+      }
       touchedNamespaces.add(sub.tenantNs);
       sub.resolve({
         timed_out: false,
@@ -720,7 +746,9 @@ export class PeerBroker {
       peer.checkoutRoot = canonicalPath(params.checkout_root.trim());
     }
 
-    if (params.reset_human_turn === true) {
+    const recentChannelPush =
+      peer.lastChannelPushMs !== undefined && t - peer.lastChannelPushMs <= CHANNEL_WAKEUP_WINDOW_MS;
+    if (params.reset_human_turn === true && !recentChannelPush) {
       peer.autonomousSends = 0;
       peer.stopContinuationsThisTurn = 0;
       // Reset all pair counters involving this session in this namespace.
@@ -751,6 +779,7 @@ export class PeerBroker {
       peer_id: peer.peerId,
       delivery_mode: nextMode,
       run_state: peer.runState,
+      channel_wakeup: recentChannelPush,
     };
   }
 
@@ -1765,7 +1794,16 @@ export class PeerBroker {
       this.subscribers.delete(sub);
       clearTimeout(sub.timer);
       sub.cleanupAbort?.();
-      this.emitPeersChanged(tenantNs);
+      if (sub.mode === "channel") {
+        const peer = this.peers.get(peerMapKey(tenantNs, sessionId));
+        if (peer) {
+          const nowMs = this.now();
+          peer.livePushGraceUntilMs = nowMs + CHANNEL_RECYCLE_GRACE_MS;
+          peer.lastChannelPushMs = nowMs;
+        }
+      } else {
+        this.emitPeersChanged(tenantNs);
+      }
       const leased = this.leasePeerInbox({
         tenant_ns: tenantNs,
         harness_session_id: sessionId,
@@ -1997,6 +2035,8 @@ export class PeerBroker {
       throw new PeerBrokerError("invalid_id", "Invalid thread_id.");
     }
 
+    const mode: "wait" | "channel" = params.mode === "channel" ? "channel" : "wait";
+
     // Check if an eligible unread message is already waiting.
     const immediate = this.leasePeerInbox({
       tenant_ns: tenantNs,
@@ -2005,6 +2045,15 @@ export class PeerBroker {
     });
     const immediateMessages = immediate.messages as PeerMessageEnvelope[];
     if (immediateMessages.length > 0) {
+      if (mode === "channel") {
+        const peer = this.peers.get(peerMapKey(tenantNs, sessionId));
+        if (peer) {
+          const prevMode = this.computeDeliveryMode(peer, t);
+          peer.livePushGraceUntilMs = t + CHANNEL_RECYCLE_GRACE_MS;
+          peer.lastChannelPushMs = t;
+          if (prevMode !== "live_push") this.emitPeersChanged(tenantNs);
+        }
+      }
       return {
         timed_out: false,
         delivery_id: (immediate.delivery_id as string | null) ?? null,
@@ -2036,11 +2085,17 @@ export class PeerBroker {
         tenantNs,
         sessionId,
         threadId,
+        mode,
         resolve,
         timer: setTimeout(() => {
           this.subscribers.delete(sub);
           sub.cleanupAbort?.();
-          this.emitPeersChanged(tenantNs);
+          if (mode === "channel") {
+            const peer = this.peers.get(peerMapKey(tenantNs, sessionId));
+            if (peer) peer.livePushGraceUntilMs = this.now() + CHANNEL_RECYCLE_GRACE_MS;
+          } else {
+            this.emitPeersChanged(tenantNs);
+          }
           resolve({
             timed_out: true,
             delivery_id: null,
@@ -2054,6 +2109,10 @@ export class PeerBroker {
         const onAbort = () => {
           this.subscribers.delete(sub);
           clearTimeout(sub.timer);
+          if (mode === "channel") {
+            const peer = this.peers.get(peerMapKey(tenantNs, sessionId));
+            if (peer) peer.livePushGraceUntilMs = undefined;
+          }
           this.emitPeersChanged(tenantNs);
           resolve({
             timed_out: false,

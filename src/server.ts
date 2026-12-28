@@ -36,6 +36,7 @@ import { RESOURCES, RESOURCE_TEMPLATES, readGovernedResource } from "./resources
 import { SKILL_TOOL, describeCaptureForSuggestions, handleSkillTool, skillsAvailable } from "./skill-tool.js";
 import { handleTool, localCodingToolRefusal, repositoryScopedAction, toolsForProfile } from "./tools.js";
 import { handlePeersTool, type PeerToolRuntime, type ResolvedPeerCaller } from "./peers-tool.js";
+import { attachClaudeChannelLifecycle, type ClaudeChannelConfig } from "./claude-channel.js";
 import type { ToolRuntime } from "./job-wait.js";
 import { withCallSignal } from "./call-signal.js";
 import { isLongOperation } from "./long-operations.js";
@@ -71,6 +72,8 @@ export interface ServerWiring {
       meta: { toolUseId?: string; hookFields?: Record<string, unknown> },
     ) => ResolvedPeerCaller;
   };
+  /** Opt-in Claude Code live channel push wiring (stdio coding profile + MINDGRAPH_CLAUDE_CHANNEL=1 only). */
+  claudeChannel?: ClaudeChannelConfig;
   serverVersion: string;
   instructions: string;
   /** "coding" lists and runs mindgraph_code / mindgraph_sync (stdio only:
@@ -115,13 +118,23 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
       (wiring.profile === "coding"
         ? (): ConsentCheck => ({ allowed: false, payload: noConsentDecision() })
         : undefined));
+  const claudeChannelActive =
+    !hosted && wiring.profile === "coding" && Boolean(wiring.claudeChannel);
   const server = new Server(
     { name: "mindgraph", version: wiring.serverVersion },
     {
-      capabilities: { tools: {}, resources: {}, prompts: {} },
+      capabilities: {
+        tools: {},
+        resources: {},
+        prompts: {},
+        ...(claudeChannelActive ? { experimental: { "claude/channel": {} } } : {}),
+      },
       instructions: wiring.instructions,
     },
   );
+  if (claudeChannelActive && wiring.claudeChannel) {
+    attachClaudeChannelLifecycle(server, wiring.claudeChannel);
+  }
 
   server.setRequestHandler('tools/list', async () => {
     // Where MindGraph is off, or has no usable sign-in, only the static list:

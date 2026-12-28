@@ -139,6 +139,16 @@ function peerCheckoutMeta(input: HookInput, decision: OnDecision): {
 }
 
 /**
+ * Detect a `UserPromptSubmit` triggered by an inbound `notifications/claude/channel`
+ * wake-up rather than a human prompt (`<channel ...>` or `<peer_message ...>`).
+ * Channel wake-ups must NEVER reset autonomous hop counters.
+ */
+export function isChannelWakeupPrompt(prompt: unknown): boolean {
+  if (typeof prompt !== "string" || !prompt) return false;
+  return /<channel[\s>]/i.test(prompt) || /<peer_message[\s>]/i.test(prompt);
+}
+
+/**
  * Local-only `UserPromptSubmit` peer drain + human-turn hop reset.
  * Connects ONLY when `shell.sock` already exists (`<= 150 ms`, never spawns,
  * makes zero Cloud calls). Exported so `cli.ts` can run it for Codex BEFORE
@@ -160,8 +170,9 @@ export async function drainLocalPeerPrompt(
   const { checkoutRoot, repo, branch } = peerCheckoutMeta(input, decision);
   const pid = resolveHookHarnessPid(options.harness, env);
   const codex = options.harness === "codex";
+  const channelWakeup = !codex && isChannelWakeupPrompt(input.prompt);
 
-  const hb = await queryPeerBrokerIfRunning(
+  const hb = await queryPeerBrokerIfRunning<{ channel_wakeup?: boolean }>(
     {
       id: "hook-peer-hb-prompt",
       method: "heartbeat_peer",
@@ -174,12 +185,18 @@ export async function drainLocalPeerPrompt(
         checkout_root: checkoutRoot,
         ...(pid ? { pid } : {}),
         run_state: "active",
-        reset_human_turn: true,
+        reset_human_turn: !channelWakeup,
       },
     },
     { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
   );
   if (!hb) return undefined;
+
+  // On a channel-triggered UserPromptSubmit wake-up, the channel subscription
+  // already leased/pushed/acked the triggering message; do not double-inject.
+  if (channelWakeup || (hb.ok && hb.result?.channel_wakeup === true)) {
+    return { messages: [], context: "" };
+  }
 
   const lease = await queryPeerBrokerIfRunning<{
     delivery_id: string | null;

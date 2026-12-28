@@ -11,6 +11,7 @@ import {
   resolvePendingCallByToolUseId,
 } from "./call-ledger.js";
 import { resolveServerHarnessPid } from "./peer-client.js";
+import { ClaudeLegacyShimTransport, claudeChannelEnabled } from "./claude-channel.js";
 import type { ResolvedPeerCaller } from "./peers-tool.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import type { MindGraph } from "mindgraph";
@@ -326,6 +327,12 @@ const MEMORY_RUNTIME_CONFIG = {
 // to the era the client opens with (2026-07-28 envelope, or the 2025
 // `initialize` handshake), and may build a discarded probe instance first.
 const HARNESS_PID = resolveServerHarnessPid(HARNESS, process.env);
+const CLAUDE_CHANNEL_ON = claudeChannelEnabled({
+  profile: PROFILE,
+  hosted: false,
+  harness: HARNESS,
+  env: process.env,
+});
 
 function resolvePeerCallerForStdio(
   originalArgs: Record<string, unknown>,
@@ -455,6 +462,21 @@ const buildServer = () => buildMindGraphServer({
     harnessPidAuthoritative: HARNESS_PID.authoritative,
     resolveCaller: resolvePeerCallerForStdio,
   },
+  ...(CLAUDE_CHANNEL_ON
+    ? {
+        claudeChannel: {
+          env: process.env,
+          cwd: process.cwd(),
+          harnessPid: HARNESS_PID.pid,
+          harnessPidAuthoritative: HARNESS_PID.authoritative,
+          baseUrl: process.env.MINDGRAPH_BASE_URL || undefined,
+          orgId: ORG_ID,
+          apiKey: API_KEY || undefined,
+          desktopAuth: DESKTOP_AUTH,
+          checkConsent: sessionDecisionAsync,
+        },
+      }
+    : {}),
   ...(consentGate ? { consent: consentGate } : {}),
   ...(DESKTOP_SESSION ? { signInCheck: DESKTOP_SESSION.check } : {}),
 });
@@ -522,6 +544,7 @@ async function main() {
     }
   }
   serveStdio(buildServer, {
+    ...(CLAUDE_CHANNEL_ON ? { transport: new ClaudeLegacyShimTransport() } : {}),
     onerror: (error) => console.error("MindGraph MCP transport error:", error.message),
   });
   // Personal skill sync: one detached pass shortly after the server starts
