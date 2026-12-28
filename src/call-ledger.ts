@@ -254,6 +254,82 @@ export function consumePendingCallForSession(
   };
 }
 
+export type UniquePendingCallResult =
+  | { status: "unique"; call: ResolvedToolUseCall }
+  | { status: "ambiguous" }
+  | { status: "none" };
+
+/**
+ * Consume a pending call record when it uniquely identifies one session in
+ * `projectDir` (used for Antigravity `PreToolUse` correlation where MCP
+ * `tools/call` carries no `_meta` tool-use ID). Fails closed when >1 session
+ * has a matching pending record.
+ */
+export function consumeUniquePendingCall(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  options: CallLedgerOptions = {},
+): UniquePendingCallResult {
+  const now = (options.now ?? Date.now)();
+  const dir = callsDir(options);
+  const prefix = `${callKey(toolName, toolInput)}.`;
+  let names: string[];
+  try {
+    names = fs
+      .readdirSync(dir)
+      .filter((name) => name.startsWith(prefix) && name.endsWith(".json"));
+  } catch {
+    return { status: "none" };
+  }
+  const matches: Array<{ file: string; record: PendingCall }> = [];
+  for (const name of names) {
+    const file = path.join(dir, name);
+    try {
+      const record = JSON.parse(fs.readFileSync(file, "utf8")) as PendingCall;
+      if (
+        typeof record.createdAt === "number" &&
+        now - record.createdAt <= TTL_MS &&
+        typeof record.harnessSessionId === "string" &&
+        record.harnessSessionId &&
+        record.fills &&
+        typeof record.fills === "object"
+      ) {
+        matches.push({ file, record });
+      }
+    } catch {
+      // Unreadable or mid-rename.
+    }
+  }
+  const projectDir = options.projectDir;
+  const filtered = projectDir
+    ? matches.filter(
+        ({ record }) =>
+          typeof record.projectDir === "string" &&
+          record.projectDir !== "" &&
+          sameDirectory(record.projectDir, projectDir),
+      )
+    : matches;
+  if (filtered.length === 0) return { status: "none" };
+  if (filtered.length > 1) return { status: "ambiguous" };
+
+  const winner = filtered[0];
+  if (options.consume !== false) {
+    try {
+      fs.unlinkSync(winner.file);
+    } catch {
+      return { status: "none" };
+    }
+  }
+  return {
+    status: "unique",
+    call: {
+      harnessSessionId: winner.record.harnessSessionId,
+      projectDir: winner.record.projectDir,
+      fills: winner.record.fills,
+    },
+  };
+}
+
 /** Server side: the fields the hook recorded for this exact call, or
  * undefined when there is none or the match is ambiguous. The record is left
  * in place (parallel identical calls in one session share it) and expires. */

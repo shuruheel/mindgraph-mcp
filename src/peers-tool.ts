@@ -95,7 +95,7 @@ export const PEERS_TOOL: Tool = {
 };
 
 export type ResolvedPeerCaller =
-  | { status: "resolved"; harnessSessionId: string; harness?: string; projectDir?: string; source: "tool_use_id" | "codex_hook" | "pid" }
+  | { status: "resolved"; harnessSessionId: string; harness?: string; projectDir?: string; source: "tool_use_id" | "codex_hook" | "agy_hook" | "pid" }
   | { status: "ambiguous"; reason: string }
   | { status: "unresolved" };
 
@@ -236,9 +236,9 @@ async function resolveAuthoritativeSessionId(
   }
 
   if (caller.status === "resolved") {
-    // D3.1: If both toolUseId (or hook) AND 1:1 harness_pid exist and disagree, fail closed.
+    // D3.1 / D3.3: If both hook correlation AND 1:1 harness_pid exist and disagree, fail closed.
     if (
-      caller.source === "tool_use_id" &&
+      (caller.source === "tool_use_id" || caller.source === "agy_hook") &&
       pidMatch.status === "unique" &&
       pidMatch.sessionId !== caller.harnessSessionId
     ) {
@@ -246,7 +246,7 @@ async function resolveAuthoritativeSessionId(
         ok: false,
         code: "ambiguous_session",
         message:
-          "Caller session from claudecode/toolUseId disagrees with the 1:1 harness_pid session; refusing ambiguous call.",
+          "Caller session from hook correlation disagrees with the 1:1 harness_pid session; refusing ambiguous call.",
       };
     }
     return { ok: true, sessionId: caller.harnessSessionId };

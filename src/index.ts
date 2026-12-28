@@ -6,6 +6,7 @@ import { sessionConsent } from "./session-consent.js";
 import fs from "node:fs";
 import {
   consumePendingCallForSession,
+  consumeUniquePendingCall,
   resolvePendingCall,
   resolvePendingCallByToolUseId,
 } from "./call-ledger.js";
@@ -32,6 +33,7 @@ import {
   gateFloorWarning,
   installedRunnerSource,
   refreshHookRunner,
+  refreshOwnedAgyHooks,
   refreshOwnedClaudeHooks,
   refreshOwnedCodexHooks,
   runnerPredatesGate,
@@ -227,6 +229,7 @@ if (RUNNER_REFRESH?.refreshed && REFRESH_SCOPES) {
       return [
         ...refreshOwnedClaudeHooks(undefined, undefined, REFRESH_SCOPES),
         ...refreshOwnedCodexHooks(undefined, undefined, REFRESH_SCOPES),
+        ...refreshOwnedAgyHooks(undefined, undefined, REFRESH_SCOPES),
       ];
     } catch {
       return [] as string[];
@@ -378,6 +381,34 @@ function resolvePeerCallerForStdio(
           source: "codex_hook",
         };
       }
+    }
+  }
+
+  // 3. Antigravity consumed PreToolUse call-ledger correlation (matching
+  // `call_mcp_tool` or direct `mindgraph_peers` recorded with conversationId + input.cwd).
+  if (HARNESS === "antigravity") {
+    const stripped = Object.fromEntries(
+      Object.entries(originalArgs).filter(([k]) => k !== "invocation_context"),
+    );
+    const matched = consumeUniquePendingCall("mindgraph_peers", stripped, {
+      projectDir: process.cwd(),
+      consume: true,
+    });
+    if (matched.status === "unique") {
+      return {
+        status: "resolved",
+        harnessSessionId: matched.call.harnessSessionId,
+        harness: "antigravity",
+        projectDir: matched.call.projectDir,
+        source: "agy_hook",
+      };
+    }
+    if (matched.status === "ambiguous") {
+      return {
+        status: "ambiguous",
+        reason:
+          "Multiple Antigravity sessions have pending identical mindgraph_peers calls in this checkout.",
+      };
     }
   }
 

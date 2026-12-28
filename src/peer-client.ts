@@ -392,7 +392,7 @@ export function resolveServerHarnessPid(
     return { authoritative: false };
   }
 
-  if (harness === "codex") {
+  if (harness === "codex" || harness === "antigravity") {
     const ppid = process.ppid;
     if (Number.isInteger(ppid) && ppid > 1) {
       const cmdline = readProcCmdline(ppid) ?? "";
@@ -401,8 +401,9 @@ export function resolveServerHarnessPid(
         if (isSharedMultiSessionHostCmdline(lower)) {
           return { pid: ppid, authoritative: false };
         }
-        // Positively identified as codex CLI (not app-server).
-        if (/\bcodex\b/.test(lower)) {
+        // Positively identified as 1:1 CLI process (never app-server or IDE language_server).
+        const re = harness === "codex" ? /\bcodex\b/ : /\bagy\b/;
+        if (re.test(lower)) {
           return { pid: ppid, authoritative: true };
         }
       }
@@ -426,7 +427,12 @@ export function resolveHookHarnessPid(
     const envPid = Number(env.CLAUDE_PID);
     if (Number.isInteger(envPid) && envPid > 1) return envPid;
   }
-  const needle = harness === "codex" ? /\bcodex\b/i : /\bclaude\b/i;
+  const needle =
+    harness === "codex"
+      ? /\bcodex\b/i
+      : harness === "antigravity"
+        ? /\bagy\b/i
+        : /\bclaude\b/i;
   let cur = process.ppid;
   for (let depth = 0; depth < 6 && cur && cur > 1; depth += 1) {
     const cmdline = readProcCmdline(cur);

@@ -70,6 +70,7 @@ import {
   type HookClient,
 } from "./claude-hooks.js";
 import { codexHookOutput, runCodexHook } from "./codex-hooks.js";
+import { readAgyHookInput, runAgyHook } from "./agy-hooks.js";
 import { installCursor, uninstallCursor } from "./cursor-install.js";
 import { formatHookStats, offOutput, previewCapture, readHookStats, recordFailOpen, runCuratorWorker } from "./hook-core.js";
 import {
@@ -82,6 +83,7 @@ import { readHookHealth, recordHookFailure, recordHookSuccess } from "./hook-hea
 import { scopeCacheTenant } from "./workspace-scope.js";
 import {
   gateFloorWarning,
+  installAgyHooks,
   installClaudeHooks,
   installCodexHooks,
   type InstallResult,
@@ -92,6 +94,7 @@ import {
   packagedHookBinary,
   refreshPortableRunnerBelowGate,
   type HookScope,
+  uninstallAgyHooks,
   uninstallClaudeHooks,
   uninstallCodexHooks,
 } from "./hook-installer.js";
@@ -553,9 +556,9 @@ USAGE:
                                  ~/.cursor/mcp.json
   mindgraph-mcp uninstall-cursor Remove from ~/.cursor/mcp.json
   mindgraph-mcp --version        Print the build id (<version>+g<commit>)
-  mindgraph-mcp install-hooks --harness claude-code|codex [--scope user|project]
+  mindgraph-mcp install-hooks --harness claude-code|codex|antigravity [--scope user|project]
                                  [--allow-downgrade] [--clear-org]
-  mindgraph-mcp uninstall-hooks --harness claude-code|codex [--scope user|project]
+  mindgraph-mcp uninstall-hooks --harness claude-code|codex|antigravity [--scope user|project]
   mindgraph-mcp hooks preview [transcript_path] [--session-id <id>]
                                  Print exactly what transcript capture would
                                  send (POST /ingest/session); sends nothing.
@@ -1074,10 +1077,11 @@ async function main(): Promise<void> {
       break;
 
     case "install-hooks": {
-      const hookHarness = harness || "claude-code";
-      if (hookHarness !== "claude-code" && hookHarness !== "codex") {
-        throw new Error("--harness must be claude-code or codex");
+      const normalizedHarness = harness === "agy" ? "antigravity" : harness || "claude-code";
+      if (normalizedHarness !== "claude-code" && normalizedHarness !== "codex" && normalizedHarness !== "antigravity") {
+        throw new Error("--harness must be claude-code, codex, or antigravity");
       }
+      const hookHarness = normalizedHarness;
       // An evaluation run installs only into its own MINDGRAPH_HOME and, for
       // user scope, its own harness configuration directory; it stops before
       // reading anything else.
@@ -1134,10 +1138,17 @@ async function main(): Promise<void> {
         ? parseArgs(process.argv).promptRecall ?? loadHookEnv().codexPromptRecall ?? false
         : undefined;
       const result =
-        hookHarness === "codex"
-          ? installCodexHooks(scope, projectDir, undefined, { packaged, promptRecall: codexPromptRecall })
-          : installClaudeHooks(scope, projectDir, features, { packaged });
-      const appName = hookHarness === "codex" ? "Codex" : "Claude Code";
+        hookHarness === "antigravity"
+          ? installAgyHooks(scope, projectDir, undefined, { packaged })
+          : hookHarness === "codex"
+            ? installCodexHooks(scope, projectDir, undefined, { packaged, promptRecall: codexPromptRecall })
+            : installClaudeHooks(scope, projectDir, features, { packaged });
+      const appName =
+        hookHarness === "antigravity"
+          ? "Antigravity"
+          : hookHarness === "codex"
+            ? "Codex"
+            : "Claude Code";
       console.log(
         result.changed
           ? `Installed ${result.added} and refreshed ${result.updated} MindGraph ${appName} hook entries in ${result.path}`
@@ -1146,10 +1157,12 @@ async function main(): Promise<void> {
       if (features) {
         printClaudeHookFeatures(features);
         printRemovedPromptRecall(result);
-      } else {
+      } else if (hookHarness === "codex") {
         console.log(codexPromptRecall
           ? "Codex prompt recall sends up to eight keywords to search this repository’s consented Space."
           : "Codex prompt recall is off. Enable it with --prompt-recall.");
+      } else {
+        console.log("Antigravity peer hooks installed (local peer messaging only; no automatic memory capture).");
       }
       printCodegraphStatus();
       // Hooks run with the harness's environment, which rarely carries the
@@ -1188,10 +1201,11 @@ async function main(): Promise<void> {
     }
 
     case "uninstall-hooks": {
-      const hookHarness = harness || "claude-code";
-      if (hookHarness !== "claude-code" && hookHarness !== "codex") {
-        throw new Error("--harness must be claude-code or codex");
+      const normalizedHarness = harness === "agy" ? "antigravity" : harness || "claude-code";
+      if (normalizedHarness !== "claude-code" && normalizedHarness !== "codex" && normalizedHarness !== "antigravity") {
+        throw new Error("--harness must be claude-code, codex, or antigravity");
       }
+      const hookHarness = normalizedHarness;
       // An evaluation run removes user-scope entries only from the trial's own
       // configuration directory, never the person's real settings.
       exitOnEvalRefusal(evalUserScopeRefusal(hookHarness, scope));
@@ -1199,21 +1213,61 @@ async function main(): Promise<void> {
       // when removing one hook configuration; deleting it would break hooks
       // installed for the other harness (or a project outside this cwd).
       const result =
-        hookHarness === "codex"
-          ? uninstallCodexHooks(scope, projectDir)
-          : uninstallClaudeHooks(scope, projectDir);
+        hookHarness === "antigravity"
+          ? uninstallAgyHooks(scope, projectDir)
+          : hookHarness === "codex"
+            ? uninstallCodexHooks(scope, projectDir)
+            : uninstallClaudeHooks(scope, projectDir);
+      const appName =
+        hookHarness === "antigravity"
+          ? "Antigravity"
+          : hookHarness === "codex"
+            ? "Codex"
+            : "Claude Code";
       console.log(
-        `Removed ${result.removed} MindGraph ${hookHarness === "codex" ? "Codex" : "Claude Code"} hooks from ${result.path}`
+        `Removed ${result.removed} MindGraph ${appName} hooks from ${result.path}`
       );
       break;
     }
 
     case "hook": {
       // Command hooks must fail open: nothing here may block the harness.
-      const hookHarness = harness || "claude-code";
-      if (hookHarness !== "claude-code" && hookHarness !== "codex") {
-        throw new Error("--harness must be claude-code or codex");
+      const normalizedHarness = harness === "agy" ? "antigravity" : harness || "claude-code";
+      if (normalizedHarness !== "claude-code" && normalizedHarness !== "codex" && normalizedHarness !== "antigravity") {
+        throw new Error("--harness must be claude-code, codex, or antigravity");
       }
+      if (normalizedHarness === "antigravity") {
+        let agyInput;
+        try {
+          agyInput = await readAgyHookInput();
+        } catch {
+          process.stdout.write("{}\n");
+          break;
+        }
+        const failOpenText = agyInput.hookEventName === "Stop" ? '{"decision":"stop"}\n' : "{}\n";
+        const homeRefusal = evalHomeRefusal();
+        if (homeRefusal) {
+          console.error(`mindgraph-hook: ${homeRefusal}`);
+          process.stdout.write(failOpenText);
+          break;
+        }
+        let pendingPeerAck: PeerDeliveryAck | undefined;
+        const output = await runAgyHook(agyInput, {
+          deferPeerAck: true,
+          onPeerAck: (ack) => {
+            pendingPeerAck = ack;
+          },
+        });
+        process.stdout.write(`${JSON.stringify(output)}\n`, () => {
+          if (pendingPeerAck) {
+            void ackPeerDelivery(pendingPeerAck, 100).finally(() => process.exit(0));
+          } else {
+            process.exit(0);
+          }
+        });
+        break;
+      }
+      const hookHarness = normalizedHarness;
       const wire = hookHarness === "codex" ? codexHookOutput : claudeHookOutput;
       let input: HookInput;
       try {
