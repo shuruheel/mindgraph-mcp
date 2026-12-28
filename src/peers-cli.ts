@@ -28,6 +28,15 @@ export interface PeersCliIo {
   out: (line: string) => void;
   err: (line: string) => void;
   broker?: EnsurePeerBrokerOptions;
+  /** Injectable base reconnect backoff (ms) for `peers watch` (default 250, caps at 2_000). */
+  watchReconnectBaseMs?: number;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
 }
 
 function quickBranch(dir: string): string {
@@ -238,12 +247,6 @@ export async function runPeersCli(rest: string[], io: PeersCliIo): Promise<numbe
     : 600;
   const threadId = parseFlagValue(flags, "--thread");
 
-  const broker = await ensurePeerBroker(io.env, io.broker);
-  if (!broker.ok) {
-    io.err(broker.message);
-    return 1;
-  }
-
   const root = decision.repo?.root ?? decision.root;
   const repo = path.basename(root);
   const branch = quickBranch(root);
@@ -254,95 +257,150 @@ export async function runPeersCli(rest: string[], io: PeersCliIo): Promise<numbe
       : io.env.MINDGRAPH_HARNESS || "generic";
   const deviceLabel = loadOrCreateDeviceIdentity(io.env)?.display_name || os.hostname() || "local";
 
-  try {
-    await queryShellDaemon(
-      broker.sockPath,
-      {
-        id: "watch-reg",
-        method: "register_peer",
-        params: {
-          tenant_ns: tenantNs,
-          harness_session_id: sessionId,
-          harness,
-          repo,
-          branch,
-          device_label: deviceLabel,
-          checkout_root: root,
-          pid: process.ppid > 1 ? process.ppid : process.pid,
-          run_state: "idle",
-        },
-      },
-      2_000,
-    );
+  if (!asJson) {
+    io.err("Listening for peer messages (Ctrl-C to stop)…");
+  }
 
-    if (!asJson) {
-      io.err("Listening for peer messages (Ctrl-C to stop)…");
-    }
+  // D2.3: Reconnect with jittered backoff (250 ms -> 2 s) and re-register on
+  // socket close / daemon restart within the remaining --timeout window.
+  const deadlineMs = Date.now() + timeoutSec * 1_000;
+  let backoffMs = io.watchReconnectBaseMs ?? 250;
+  let everConnected = false;
 
-    const resp = await queryShellDaemon<{
-      timed_out: boolean;
-      cancelled?: boolean;
-      reason?: string;
-      delivery_id: string | null;
-      messages: PeerMessageEnvelope[];
-      remaining_count: number;
-    }>(
-      broker.sockPath,
-      {
-        id: "watch-sub",
-        method: "subscribe_peer_inbox",
-        params: {
-          tenant_ns: tenantNs,
-          harness_session_id: sessionId,
-          timeout_ms: timeoutSec * 1_000,
-          ...(threadId ? { thread_id: threadId } : {}),
-        },
-      },
-      timeoutSec * 1_000 + 3_000,
-    );
-
-    if (!resp.ok) {
-      io.err(resp.error.message || "Peer watch failed.");
-      return 1;
-    }
-    if (!resp.result) {
-      io.err("Peer watch failed.");
+  while (Date.now() < deadlineMs) {
+    const currentPause = loadPeersPauseState(io.env);
+    if (currentPause.paused) {
+      io.err("Peer messaging is paused.");
       return 1;
     }
 
-    const { delivery_id, messages, cancelled, reason, timed_out } = resp.result;
-    if (messages.length > 0) {
-      io.out(asJson ? JSON.stringify(resp.result) : formatPeerMessagesContext(messages));
+    const broker = await ensurePeerBroker(io.env, io.broker);
+    if (!broker.ok) {
+      if (!everConnected && broker.code === "eval_disabled") {
+        io.err(broker.message);
+        return 1;
+      }
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        io.err(broker.message);
+        return 1;
+      }
+      const jitter = Math.round(backoffMs * (0.75 + Math.random() * 0.5));
+      await sleepMs(Math.min(jitter, remaining));
+      backoffMs = Math.min(2_000, backoffMs * 2);
+      continue;
+    }
+
+    try {
       await queryShellDaemon(
         broker.sockPath,
         {
-          id: "watch-ack",
-          method: "ack_peer_message",
+          id: "watch-reg",
+          method: "register_peer",
           params: {
             tenant_ns: tenantNs,
             harness_session_id: sessionId,
-            delivery_id,
-            message_ids: messages.map((m) => m.message_id),
+            harness,
+            repo,
+            branch,
+            device_label: deviceLabel,
+            checkout_root: root,
+            pid: process.ppid > 1 ? process.ppid : process.pid,
+            run_state: "idle",
           },
         },
-        1_000,
-      ).catch(() => {});
-      return 0;
-    }
+        2_000,
+      );
+      everConnected = true;
+      backoffMs = io.watchReconnectBaseMs ?? 250;
 
-    if (cancelled) {
-      io.err(reason === "peers_paused" ? "Peer messaging is paused." : `Peer watch stopped (${reason || "cancelled"}).`);
-      return 1;
-    }
-    if (timed_out) {
-      if (asJson) io.out(JSON.stringify(resp.result));
+      const remainingMs = Math.max(100, deadlineMs - Date.now());
+      const resp = await queryShellDaemon<{
+        timed_out: boolean;
+        cancelled?: boolean;
+        reason?: string;
+        delivery_id: string | null;
+        messages: PeerMessageEnvelope[];
+        remaining_count: number;
+      }>(
+        broker.sockPath,
+        {
+          id: "watch-sub",
+          method: "subscribe_peer_inbox",
+          params: {
+            tenant_ns: tenantNs,
+            harness_session_id: sessionId,
+            timeout_ms: remainingMs,
+            ...(threadId ? { thread_id: threadId } : {}),
+          },
+        },
+        remainingMs + 3_000,
+      );
+
+      if (!resp.ok) {
+        if (resp.error.code === "peers_paused") {
+          io.err("Peer messaging is paused.");
+          return 1;
+        }
+        io.err(resp.error.message || "Peer watch failed.");
+        return 1;
+      }
+      if (!resp.result) {
+        io.err("Peer watch failed.");
+        return 1;
+      }
+
+      const { delivery_id, messages, cancelled, reason, timed_out } = resp.result;
+      if (messages.length > 0) {
+        io.out(asJson ? JSON.stringify(resp.result) : formatPeerMessagesContext(messages));
+        await queryShellDaemon(
+          broker.sockPath,
+          {
+            id: "watch-ack",
+            method: "ack_peer_message",
+            params: {
+              tenant_ns: tenantNs,
+              harness_session_id: sessionId,
+              delivery_id,
+              message_ids: messages.map((m) => m.message_id),
+            },
+          },
+          1_000,
+        ).catch(() => {});
+        return 0;
+      }
+
+      if (cancelled) {
+        if (reason === "daemon_stopping") {
+          const left = deadlineMs - Date.now();
+          if (left <= 0) return 0;
+          const jitter = Math.round(backoffMs * (0.75 + Math.random() * 0.5));
+          await sleepMs(Math.min(jitter, left));
+          backoffMs = Math.min(2_000, backoffMs * 2);
+          continue;
+        }
+        io.err(reason === "peers_paused" ? "Peer messaging is paused." : `Peer watch stopped (${reason || "cancelled"}).`);
+        return 1;
+      }
+      if (timed_out) {
+        if (asJson) io.out(JSON.stringify(resp.result));
+        return 0;
+      }
       return 0;
+    } catch (err) {
+      const left = deadlineMs - Date.now();
+      if (left <= 0) {
+        if (everConnected) return 0;
+        io.err(`Peer watch failed: ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+      const jitter = Math.round(backoffMs * (0.75 + Math.random() * 0.5));
+      await sleepMs(Math.min(jitter, left));
+      backoffMs = Math.min(2_000, backoffMs * 2);
     }
-    return 0;
-  } catch (err) {
-    io.err(`Peer watch failed: ${err instanceof Error ? err.message : String(err)}`);
-    return 1;
   }
+
+  return 0;
 }
 
 /** One-line summary for `mindgraph-mcp status`. Never spawns a daemon. */

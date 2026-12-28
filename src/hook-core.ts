@@ -218,6 +218,232 @@ export async function drainLocalPeerPrompt(
   return { messages, context, notice, ack };
 }
 
+/**
+ * Local-only peer hook fallback used when Cloud credentials are unavailable or
+ * expired offline (`creds.problem` or missing API key). Handles SessionStart
+ * registration, PreToolUse call-ledger / Codex updatedInput correlation,
+ * PostToolUse heartbeat & Claude inbox drain, UserPromptSubmit pre-drained
+ * delivery, Stop reply_expected block / idle mark, and SessionEnd unregister.
+ * Never spawns shell-daemon and makes zero Cloud requests.
+ */
+export async function runLocalPeerHookFallback(
+  input: HookInput,
+  decision: OnDecision,
+  options: {
+    harness: HookHarness;
+    peerSocketPath?: string;
+    peerTenantNs?: string;
+    peerEnv?: NodeJS.ProcessEnv;
+    runtimeDir?: string;
+    preDrainedPeers?: PreDrainedPeers;
+  },
+): Promise<{ output: HookCoreOutput; ack?: PeerDeliveryAck }> {
+  const env = options.peerEnv ?? process.env;
+  const tenantNs = options.peerTenantNs ?? resolveLocalTenantNamespace(env);
+
+  switch (input.hook_event_name) {
+    case "SessionStart": {
+      if (input.session_id && !input.agent_id) {
+        const { checkoutRoot, repo, branch } = peerCheckoutMeta(input, decision);
+        const pid = resolveHookHarnessPid(options.harness, env);
+        await queryPeerBrokerIfRunning(
+          {
+            id: "hook-peer-reg-offline",
+            method: "register_peer",
+            params: {
+              tenant_ns: tenantNs,
+              harness_session_id: input.session_id,
+              harness: options.harness,
+              repo,
+              branch,
+              checkout_root: checkoutRoot,
+              ...(pid ? { pid } : {}),
+              run_state: "active",
+            },
+          },
+          { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+        );
+      }
+      return { output: NOOP };
+    }
+
+    case "PreToolUse": {
+      // Offline credential fallback ONLY handles mindgraph_peers so non-peer
+      // MindGraph tools keep their fail-open `{}` behavior when signed out or expired.
+      if (!isMindgraphTool(input.tool_name) || !input.tool_name?.includes("mindgraph_peers")) {
+        return { output: NOOP };
+      }
+      const original = { ...(input.tool_input || {}) };
+      const coreOpts: CoreHookRuntimeOptions = {
+        harness: options.harness,
+        reinjectUnchangedCompact: false,
+        runtimeDir: options.runtimeDir,
+      };
+      const updatedInput: Record<string, unknown> = {
+        ...original,
+        invocation_context: invocationContext(input, coreOpts, decision.repo?.repo_id),
+      };
+      recordPendingCall(
+        input.tool_name || "",
+        original,
+        input.session_id,
+        { invocation_context: updatedInput.invocation_context },
+        {
+          runtimeDir: options.runtimeDir,
+          projectDir: input.cwd || process.env.CLAUDE_PROJECT_DIR,
+          toolUseId: input.tool_use_id,
+        },
+      );
+      return { output: { kind: "rewrite", updatedInput } };
+    }
+
+    case "PostToolUse": {
+      if (!input.session_id || input.agent_id) return { output: NOOP };
+      const { checkoutRoot, repo, branch } = peerCheckoutMeta(input, decision);
+      const pid = resolveHookHarnessPid(options.harness, env);
+      const hb = await queryPeerBrokerIfRunning(
+        {
+          id: "hook-peer-hb-post-offline",
+          method: "heartbeat_peer",
+          params: {
+            tenant_ns: tenantNs,
+            harness_session_id: input.session_id,
+            harness: options.harness,
+            repo,
+            branch,
+            checkout_root: checkoutRoot,
+            ...(pid ? { pid } : {}),
+            run_state: "active",
+          },
+        },
+        { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+      );
+      if (hb && options.harness === "claude-code") {
+        const lease = await queryPeerBrokerIfRunning<{
+          delivery_id: string | null;
+          messages: PeerMessageEnvelope[];
+          paused?: boolean;
+        }>(
+          {
+            id: "hook-peer-lease-post-offline",
+            method: "lease_peer_inbox",
+            params: {
+              tenant_ns: tenantNs,
+              harness_session_id: input.session_id,
+              lease_ms: 10_000,
+              max_messages: 10,
+            },
+          },
+          { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+        );
+        if (lease?.ok && lease.result && !lease.result.paused && lease.result.messages.length > 0) {
+          const context = formatPeerMessagesContext(lease.result.messages);
+          const notice = formatPeerHumanNotice(lease.result.messages[0]);
+          const ack: PeerDeliveryAck = {
+            tenantNs,
+            sessionId: input.session_id,
+            deliveryId: lease.result.delivery_id,
+            messageIds: lease.result.messages.map((m) => m.message_id),
+            socketPath: options.peerSocketPath,
+            env,
+          };
+          return { output: { kind: "context", context, event: "PostToolUse", notice }, ack };
+        }
+      }
+      return { output: NOOP };
+    }
+
+    case "UserPromptSubmit": {
+      const drained =
+        options.preDrainedPeers ??
+        (await drainLocalPeerPrompt(input, decision, {
+          harness: options.harness,
+          peerSocketPath: options.peerSocketPath,
+          peerTenantNs: tenantNs,
+          peerEnv: env,
+        }));
+      if (!drained || drained.messages.length === 0) return { output: NOOP };
+      return {
+        output: {
+          kind: "context",
+          context: drained.context,
+          event: "UserPromptSubmit",
+          ...(drained.notice ? { notice: drained.notice } : {}),
+        },
+        ack: drained.ack,
+      };
+    }
+
+    case "Stop": {
+      if (input.stop_hook_active || !input.session_id || input.agent_id) return { output: NOOP };
+      const lease = await queryPeerBrokerIfRunning<{
+        delivery_id: string | null;
+        messages: PeerMessageEnvelope[];
+        paused?: boolean;
+      }>(
+        {
+          id: "hook-peer-lease-stop-offline",
+          method: "lease_peer_inbox",
+          params: {
+            tenant_ns: tenantNs,
+            harness_session_id: input.session_id,
+            lease_ms: 10_000,
+            max_messages: 10,
+            reply_expected_only: true,
+            for_stop_hook: true,
+          },
+        },
+        { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+      );
+      if (lease?.ok && lease.result && !lease.result.paused && lease.result.messages.length > 0) {
+        const reason = formatPeerMessagesContext(lease.result.messages);
+        const ack: PeerDeliveryAck = {
+          tenantNs,
+          sessionId: input.session_id,
+          deliveryId: lease.result.delivery_id,
+          messageIds: lease.result.messages.map((m) => m.message_id),
+          socketPath: options.peerSocketPath,
+          env,
+        };
+        return { output: { kind: "block", reason }, ack };
+      }
+      await queryPeerBrokerIfRunning(
+        {
+          id: "hook-peer-idle-offline",
+          method: "heartbeat_peer",
+          params: {
+            tenant_ns: tenantNs,
+            harness_session_id: input.session_id,
+            run_state: "idle",
+          },
+        },
+        { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+      );
+      return { output: NOOP };
+    }
+
+    case "SessionEnd": {
+      if (input.session_id && !input.agent_id) {
+        await queryPeerBrokerIfRunning(
+          {
+            id: "hook-peer-unreg-offline",
+            method: "unregister_peer",
+            params: {
+              tenant_ns: tenantNs,
+              harness_session_id: input.session_id,
+            },
+          },
+          { env, socketPath: options.peerSocketPath, timeoutMs: HOOK_PEER_TIMEOUT_MS },
+        );
+      }
+      return { output: NOOP };
+    }
+
+    default:
+      return { output: NOOP };
+  }
+}
+
 export interface HookInput {
   session_id: string;
   cwd: string;

@@ -22,6 +22,7 @@ import {
   queryShellDaemon,
   type ShellDaemon,
 } from "../src/shell-daemon.js";
+import { desktopSignInKey } from "../src/device-auth.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -591,5 +592,135 @@ describe("local peer broker on shell.sock (D1, D2, D3, D5, A4, A5)", () => {
     expect(slowResult.ok).toBe(false);
     expect(fs.existsSync(sockPath)).toBe(true);
     expect(fs.statSync(sockPath).ino).toBe(inoB);
+
+    // D2.2: --ephemeral daemon.start() also refuses to unlink/replace a live socket.
+    const competing = createShellDaemon({
+      env,
+      socketPath: sockPath,
+      getConnectionStatus: () => ({ connected: false, authMode: "none" }),
+      ephemeral: true,
+    });
+    await expect(competing.start()).rejects.toThrow(/already listening|refusing to replace/i);
+    expect(fs.existsSync(sockPath)).toBe(true);
+    expect(fs.statSync(sockPath).ino).toBe(inoB);
+  });
+
+  it("rejects a 3rd peer injecting into another pair's thread_id even when to_peer_id is supplied (D3)", async () => {
+    const { sockPath } = await startTestDaemon();
+    const rA = await queryShellDaemon<{ peer_id: string }>(sockPath, {
+      id: 1,
+      method: "register_peer",
+      params: { tenant_ns: ns1, harness_session_id: "p-a", harness: "claude-code", repo: "r", branch: "b" },
+    });
+    const rB = await queryShellDaemon<{ peer_id: string }>(sockPath, {
+      id: 2,
+      method: "register_peer",
+      params: { tenant_ns: ns1, harness_session_id: "p-b", harness: "codex", repo: "r", branch: "b" },
+    });
+    await queryShellDaemon(sockPath, {
+      id: 3,
+      method: "register_peer",
+      params: { tenant_ns: ns1, harness_session_id: "p-c", harness: "codex", repo: "r", branch: "b" },
+    });
+    if (!rA.ok || !rB.ok) throw new Error("register failed");
+
+    const init = await queryShellDaemon<{ thread_id: string }>(sockPath, {
+      id: 4,
+      method: "send_peer_message",
+      params: {
+        tenant_ns: ns1,
+        from_session_id: "p-a",
+        to_peer_id: rB.result.peer_id,
+        thread_id: "th-ab-private",
+        text: "private pair thread",
+      },
+    });
+    expect(init.ok).toBe(true);
+
+    // Peer C tries to inject into th-ab-private while supplying to_peer_id = rB.
+    const injected = await queryShellDaemon(sockPath, {
+      id: 5,
+      method: "send_peer_message",
+      params: {
+        tenant_ns: ns1,
+        from_session_id: "p-c",
+        to_peer_id: rB.result.peer_id,
+        thread_id: "th-ab-private",
+        text: "hijack",
+      },
+    });
+    expect(injected.ok).toBe(false);
+    if (!injected.ok) expect(injected.error.code).toBe("thread_not_found");
+  });
+
+  it("unregisters prior account peers and cancels active waits on desktop account switch (D1.1)", async () => {
+    const dir = makeTempDir();
+    const sockPath = path.join(dir, "shell.sock");
+    const env = { ...process.env, MINDGRAPH_HOME: dir, MINDGRAPH_RUNTIME_DIR: dir };
+
+    const acct1 = {
+      connected: true as const,
+      authMode: "device_grant" as const,
+      baseUrl: "https://api.mindgraph.cloud",
+      orgId: "org-1",
+      accountId: "acct-1",
+    };
+    const key1 = desktopSignInKey({ ...acct1, signInId: "signin-1" });
+    const acct2 = {
+      connected: true as const,
+      authMode: "device_grant" as const,
+      baseUrl: "https://api.mindgraph.cloud",
+      orgId: "org-1",
+      accountId: "acct-2",
+    };
+    const key2 = desktopSignInKey({ ...acct2, signInId: "signin-2" });
+
+    let current = { status: acct1, key: key1 };
+    const daemon = createShellDaemon({
+      env,
+      socketPath: sockPath,
+      readSignIn: () => current,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    // Prime connectionKey with acct1.
+    await queryShellDaemon(sockPath, { id: 1, method: "ping" });
+
+    const nsAcct1 = computeTenantNamespace({
+      baseUrl: acct1.baseUrl,
+      orgId: acct1.orgId,
+      credKind: "device_grant",
+      principalId: key1,
+    });
+    await queryShellDaemon(sockPath, {
+      id: 2,
+      method: "register_peer",
+      params: { tenant_ns: nsAcct1, harness_session_id: "s-acct1", harness: "claude-code", repo: "r", branch: "main" },
+    });
+
+    const waitPromise = queryShellDaemon<{ cancelled?: boolean; reason?: string }>(
+      sockPath,
+      { id: 3, method: "subscribe_peer_inbox", params: { tenant_ns: nsAcct1, harness_session_id: "s-acct1", timeout_ms: 10_000 } },
+      12_000,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Switch desktop account -> next connection read drops acct1's peers & cancels its waits!
+    current = { status: acct2, key: key2 };
+    await queryShellDaemon(sockPath, { id: 4, method: "ping" });
+
+    const waitRes = await waitPromise;
+    expect(waitRes.ok).toBe(true);
+    if (waitRes.ok) {
+      expect(waitRes.result.cancelled).toBe(true);
+      expect(waitRes.result.reason).toBe("namespace_unregistered");
+    }
+    const listAcct1 = await queryShellDaemon<{ peers: unknown[] }>(sockPath, {
+      id: 5,
+      method: "list_peers",
+      params: { tenant_ns: nsAcct1, include_self: true },
+    });
+    expect(listAcct1.ok && listAcct1.result.peers).toHaveLength(0);
   });
 });

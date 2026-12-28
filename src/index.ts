@@ -416,9 +416,9 @@ const buildServer = () => buildMindGraphServer({
   },
   peers: {
     harness: HARNESS,
-    baseUrl: BASE_URL,
+    baseUrl: process.env.MINDGRAPH_BASE_URL || undefined,
     orgId: ORG_ID,
-    apiKey: API_KEY,
+    apiKey: API_KEY || undefined,
     desktopAuth: DESKTOP_AUTH,
     harnessPid: HARNESS_PID.pid,
     harnessPidAuthoritative: HARNESS_PID.authoritative,

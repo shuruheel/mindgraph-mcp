@@ -25,6 +25,7 @@ import {
 import { resolveDesktopCredentialsSync, type DesktopCredentials } from "./desktop-credentials.js";
 import { assertEvalBaseUrl, isLoopbackUrl } from "./eval-guard.js";
 import { mindgraphConfigDir, saveHookEnv, updateHookConfig } from "./hook-env.js";
+import { notifyUnregisterNamespace, resolveLocalTenantNamespace } from "./peer-client.js";
 import { ensureSpaceForAnchor, repositoryLabel, RepositorySpaceUnavailable, repositorySpaceUnavailableText } from "./repository-space.js";
 
 export type DesktopIo = Pick<ConsentIo, "ask" | "out" | "stdin" | "stdout" | "env"> &
@@ -253,6 +254,7 @@ export async function setupConnection(
       }
     }
     const dir = mindgraphConfigDir(io.env).dir;
+    const priorTenantNs = resolveLocalTenantNamespace(io.env);
     // Holding the token lock: a renewal that read the sign-in being replaced
     // is done first, and cannot write it back over the new connection.
     await changeStoredSignIn(io.env, () => {
@@ -271,6 +273,11 @@ export async function setupConnection(
         saveHookEnv({ ...next, orgId: next.orgId ?? null }, dir);
       }
     });
+    // D1.1: Synchronously drop the previous account's peer registrations, leases, and active waits.
+    const nextTenantNs = resolveLocalTenantNamespace(io.env);
+    if (nextTenantNs !== priorTenantNs) {
+      await notifyUnregisterNamespace({ tenantNs: priorTenantNs }, io.env);
+    }
   }
   io.out(printable(`Verified graph access at ${new URL(next.baseUrl).host} · ${next.orgId || "this connection's default organization"}`));
   return next;

@@ -27,6 +27,7 @@ import {
   peerBrokerLockPath,
   releasePeerBrokerLock,
 } from "./peer-broker.js";
+import { computeTenantNamespace } from "./peer-format.js";
 import { clearRuntimeConsentCache, forgetRecognitionsAt, resolveRuntimeConsent } from "./checkout-recognition.js";
 import { loadRecognitionEntries } from "./recognition-store.js";
 import {
@@ -1399,29 +1400,30 @@ async function defaultPromoteSessionTicket(
   return data;
 }
 
-async function isSocketAlive(sockPath: string): Promise<boolean> {
+async function probeSocketState(sockPath: string): Promise<"alive" | "dead" | "indeterminate"> {
   return new Promise((resolve) => {
     const probe = net.createConnection({ path: sockPath });
     let settled = false;
-    const finish = (alive: boolean) => {
+    const finish = (state: "alive" | "dead" | "indeterminate") => {
       if (settled) return;
       settled = true;
       probe.destroy();
-      resolve(alive);
+      resolve(state);
     };
-    const timer = setTimeout(() => finish(false), 150);
+    const timer = setTimeout(() => finish("indeterminate"), 150);
     probe.once("connect", () => {
       clearTimeout(timer);
-      finish(true);
+      finish("alive");
     });
-    probe.once("error", () => {
+    probe.once("error", (err) => {
       clearTimeout(timer);
-      finish(false);
+      const code = (err as NodeJS.ErrnoException).code;
+      finish(code === "ENOENT" || code === "ECONNREFUSED" ? "dead" : "indeterminate");
     });
   });
 }
 
-async function removeStaleSocket(sockPath: string): Promise<void> {
+async function removeStaleSocket(sockPath: string, ephemeral = false): Promise<void> {
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(sockPath);
@@ -1433,8 +1435,14 @@ async function removeStaleSocket(sockPath: string): Promise<void> {
     throw new Error(`Refusing to bind over symlink at ${sockPath}`);
   }
   if (stat.isSocket()) {
-    if (await isSocketAlive(sockPath)) {
+    const state = await probeSocketState(sockPath);
+    if (state === "alive") {
       throw new Error(`Another MindGraph shell daemon is already listening on ${sockPath}`);
+    }
+    // D2.2: --ephemeral must ONLY unlink/replace on ENOENT/ECONNREFUSED ("dead"),
+    // never on timeout or ECONNRESET ("indeterminate"), so a slow live daemon is never overwritten.
+    if (ephemeral && state !== "dead") {
+      throw new Error(`MindGraph shell daemon at ${sockPath} may still be alive (${state}); refusing to replace socket`);
     }
     fs.rmSync(sockPath, { force: true });
     return;
@@ -1730,8 +1738,51 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     logged.clear();
   }
 
+  function tenantNsFromSignInKey(key: string): string | undefined {
+    try {
+      const parts = JSON.parse(key) as unknown;
+      if (!Array.isArray(parts) || parts.length < 6) return undefined;
+      const [authMode, baseUrl, orgId, , , apiKeyHash] = parts as string[];
+      if (authMode === "device_grant") {
+        return computeTenantNamespace({
+          baseUrl: baseUrl || "https://api.mindgraph.cloud",
+          orgId: orgId || undefined,
+          credKind: "device_grant",
+          principalId: key,
+        });
+      }
+      if (authMode === "api_key") {
+        return computeTenantNamespace({
+          baseUrl: baseUrl || "https://api.mindgraph.cloud",
+          orgId: orgId || undefined,
+          credKind: "api_key",
+          principalId: apiKeyHash || key,
+        });
+      }
+      if (authMode === "loopback") {
+        return computeTenantNamespace({
+          baseUrl: baseUrl || "http://127.0.0.1",
+          orgId: orgId || undefined,
+          credKind: "loopback",
+          principalId: "loopback",
+        });
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   function noteConnection(key: string): void {
-    if (connectionKey !== undefined && connectionKey !== key) resetCloudState();
+    if (connectionKey !== undefined && connectionKey !== key) {
+      resetCloudState();
+      // D1.1: When switching desktop accounts (not a same-sign-in refresh/id backfill),
+      // immediately drop the previous account's peer registrations, leases, and active waits.
+      if (!sameSignIn(connectionKey, key)) {
+        const prevNs = tenantNsFromSignInKey(connectionKey);
+        peerBroker.unregisterNamespace(prevNs ? { tenant_ns: prevNs } : { all: true });
+      }
+    }
     connectionKey = key;
   }
 
@@ -3189,7 +3240,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
     const dir = path.dirname(sockPath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    await removeStaleSocket(sockPath);
+    await removeStaleSocket(sockPath, ephemeral);
 
     // In --ephemeral mode, bind on a short sibling path (`.s.<6-hex>`, shorter
     // than `shell.sock` so it never exceeds AF_UNIX sun_path), set mode 0600,

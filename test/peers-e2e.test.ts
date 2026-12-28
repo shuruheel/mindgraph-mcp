@@ -11,6 +11,10 @@ import {
 } from "../src/call-ledger.js";
 import { runClaudeHook, type HookClient } from "../src/claude-hooks.js";
 import { runCodexHook } from "../src/codex-hooks.js";
+import { runLocalPeerHookFallback } from "../src/hook-core.js";
+import { saveDeviceAuth } from "../src/device-auth.js";
+import { saveHookEnv } from "../src/hook-env.js";
+import { resolveLocalTenantNamespace } from "../src/peer-client.js";
 import { runOff } from "../src/consent-cli.js";
 import { writeConsent } from "../src/consent.js";
 import {
@@ -1045,5 +1049,221 @@ describe("A4 (hook zero-spawn), A5 (off unregister, CLI human-only resume, hook-
       { env: evalEnv, socketPath: sockPath },
     );
     expect(hookQuery).toBeUndefined();
+  });
+
+  it("keeps tenant_ns identical across server, hooks, and CLI when device-auth + MINDGRAPH_API_KEY or custom hooks.json baseUrl coexist (D1.2)", () => {
+    const dir = makeTempDir("mg-ns-parity-");
+    const envWithBoth: NodeJS.ProcessEnv = {
+      ...process.env,
+      MINDGRAPH_HOME: dir,
+      MINDGRAPH_RUNTIME_DIR: dir,
+      MINDGRAPH_API_KEY: "mg_test_env_override",
+    };
+    delete envWithBoth.MINDGRAPH_BASE_URL;
+    delete envWithBoth.MINDGRAPH_DESKTOP_AUTH;
+
+    saveDeviceAuth(
+      {
+        baseUrl: "https://api.mindgraph.cloud",
+        dashboardUrl: "https://mindgraph.cloud",
+        orgId: "org-1",
+        accountId: "acct-1",
+        accessToken: "tok",
+        refreshToken: "ref",
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        signInId: "sid-1",
+      },
+      envWithBoth,
+    );
+    saveHookEnv(
+      { baseUrl: "https://custom.mindgraph.example", apiKey: "mg_test_hook", orgId: "org-custom" },
+      dir,
+    );
+
+    // Server passes env API key (and undefined baseUrl since MINDGRAPH_BASE_URL is unset);
+    // CLI/hooks pass explicit = {}. Both must resolve the exact same tenant_ns!
+    const serverNs = resolveLocalTenantNamespace(envWithBoth, {
+      baseUrl: undefined,
+      apiKey: envWithBoth.MINDGRAPH_API_KEY,
+      desktopAuth: false,
+    });
+    const cliNs = resolveLocalTenantNamespace(envWithBoth);
+    expect(serverNs).toBe(cliNs);
+
+    // Without MINDGRAPH_API_KEY in env (desktop-agent), both resolve device_grant identically!
+    const desktopEnv = { ...envWithBoth, MINDGRAPH_DESKTOP_AUTH: "1" };
+    delete desktopEnv.MINDGRAPH_API_KEY;
+    expect(resolveLocalTenantNamespace(desktopEnv, { desktopAuth: true })).toBe(
+      resolveLocalTenantNamespace(desktopEnv),
+    );
+  });
+
+  it("runs PreToolUse/PostToolUse/Stop/SessionEnd local peer fallbacks offline when Cloud creds are missing/expired (D3)", async () => {
+    const { sockPath, dir: runtimeDir, env } = await startOfflineBroker();
+    const repoDir = makeRepoDir();
+    const decision = consentOn(repoDir, [pinned(repoDir)]);
+    const tenantNs = computeTenantNamespace({
+      baseUrl: "https://api.mindgraph.cloud",
+      orgId: "org-1",
+      credKind: "api_key",
+      principalId: "p-offline-fallback",
+    });
+
+    // SessionStart registers peer offline.
+    await runLocalPeerHookFallback(
+      { session_id: "s-off", cwd: repoDir, hook_event_name: "SessionStart" },
+      decision,
+      { harness: "claude-code", peerSocketPath: sockPath, peerTenantNs: tenantNs, peerEnv: env, runtimeDir },
+    );
+
+    // PreToolUse records tool_use_id in call-ledger offline!
+    const pre = await runLocalPeerHookFallback(
+      {
+        session_id: "s-off",
+        cwd: repoDir,
+        hook_event_name: "PreToolUse",
+        tool_name: "mcp__mindgraph__mindgraph_peers",
+        tool_use_id: "toolu_offline_1",
+        tool_input: { action: "inbox" },
+      },
+      decision,
+      { harness: "claude-code", peerSocketPath: sockPath, peerTenantNs: tenantNs, peerEnv: env, runtimeDir },
+    );
+    expect(pre.output.kind).toBe("rewrite");
+    const resolved = resolvePendingCallByToolUseId("toolu_offline_1", { runtimeDir, consume: true });
+    expect(resolved?.harnessSessionId).toBe("s-off");
+
+    // Register sender & send a reply_expected message to s-off.
+    await queryShellDaemon(sockPath, {
+      id: 1,
+      method: "register_peer",
+      params: { tenant_ns: tenantNs, harness_session_id: "s-other", harness: "codex", repo: "r", branch: "main" },
+    });
+    const listRes = await queryShellDaemon<{ peers: Array<{ peer_id: string }> }>(sockPath, {
+      id: 2,
+      method: "list_peers",
+      params: { tenant_ns: tenantNs, caller_session_id: "s-other" },
+    });
+    const targetId = listRes.ok ? listRes.result.peers[0].peer_id : "";
+    await queryShellDaemon(sockPath, {
+      id: 3,
+      method: "send_peer_message",
+      params: { tenant_ns: tenantNs, from_session_id: "s-other", to_peer_id: targetId, text: "Offline Stop check", reply_expected: true },
+    });
+
+    // Stop fallback returns block with the peer message!
+    const stopRes = await runLocalPeerHookFallback(
+      { session_id: "s-off", cwd: repoDir, hook_event_name: "Stop", stop_hook_active: false },
+      decision,
+      { harness: "claude-code", peerSocketPath: sockPath, peerTenantNs: tenantNs, peerEnv: env, runtimeDir },
+    );
+    expect(stopRes.output.kind).toBe("block");
+    if (stopRes.output.kind === "block") expect(stopRes.output.reason).toContain("Offline Stop check");
+
+    // SessionEnd fallback unregisters s-off.
+    await runLocalPeerHookFallback(
+      { session_id: "s-off", cwd: repoDir, hook_event_name: "SessionEnd" },
+      decision,
+      { harness: "claude-code", peerSocketPath: sockPath, peerTenantNs: tenantNs, peerEnv: env, runtimeDir },
+    );
+    const afterEnd = await queryShellDaemon<{ peers: unknown[] }>(sockPath, {
+      id: 4,
+      method: "list_peers",
+      params: { tenant_ns: tenantNs, caller_session_id: "s-other" },
+    });
+    expect(afterEnd.ok && afterEnd.result.peers).toHaveLength(0);
+  });
+
+  it("peers watch reconnects with backoff and re-registers after daemon restart (D2.3)", async () => {
+    const dir = makeTempDir("mg-watch-reconn-");
+    const sockPath = path.join(dir, "shell.sock");
+    const repoDir = makeRepoDir();
+    const realRepo = fs.realpathSync.native(repoDir);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      MINDGRAPH_HOME: dir,
+      MINDGRAPH_RUNTIME_DIR: dir,
+      MINDGRAPH_API_KEY: "mg_test_not_real",
+      MINDGRAPH_BASE_URL: "https://api.mindgraph.cloud",
+    };
+    delete env.XDG_RUNTIME_DIR;
+    writeConsent(
+      (store) => {
+        store.roots = [
+          {
+            kind: "repo",
+            root: realRepo,
+            consented_at: new Date().toISOString(),
+            version: "0.42.0",
+            repositories: [{ root: realRepo, repo_id: "demo", space_uid: "space:repo:demo" }],
+          },
+        ];
+      },
+      { env },
+    );
+
+    const daemon1 = createShellDaemon({
+      env,
+      socketPath: sockPath,
+      getConnectionStatus: () => ({ connected: false, authMode: "none" }),
+      ephemeral: true,
+    });
+    await daemon1.start();
+
+    let daemon2: ShellDaemon | undefined;
+    const watchOut: string[] = [];
+    const watchPromise = runPeersCli(["watch", "--session", "reconn-sess", "--timeout", "10"], {
+      cwd: realRepo,
+      env,
+      stdin: { isTTY: false },
+      stdout: { isTTY: false },
+      out: (l) => watchOut.push(l),
+      err: () => {},
+      watchReconnectBaseMs: 30,
+      broker: {
+        socketPath: sockPath,
+        spawnBroker: async (sp) => {
+          daemon2 = createShellDaemon({
+            env,
+            socketPath: sp,
+            getConnectionStatus: () => ({ connected: false, authMode: "none" }),
+            ephemeral: true,
+          });
+          await daemon2.start();
+          cleanups.push(() => daemon2?.stop());
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    // Stop daemon1 while watch is subscribed -> watch must reconnect, spawn daemon2, and re-register!
+    await daemon1.stop();
+    await new Promise((r) => setTimeout(r, 200));
+
+    const ns = resolveLocalTenantNamespace(env);
+    const listAfter = await queryShellDaemon<{ peers: Array<{ peer_id: string; delivery_mode: string }> }>(sockPath, {
+      id: 1,
+      method: "list_peers",
+      params: { tenant_ns: ns, include_self: true },
+    });
+    expect(listAfter.ok).toBe(true);
+    if (!listAfter.ok) return;
+    expect(listAfter.result.peers).toHaveLength(1);
+    expect(listAfter.result.peers[0].delivery_mode).toBe("listening");
+
+    await queryShellDaemon(sockPath, {
+      id: 2,
+      method: "register_peer",
+      params: { tenant_ns: ns, harness_session_id: "sender-r", harness: "claude-code", repo: "demo", branch: "main" },
+    });
+    await queryShellDaemon(sockPath, {
+      id: 3,
+      method: "send_peer_message",
+      params: { tenant_ns: ns, from_session_id: "sender-r", to_peer_id: listAfter.result.peers[0].peer_id, text: "Delivered after reconnect!" },
+    });
+
+    const code = await watchPromise;
+    expect(code).toBe(0);
+    expect(watchOut.join("\n")).toContain("Delivered after reconnect!");
   });
 });

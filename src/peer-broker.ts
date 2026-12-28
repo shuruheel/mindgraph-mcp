@@ -926,6 +926,18 @@ export class PeerBroker {
     }
     const threadKey = `${tenantNs}\0${threadId}`;
     const existingThread = this.threads.get(threadKey);
+    if (existingThread) {
+      const [p0, p1] = existingThread.participants;
+      const samePair =
+        (p0 === sender.harnessSessionId && p1 === target.harnessSessionId) ||
+        (p0 === target.harnessSessionId && p1 === sender.harnessSessionId);
+      if (!samePair) {
+        throw new PeerBrokerError(
+          "thread_not_found",
+          `Thread ${threadId} belongs to a different peer pair.`,
+        );
+      }
+    }
     if (!existingThread && this.threads.size >= MAX_THREADS_PER_BROKER) {
       throw new PeerBrokerError(
         "thread_capacity_reached",

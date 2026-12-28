@@ -56,6 +56,7 @@ import {
 import {
   ackPeerDelivery,
   drainLocalPeerPrompt,
+  runLocalPeerHookFallback,
   type PeerDeliveryAck,
 } from "./hook-core.js";
 import { resolveLocalTenantNamespace } from "./peer-client.js";
@@ -1289,11 +1290,27 @@ async function main(): Promise<void> {
         if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
         break;
       }
+      const emitLocalFallbackAndExit = async (): Promise<void> => {
+        const local = await runLocalPeerHookFallback(input, decision, {
+          harness: hookHarness,
+          peerTenantNs,
+          preDrainedPeers,
+        });
+        const payload = wire(local.output);
+        if (local.ack) {
+          process.stdout.write(`${JSON.stringify(payload)}\n`, () => {
+            void ackPeerDelivery(local.ack, 100).finally(() => process.exit(0));
+          });
+        } else {
+          process.stdout.write(`${JSON.stringify(payload)}\n`);
+        }
+      };
       let creds;
       try {
         // A hook never refreshes the token: it runs often and may be killed
         // at any moment, and the shell service renews the token ahead of
-        // expiry. An expired one fails open (`token-expired`).
+        // expiry. An expired one fails open (`token-expired`), while local
+        // peer hook paths still run offline.
         creds = await resolveDesktopCredentials(process.env, { refresh: "never" });
         // A sign-in that could not be renewed fails open like any refresh failure.
         if (creds.problem) throw new Error(creds.problemDetail || `MindGraph sign-in is not usable (${creds.problem})`);
@@ -1304,7 +1321,7 @@ async function main(): Promise<void> {
           harness: hookHarness,
         });
         console.error(`mindgraph-hook: ${message}`);
-        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
+        await emitLocalFallbackAndExit();
         break;
       }
       const hookApiKey = creds.apiKey;
@@ -1324,7 +1341,7 @@ async function main(): Promise<void> {
       }
       if (!hookApiKey && !isLoopbackUrl(hookBaseUrl)) {
         recordHookHealth(hookHarness, "no-api-key");
-        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
+        await emitLocalFallbackAndExit();
         break;
       }
       const authenticated = watchAuthenticatedSuccess(hookBaseUrl);

@@ -142,6 +142,11 @@ function peerOk(text: string, structuredContent: Record<string, unknown>): PeerT
   };
 }
 
+function combineWaitSignal(signal: AbortSignal | undefined, timeoutMs: number): number | AbortSignal {
+  if (!signal) return timeoutMs;
+  return AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+}
+
 function quickGitBranch(dir: string): string {
   try {
     return execFileSync("git", ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"], {
@@ -422,7 +427,7 @@ export async function handlePeersTool(
               wait_seconds: rawWait,
             },
           },
-          runtime.signal ?? rpcTimeoutMs,
+          combineWaitSignal(runtime.signal, rpcTimeoutMs),
         );
         if (!resp.ok) {
           return peerError(resp.error.code ?? "broker_error", resp.error.message ?? `${action} failed.`);
@@ -527,7 +532,7 @@ export async function handlePeersTool(
                 : {}),
             },
           },
-          runtime.signal ?? timeoutMs + 3_000,
+          combineWaitSignal(runtime.signal, timeoutMs + 3_000),
         );
         if (!resp.ok) {
           return peerError(resp.error.code ?? "broker_error", resp.error.message ?? "wait failed.");

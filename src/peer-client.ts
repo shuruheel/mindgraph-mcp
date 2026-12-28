@@ -268,22 +268,6 @@ export function resolveLocalTenantNamespace(
   env: NodeJS.ProcessEnv = process.env,
   explicit: TenantNamespaceInputs = {},
 ): string {
-  // 1. Desktop OAuth sign-in when desktopAuth is enabled or device-auth.json is present without an explicit API key override.
-  const explicitApiKey = explicit.apiKey?.trim() || "";
-  const hasDeviceAuth = Boolean(loadDeviceAuth(env));
-  if ((explicit.desktopAuth || (!explicitApiKey && hasDeviceAuth)) && hasDeviceAuth) {
-    const { status, key } = desktopSignIn(env, explicit.baseUrl || DEFAULT_BASE_URL);
-    if (status.authMode === "device_grant" && key) {
-      return computeTenantNamespace({
-        baseUrl: status.baseUrl || explicit.baseUrl || DEFAULT_BASE_URL,
-        orgId: explicit.orgId ?? status.orgId,
-        credKind: "device_grant",
-        principalId: key,
-      });
-    }
-  }
-
-  // 2. Explicit or stored API key.
   let hookBaseUrl: string | undefined;
   let hookApiKey: string | undefined;
   let hookOrgId: string | undefined;
@@ -296,10 +280,30 @@ export function resolveLocalTenantNamespace(
     // Ignore when config dir is unavailable.
   }
 
-  const apiKey = explicitApiKey || env.MINDGRAPH_API_KEY || hookApiKey || "";
+  const hasDeviceAuth = Boolean(loadDeviceAuth(env));
+  const useDesktopAuth = explicit.desktopAuth === true || env.MINDGRAPH_DESKTOP_AUTH === "1";
+  const envOrExplicitApiKey = explicit.apiKey?.trim() || env.MINDGRAPH_API_KEY?.trim() || "";
+
+  // Canonical precedence shared identically by MCP server, hooks, and CLI:
+  // 1. Desktop OAuth when desktopAuth is explicitly active (desktop-agent),
+  //    OR when no env/explicit API key overrides device-auth.json.
+  if (hasDeviceAuth && (useDesktopAuth || !envOrExplicitApiKey)) {
+    const { status, key } = desktopSignIn(env, explicit.baseUrl || env.MINDGRAPH_BASE_URL || hookBaseUrl || DEFAULT_BASE_URL);
+    if (status.authMode === "device_grant" && key) {
+      return computeTenantNamespace({
+        baseUrl: status.baseUrl || explicit.baseUrl || env.MINDGRAPH_BASE_URL || hookBaseUrl || DEFAULT_BASE_URL,
+        orgId: explicit.orgId ?? status.orgId,
+        credKind: "device_grant",
+        principalId: key,
+      });
+    }
+  }
+
   const baseUrl = explicit.baseUrl || env.MINDGRAPH_BASE_URL || hookBaseUrl || DEFAULT_BASE_URL;
   const orgId = explicit.orgId ?? env.MINDGRAPH_ORG_ID ?? hookOrgId;
+  const apiKey = envOrExplicitApiKey || hookApiKey || "";
 
+  // 2. Explicit, env, or hooks.json API key.
   if (apiKey) {
     const principalId = crypto.createHash("sha256").update(apiKey).digest("hex");
     return computeTenantNamespace({
