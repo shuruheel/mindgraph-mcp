@@ -873,13 +873,17 @@ export class PeerBroker {
     for (const peer of this.peers.values()) {
       if (peer.tenantNs !== tenantNs) continue;
       if (peer.pid !== undefined && peer.pid > 1 && !this.pidAlive(peer.pid)) continue;
+      const effectiveState: PeerRunState =
+        peer.runState === "active" && t - peer.lastHookActivityMs < ACTIVE_TURN_DECAY_MS
+          ? "active"
+          : "idle";
       out.push({
         session_key: peer.harnessSessionId,
         harness: peer.harness,
         host_label: peer.deviceLabel,
         repo_id: peer.repo,
         branch: peer.branch,
-        state: peer.runState,
+        state: effectiveState,
         ...(peer.focus ? { current_step: peer.focus } : {}),
         peer_delivery_mode: this.computeDeliveryMode(peer, t),
         observed_at: Math.floor(peer.lastSeenMs / 1000),
@@ -964,6 +968,19 @@ export class PeerBroker {
     }
 
     const remoteKey = remoteParticipantKey(fromDeviceId, fromSessionId);
+    const threadKey = `${tenantNs}\0${rawThreadId}`;
+    const existingThread = this.threads.get(threadKey);
+    if (existingThread) {
+      const [p0, p1] = existingThread.participants;
+      const samePair =
+        (p0 === target.harnessSessionId && p1 === remoteKey) ||
+        (p0 === remoteKey && p1 === target.harnessSessionId);
+      if (!samePair) {
+        // Never allow an inbound remote message to hijack an existing thread owned by another pair.
+        return { accepted: false, reason: "thread_collision" };
+      }
+    }
+
     const pk = pairKey(tenantNs, target.harnessSessionId, remoteKey);
     const currentPairSends = this.pairSends.get(pk) ?? 0;
     if (currentPairSends >= MAX_AUTONOMOUS_HOPS) {
@@ -982,8 +999,6 @@ export class PeerBroker {
     const fromBranch = typeof p.from_branch === "string" ? strParam(p.from_branch, 128) : "";
     const replyExpected = p.reply_expected !== false;
 
-    const threadKey = `${tenantNs}\0${rawThreadId}`;
-    const existingThread = this.threads.get(threadKey);
     const remoteEndpoint: RemoteThreadEndpoint = {
       peerId: fromPeerId,
       deviceId: fromDeviceId,

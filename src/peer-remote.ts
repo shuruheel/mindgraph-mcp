@@ -529,7 +529,8 @@ export function createPeerRemoteClient(opts: PeerRemoteClientOptions): PeerRemot
       handled.reason === "peer_not_found" ||
       handled.reason === "hop_limit_reached" ||
       handled.reason === "recipient_mailbox_full" ||
-      handled.reason === "invalid_payload"
+      handled.reason === "invalid_payload" ||
+      handled.reason === "thread_collision"
     ) {
       const reason = handled.reason === "peer_not_found" ? "session_not_found" : handled.reason;
       void ackRemoteCommand(token, cmd.command_id, "rejected", { reason });

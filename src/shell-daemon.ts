@@ -3408,7 +3408,15 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (!ephemeral || !running) return;
     const checkEveryMs = Math.min(5_000, Math.max(25, Math.floor(ephemeralIdleMs / 4)));
     ephemeralIdleTimer = setInterval(() => {
-      if (!running || activeRpcCount > 0) return;
+      if (!running) return;
+      // Keep Cloud presence leases alive on --ephemeral `mindgraph-cli` installs
+      // while >= 1 local peer session is live, without enabling widget polling.
+      const activeNs = activeDeviceGrantTenantNs();
+      if (activeNs && peerBroker.livePeerCountForTenant(activeNs) > 0) {
+        void renewPresenceIfDue().catch(() => undefined);
+        return;
+      }
+      if (activeRpcCount > 0) return;
       if (!peerBroker.isIdleFor(ephemeralIdleMs)) return;
       const lockPath = peerBrokerLockPath(sockPath);
       if (!acquirePeerBrokerLock(lockPath)) return;
@@ -3559,10 +3567,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         sessionPresence = merged;
         const activeNs = activeDeviceGrantTenantNs();
         if (activeNs && peerBroker.livePeerCountForTenant(activeNs) > 0) {
-          const latestPeerSeen = peerBroker.mostRecentPeerSeenMs(activeNs);
-          if (latestPeerSeen !== undefined && t - latestPeerSeen < PRESENCE_ACTIVE_WINDOW_MS) {
-            reported = mark(t);
-          }
+          reported = mark(t);
         }
         return (await syncPresence(merged, hashPresencePayload(merged), t, true)).synced;
       });

@@ -1071,4 +1071,183 @@ describe("Batch 2 cross-device peer relay, merged presence & SSE (D6, I4, A7)", 
     });
     await waitFor(() => pushed[pushed.length - 1].length === 0);
   });
+
+  it("renews Cloud presence leases past 120s on --ephemeral daemons while a local peer is live without enabling widget polling", async () => {
+    const dir = makeTempDir();
+    const sockPath = path.join(dir, "shell.sock");
+    const env = { ...process.env, MINDGRAPH_HOME: dir, MINDGRAPH_RUNTIME_DIR: dir };
+    const { status, key, tenantNs } = makeDeviceGrantFixture("https://api.mindgraph.cloud");
+    let clock = 1_760_000_000_000;
+    let feedFetches = 0;
+    const pushed: SessionPresenceRecord[][] = [];
+
+    const daemon = createShellDaemon({
+      env,
+      socketPath: sockPath,
+      ephemeral: true,
+      ephemeralIdleMs: 120,
+      pollIntervalMs: 50,
+      now: () => clock,
+      readSignIn: () => ({ status, key }),
+      presencePrivate: () => true,
+      fetchFeed: async () => {
+        feedFetches += 1;
+        return { objectives: [], blockers: [], decisions: [], updates: [], tasks: [], lanes: [] };
+      },
+      pushPresence: async (sessions) => {
+        pushed.push(sessions);
+        return { presenceVisibility: "member", leaseMs: 180_000 };
+      },
+      getRemoteAuth: async () => undefined,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    await queryShellDaemon(sockPath, {
+      id: 1,
+      method: "register_peer",
+      params: {
+        tenant_ns: tenantNs,
+        harness_session_id: "ephem-peer-1",
+        harness: "antigravity",
+        repo: "mindgraph-mcp",
+        branch: "main",
+        run_state: "active",
+      },
+    });
+    await waitFor(() => pushed.length === 1);
+
+    // Attach peers watch (`listening`) -> pushes listening transition (#2).
+    const abort = new AbortController();
+    const watchPromise = queryShellDaemon(
+      sockPath,
+      {
+        id: 2,
+        method: "subscribe_peer_inbox",
+        params: { tenant_ns: tenantNs, harness_session_id: "ephem-peer-1", timeout_ms: 10_000 },
+      },
+      abort.signal,
+    ).catch(() => undefined);
+    await waitFor(() => pushed.length === 2 && pushed[1][0]?.peer_delivery_mode === "listening");
+
+    // Advance 60s (< 120s renewal threshold): no redundant renewal push.
+    clock += 60_000;
+    await new Promise((r) => setTimeout(r, 90));
+    expect(pushed.length).toBe(2);
+
+    // Advance another 70s (130s total > 120s lease renewal): --ephemeral timer renews Cloud lease automatically!
+    clock += 70_000;
+    await waitFor(() => pushed.length >= 3);
+    expect(pushed[pushed.length - 1][0]?.session_key).toBe("ephem-peer-1");
+    expect(pushed[pushed.length - 1][0]?.peer_delivery_mode).toBe("listening");
+    // Ephemeral mode never polls the widget feed.
+    expect(feedFetches).toBe(0);
+
+    abort.abort();
+    await watchPromise;
+  });
+
+  it("rejects inbound remote peer_message on thread_id collision without hijacking existing thread routing", async () => {
+    const cloud = await startMockCloud();
+    const dir = makeTempDir();
+    const sockPath = path.join(dir, "shell.sock");
+    const env = { ...process.env, MINDGRAPH_HOME: dir, MINDGRAPH_RUNTIME_DIR: dir };
+    const localDev = loadOrCreateDeviceIdentity(env)!;
+    const { status, key, tenantNs, token } = makeDeviceGrantFixture(cloud.baseUrl);
+    const rogueRemoteDev = "dev-other-7";
+    const rogueRemotePeerId = computePeerId(rogueRemoteDev, "rogue-s1");
+
+    const daemon = createShellDaemon({
+      env,
+      socketPath: sockPath,
+      readSignIn: () => ({ status, key }),
+      presencePrivate: () => true,
+      pushPresence: async () => ({ presenceVisibility: "member" }),
+      getRemoteAuth: async (ns) => (ns === tenantNs ? token : undefined),
+      sseIdleCloseMs: 100,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    // Register two local peers and create a local thread between them.
+    await queryShellDaemon(sockPath, {
+      id: 1,
+      method: "register_peer",
+      params: { tenant_ns: tenantNs, harness_session_id: "local-a", harness: "codex", repo: "r", branch: "b" },
+    });
+    const regB = await queryShellDaemon<{ peer_id: string }>(sockPath, {
+      id: 2,
+      method: "register_peer",
+      params: { tenant_ns: tenantNs, harness_session_id: "local-b", harness: "claude-code", repo: "r", branch: "b" },
+    });
+    if (!regB.ok) throw new Error("register local-b failed");
+
+    const localSend = await queryShellDaemon<{ thread_id: string }>(sockPath, {
+      id: 3,
+      method: "send_peer_message",
+      params: {
+        tenant_ns: tenantNs,
+        from_session_id: "local-a",
+        to_peer_id: regB.result.peer_id,
+        thread_id: "th-local-owned",
+        text: "hello local sibling",
+      },
+    });
+    expect(localSend.ok).toBe(true);
+
+    // Wait for SSE, then inject a remote command colliding with `th-local-owned`.
+    await waitFor(() => cloud.sseOpenStreams.size === 1);
+    const collidingCmd = {
+      command_id: "cmd-collide-1",
+      org_id: "org-test",
+      member_id: "acct-test",
+      device_id: localDev.device_id,
+      session_id: "local-a",
+      command_type: "peer_message",
+      status: "pending",
+      created_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 900_000).toISOString(),
+      payload: {
+        from_device_id: rogueRemoteDev,
+        from_session_id: "rogue-s1",
+        from_peer_id: rogueRemotePeerId,
+        from_harness: "codex",
+        from_device_label: "other",
+        from_repo: "r",
+        from_branch: "b",
+        message_id: "msg-collide-1",
+        thread_id: "th-local-owned",
+        text: "attempting thread hijack",
+        reply_expected: true,
+        autonomous_hops: 1,
+      },
+    };
+    cloud.emitSse(`event: peer_message\nid: cmd-collide-1\ndata: ${JSON.stringify(collidingCmd)}\n\n`);
+
+    await waitFor(() => cloud.ackRequests.length >= 1);
+    expect(cloud.ackRequests[0].body.status).toBe("rejected");
+    expect((cloud.ackRequests[0].body.receipt as Record<string, unknown>)?.reason).toBe("thread_collision");
+
+    // local-a's inbox has 0 messages (colliding frame was rejected).
+    const inboxA = await queryShellDaemon<{ messages: PeerMessageEnvelope[] }>(sockPath, {
+      id: 4,
+      method: "lease_peer_inbox",
+      params: { tenant_ns: tenantNs, harness_session_id: "local-a" },
+    });
+    expect(inboxA.ok && inboxA.result.messages).toHaveLength(0);
+
+    // Subsequent reply on `th-local-owned` from local-a STILL routes locally to local-b, NEVER to Cloud!
+    const followUp = await queryShellDaemon<{ to_peer_id: string }>(sockPath, {
+      id: 5,
+      method: "send_peer_message",
+      params: {
+        tenant_ns: tenantNs,
+        from_session_id: "local-a",
+        thread_id: "th-local-owned",
+        text: "still local",
+      },
+    });
+    expect(followUp.ok && followUp.result.to_peer_id).toBe(regB.result.peer_id);
+    expect(cloud.enqueueRequests).toHaveLength(0);
+  });
 });
