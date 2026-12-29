@@ -9,9 +9,12 @@ import { runClaudeHook, type HookClient } from "../src/claude-hooks.js";
 import { curatorReceiptPath, type CuratorReceipt } from "../src/curator-receipts.js";
 import {
   acquireCuratorLock,
+  CURATOR_WATCHDOG_SOURCE,
   CURATOR_WORKER_COMMAND,
+  CURATOR_WORKER_DEADLINE_MS,
   CURATOR_WORKER_LOCK_STALE_MS,
   CURATOR_WORKER_MAX_TURNS,
+  CURATOR_WORKER_REQUEST_TIMEOUT_MS,
   curatorLockHeld,
   parseCuratorWorkerArgv,
   releaseCuratorLock,
@@ -71,6 +74,37 @@ function lockFilesIn(runtimeDir: string): string[] {
     return [];
   }
 }
+
+describe("curator worker deadline", () => {
+  const child = (ms: number, main: string) =>
+    spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `new (require("node:worker_threads").Worker)(${JSON.stringify(CURATOR_WATCHDOG_SOURCE)}, { eval: true, workerData: ${ms} }).unref(); ${main}`,
+      ],
+      { timeout: 20_000, killSignal: "SIGTERM" },
+    );
+
+  it("ends a worker whose main thread is blocked", () => {
+    // SIGTERM here would mean the test's own timeout ended it.
+    expect(child(300, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);").signal).toBe("SIGKILL");
+  });
+
+  it("ends a worker that waits forever without blocking", () => {
+    expect(child(300, "setInterval(() => {}, 1000);").signal).toBe("SIGKILL");
+  });
+
+  it("does not keep a finished worker alive", () => {
+    const done = child(60_000, "");
+    expect(done.signal).toBeNull();
+    expect(done.status).toBe(0);
+  });
+
+  it("leaves time for the most turns at the full request deadline", () => {
+    expect(CURATOR_WORKER_DEADLINE_MS).toBeGreaterThan(CURATOR_WORKER_MAX_TURNS * CURATOR_WORKER_REQUEST_TIMEOUT_MS);
+  });
+});
 
 describe("background curator dispatch", () => {
   let dir: string;

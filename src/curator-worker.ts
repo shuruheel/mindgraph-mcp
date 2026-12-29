@@ -2,6 +2,7 @@ import { spawn as nodeSpawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 
 /** Background dispatch of the per-turn session curator.
  *
@@ -16,7 +17,10 @@ import path from "node:path";
  * One worker per session at a time: an exclusive lock file (mode 0600) in the
  * hook's runtime directory, refreshed after every committed turn and taken
  * over when its process is gone or it has not been refreshed for
- * `CURATOR_WORKER_LOCK_STALE_MS`. */
+ * `CURATOR_WORKER_LOCK_STALE_MS`. Taking over a lock does not stop the worker
+ * that held it, so every worker also ends itself after
+ * `CURATOR_WORKER_DEADLINE_MS`; stuck workers would otherwise pile up, one
+ * more each time a hook found the lock stale. */
 
 export type CuratorDispatch = "background" | "sync";
 
@@ -30,6 +34,28 @@ export const CURATOR_WORKER_MAX_TURNS = 50;
 export const CURATOR_WORKER_MAX_PASSES = 8;
 /** A lock not refreshed for this long belongs to a worker that is stuck. */
 export const CURATOR_WORKER_LOCK_STALE_MS = 10 * 60_000;
+/** Longest a worker process may live. Above the 12.5 minutes that the most
+ * turns at the full request deadline take, so only a stuck worker reaches it. */
+export const CURATOR_WORKER_DEADLINE_MS = 15 * 60_000;
+
+/** Runs in its own thread: a timer in the main thread cannot fire while that
+ * thread is blocked. */
+export const CURATOR_WATCHDOG_SOURCE =
+  'setTimeout(() => process.kill(process.pid, "SIGKILL"), require("node:worker_threads").workerData);';
+
+/** End this process after `ms`, even when its main thread is blocked. Does
+ * not keep the process alive. Turns are committed one by one, so the next
+ * worker continues after the last one handled. Never throws. */
+export function startCuratorWatchdog(ms = CURATOR_WORKER_DEADLINE_MS): Worker | undefined {
+  try {
+    const watchdog = new Worker(CURATOR_WATCHDOG_SOURCE, { eval: true, workerData: ms });
+    watchdog.on("error", () => {});
+    watchdog.unref();
+    return watchdog;
+  } catch {
+    return undefined;
+  }
+}
 
 export function parseCuratorDispatch(value: unknown): CuratorDispatch | undefined {
   return value === "background" || value === "sync" ? value : undefined;

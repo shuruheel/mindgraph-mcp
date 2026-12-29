@@ -1,13 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runClaudeHook, type HookClient } from "../src/claude-hooks.js";
 import { previewCapture, readHookStats } from "../src/hook-core.js";
 import {
+  buildCuratorTurnRequests,
   extractTranscriptTurns,
   PROMPT_RECALL_HEADER,
   promptRecallQuery,
+  readTranscriptSince,
   recallTermOverlap,
   redactSecrets,
   renderPromptRecall,
@@ -408,5 +410,38 @@ describe("installer: prompt recall and capture flags", () => {
     const settings = read(path.join(project, ".claude", "settings.json"));
     expect(settings.hooks.UserPromptSubmit).toBeUndefined();
     expect(settings.hooks.PreCompact).toHaveLength(1);
+  });
+});
+
+describe("reading a long transcript", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = tempDir();
+  });
+
+  it("reads only what follows the offset", () => {
+    // Sparse, and larger than fs.readFileSync accepts, so a whole-file read throws.
+    const file = path.join(dir, "long.jsonl");
+    const offset = 3 * 1024 ** 3;
+    fs.writeFileSync(file, "");
+    fs.truncateSync(file, offset);
+    const user = `${JSON.stringify({ type: "user", message: { content: "We decided to keep é in names." } })}\n`;
+    const assistant = `${JSON.stringify({ type: "assistant", message: { content: "Noted." } })}\n`;
+    fs.appendFileSync(file, `${user}${assistant}{"type":"user","mess`);
+    const end = offset + Buffer.byteLength(user + assistant);
+
+    expect(readTranscriptSince(file, offset)).toEqual({ text: user + assistant, nextOffset: end });
+    expect(readTranscriptSince(file, end)).toEqual({ text: "", nextOffset: end });
+    const prepared = buildCuratorTurnRequests(file, "sess-long", offset, { spaceUid: "space-1", dryRun: true, shadow: true });
+    expect(prepared.nextOffset).toBe(end);
+    expect(prepared.requests).toHaveLength(1);
+    expect(prepared.requests[0].endOffset).toBe(end);
+  });
+
+  it("starts over when the transcript shrank below the offset", () => {
+    const file = path.join(dir, "short.jsonl");
+    const line = `${JSON.stringify({ type: "user", message: { content: "Hello there" } })}\n`;
+    fs.writeFileSync(file, line);
+    expect(readTranscriptSince(file, 10_000)).toEqual({ text: line, nextOffset: Buffer.byteLength(line) });
   });
 });
