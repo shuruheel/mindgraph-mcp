@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Stuck curator workers no longer pile up.** A background session curator worker now ends itself after 15 minutes, even when it is blocked. Before, a worker that got stuck stayed in memory, and a later hook could start another beside it. The next worker continues after the last turn handled.
+- Hooks and the curator worker read only the new part of a session transcript instead of loading the whole file each time, which took hundreds of megabytes of memory in long sessions.
+
 ## 0.42.0 (2026-12-21)
 
 Context and topic reads now return direct matches unless you ask for graph neighbors. Codex sessions can opt in to prompt recall from a repository's pinned Space. On Omarchy, the background service can send session presence to MindGraph Cloud, but only when Cloud says who can read it.

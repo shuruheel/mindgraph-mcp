@@ -279,6 +279,28 @@ export function renderTranscript(turns: TranscriptTurn[]): string {
   return start >= 0 ? tail.slice(start + 2) : tail;
 }
 
+/** The bytes of `file` from `offset` to its end, and the offset they start at
+ * (0 for a file that shrank below `offset`). Only those bytes are read:
+ * transcripts of long sessions reach hundreds of megabytes, and every hook
+ * and worker pass reads one. */
+function readFileFrom(file: string, offset: number): { buffer: Buffer; start: number } {
+  const fd = fs.openSync(file, "r");
+  try {
+    const { size } = fs.fstatSync(fd);
+    const start = offset > size ? 0 : offset;
+    const buffer = Buffer.alloc(size - start);
+    let filled = 0;
+    while (filled < buffer.length) {
+      const count = fs.readSync(fd, buffer, filled, buffer.length - filled, start + filled);
+      if (count === 0) break; // Truncated while it was read.
+      filled += count;
+    }
+    return { buffer: buffer.subarray(0, filled), start };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Read complete JSONL lines appended after `offset` bytes. Returns the text
  * and the new offset (end of the last complete line). A transcript that
  * shrank below the stored offset (rewritten file) is read from the start. */
@@ -286,13 +308,12 @@ export function readTranscriptSince(
   file: string,
   offset = 0,
 ): { text: string; nextOffset: number } {
-  const buffer = fs.readFileSync(file);
-  const start = offset > buffer.length ? 0 : offset;
+  const { buffer, start } = readFileFrom(file, offset);
   const lastNewline = buffer.lastIndexOf(0x0a);
-  if (lastNewline < start) return { text: "", nextOffset: start };
+  if (lastNewline < 0) return { text: "", nextOffset: start };
   return {
-    text: buffer.subarray(start, lastNewline + 1).toString("utf8"),
-    nextOffset: lastNewline + 1,
+    text: buffer.subarray(0, lastNewline + 1).toString("utf8"),
+    nextOffset: start + lastNewline + 1,
   };
 }
 
@@ -556,13 +577,12 @@ function extractTranscriptTurnsWithOffsets(
   file: string,
   offset = 0,
 ): { turns: OffsetTranscriptTurn[]; nextOffset: number } {
-  const buffer = fs.readFileSync(file);
-  const start = offset > buffer.length ? 0 : offset;
+  const { buffer, start } = readFileFrom(file, offset);
   const lastNewline = buffer.lastIndexOf(0x0a);
-  if (lastNewline < start) return { turns: [], nextOffset: start };
+  if (lastNewline < 0) return { turns: [], nextOffset: start };
 
   const turns: OffsetTranscriptTurn[] = [];
-  let pos = start;
+  let pos = 0; // Within `buffer`; the offsets returned are within the file.
   while (pos <= lastNewline) {
     const lineStart = pos;
     const nl = buffer.indexOf(0x0a, pos);
@@ -584,9 +604,9 @@ function extractTranscriptTurnsWithOffsets(
     if (!raw) continue;
     const text = stripHarnessNoise(raw);
     if (!text) continue;
-    turns.push({ role: entry.type, text, startOffset: lineStart, endOffset: lineEnd });
+    turns.push({ role: entry.type, text, startOffset: start + lineStart, endOffset: start + lineEnd });
   }
-  return { turns, nextOffset: lastNewline + 1 };
+  return { turns, nextOffset: start + lastNewline + 1 };
 }
 
 function pairOffsetTranscriptTurns(

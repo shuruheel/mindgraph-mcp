@@ -68,6 +68,7 @@ import {
   CURATOR_WORKER_REQUEST_TIMEOUT_MS,
   parseCuratorWorkerArgv,
   spawnCuratorWorker,
+  startCuratorWatchdog,
 } from "./curator-worker.js";
 import { formatScope } from "./action-line.js";
 import { readHookHealth, recordHookFailure, recordHookSuccess } from "./hook-health.js";
@@ -1375,6 +1376,7 @@ async function main(): Promise<void> {
       // Started detached by a hook; never run by people. Nothing it does may
       // reach the session: stdio is ignored and every failure is counted in
       // the session ledger as a fail-open.
+      startCuratorWatchdog();
       await runCuratorWorkerCommand(positionals);
       process.exit(0);
     }
