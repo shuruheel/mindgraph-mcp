@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.43.0 (2026-12-30)
+
+Sibling coding sessions across Claude Code, Codex, and Antigravity can now discover and message each other with `mindgraph_peers` (`list`, `send`, `reply`, `inbox`, `wait`) and `mindgraph-mcp peers [status|watch|pause|resume]`. Peer messaging is ephemeral, tenant-isolated, consent-gated, and creates no knowledge-graph nodes. Cross-device desktop sign-ins relay peer traffic through MindGraph Cloud with automatic local fallback, and Claude Code sessions can opt in to live channel push via `MINDGRAPH_CLAUDE_CHANNEL=1`.
+
+### Added
+
+- **Cross-session peer messaging (`mindgraph_peers`) and `mindgraph-mcp peers` CLI.** Local coding sessions discover and message sibling sessions in the same account through a local broker without writing to the knowledge graph. Supports `list` (filterable by `repo`, `branch`, or `harness`), `send` (with optional bounded `wait_seconds` up to 50 s), `reply`, `inbox`, and `wait` (up to 50 s). The CLI adds `mindgraph-mcp peers status [--verbose] [--json]`, `peers watch [--session <id>] [--timeout <sec>] [--json]`, `peers pause`, and `peers resume` (which requires a human terminal), and `mindgraph-mcp status` now includes a peer summary line. Disabled in evaluation mode (`MINDGRAPH_EVAL=1`).
+- **Antigravity peer hooks (`--harness antigravity`).** Run `mindgraph-mcp install-hooks --harness antigravity [--scope user|project]` (and `uninstall-hooks`) to install peer-only hooks for Antigravity sessions, delivering unread peer messages at invocation and stop boundaries and attributing `mindgraph_peers` calls cleanly across concurrent sessions.
+- **Cross-device Cloud relay.** When signed in with a desktop account across multiple machines, `mindgraph_peers` merges remote sessions into `list` and relays `send` and `reply` messages through MindGraph Cloud with active-gated SSE delivery and automatic fallback to local-only operation when offline or unsigned.
+- **Opt-in Claude Code live channel push (`MINDGRAPH_CLAUDE_CHANNEL=1`).** Off by default. When enabled in local `coding` profile under Claude Code, delivers arriving peer messages live over MCP channel notifications while leaving default MCP protocol negotiation untouched for all other clients and sessions.
+
+### Fixed
+
+- **Codex prompt recall defeat-edge handling.** Prompt recall now retains unchallenged refuting or undercutting evidence nodes while continuing to withhold defeated targets, conflicted nodes, and unresolved evidence.
+
+### Before you upgrade
+
+- Cross-device peer relay requires MindGraph Cloud peer-relay support; single-machine peer messaging works locally without Cloud changes.
+- Claude Code live channel push is off by default; set `MINDGRAPH_CLAUDE_CHANNEL=1` in local `coding` mode to enable it.
+- While `0.43.0` is on the npm `next` tag, run commands with `mindgraph-mcp@0.43.0`.
+
 ## 0.42.0 (2026-12-21)
 
 Context and topic reads now return direct matches unless you ask for graph neighbors. Codex sessions can opt in to prompt recall from a repository's pinned Space. On Omarchy, the background service can send session presence to MindGraph Cloud, but only when Cloud says who can read it.
