@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import {
   DesktopCredentialError,
@@ -18,7 +19,20 @@ import {
 } from "./device-auth.js";
 import { assertEvalBaseUrl, evalMode } from "./eval-guard.js";
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
-import { mindgraphRuntimeDir } from "./hook-env.js";
+import { mindgraphRuntimeDir, stableAgentId } from "./hook-env.js";
+import {
+  PeerBroker,
+  PeerBrokerError,
+  acquirePeerBrokerLock,
+  peerBrokerLockPath,
+  releasePeerBrokerLock,
+} from "./peer-broker.js";
+import { computeTenantNamespace, type PeerDeliveryMode } from "./peer-format.js";
+import {
+  createPeerRemoteClient,
+  parsePeerDeliveryMode,
+  type PeerRemoteClient,
+} from "./peer-remote.js";
 import { clearRuntimeConsentCache, forgetRecognitionsAt, resolveRuntimeConsent } from "./checkout-recognition.js";
 import { loadRecognitionEntries } from "./recognition-store.js";
 import {
@@ -314,6 +328,8 @@ export interface SessionPresenceRecord {
   wk_left: number | null;
   digest: string;
   observed_at: number;
+  peer_delivery_mode?: PeerDeliveryMode;
+  capabilities?: { peer_delivery_mode?: PeerDeliveryMode };
 }
 
 export interface ShellPresenceResponse {
@@ -476,6 +492,25 @@ export interface ShellDaemonOptions {
   /** Re-checks one recognised repository for the hooks (tests); see
    * `refreshRecognitionsIfDue`. */
   refreshRecognition?: (root: string) => Promise<void>;
+  /** Ephemeral local peer broker mode: skips widget polling unless `get_summary`
+   * is called, and exits cleanly with inode-fenced socket unlink after idle. */
+  ephemeral?: boolean;
+  /** Idle duration (ms) before an `--ephemeral` daemon exits (default 60_000). */
+  ephemeralIdleMs?: number;
+  /** Invoked when an `--ephemeral` daemon finishes its idle exit. */
+  onEphemeralExit?: () => void;
+  /** Injectable PID liveness probe for peer GC (tests). */
+  pidAlive?: (pid: number) => boolean;
+  /** Injectable fetch implementation for cross-device peer relay HTTP/SSE (tests). */
+  fetchFn?: typeof fetch;
+  /** Injectable desktop OAuth resolver for cross-device peer relay (tests). */
+  getRemoteAuth?: (tenantNs: string) => Promise<DesktopToken | undefined>;
+  /** Remote peer discovery cache TTL in ms (default 5_000; tests). */
+  remoteCacheTtlMs?: number;
+  /** Idle SSE close delay in ms after last local peer exits (default 60_000; tests). */
+  sseIdleCloseMs?: number;
+  /** Initial SSE reconnect backoff base in ms (default 500; tests). */
+  sseReconnectBaseMs?: number;
 }
 
 export interface ShellDaemon {
@@ -890,6 +925,12 @@ function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
         ? "objective_only"
         : "unassigned";
 
+  const peerDeliveryMode =
+    parsePeerDeliveryMode(raw.peer_delivery_mode) ??
+    (isRecord(raw.capabilities)
+      ? parsePeerDeliveryMode(raw.capabilities.peer_delivery_mode)
+      : undefined);
+
   // Explicitly construct allowlisted fields only (never carries raw `cwd` paths).
   return {
     session_key: sessionKey,
@@ -930,6 +971,12 @@ function sanitizeSessionPresence(raw: unknown): SessionPresenceRecord | null {
     wk_left: boundedPercent(raw.wk_left),
     digest: boundedString(raw.digest, 32),
     observed_at: observedAt,
+    ...(peerDeliveryMode
+      ? {
+          peer_delivery_mode: peerDeliveryMode,
+          capabilities: { peer_delivery_mode: peerDeliveryMode },
+        }
+      : {}),
   };
 }
 
@@ -974,6 +1021,7 @@ function clonePresenceRecords(sessions: SessionPresenceRecord[]): SessionPresenc
     ...s,
     binding: { ...s.binding },
     details: [...s.details],
+    ...(s.capabilities ? { capabilities: { ...s.capabilities } } : {}),
   }));
 }
 
@@ -1382,29 +1430,30 @@ async function defaultPromoteSessionTicket(
   return data;
 }
 
-async function isSocketAlive(sockPath: string): Promise<boolean> {
+async function probeSocketState(sockPath: string): Promise<"alive" | "dead" | "indeterminate"> {
   return new Promise((resolve) => {
     const probe = net.createConnection({ path: sockPath });
     let settled = false;
-    const finish = (alive: boolean) => {
+    const finish = (state: "alive" | "dead" | "indeterminate") => {
       if (settled) return;
       settled = true;
       probe.destroy();
-      resolve(alive);
+      resolve(state);
     };
-    const timer = setTimeout(() => finish(false), 150);
+    const timer = setTimeout(() => finish("indeterminate"), 150);
     probe.once("connect", () => {
       clearTimeout(timer);
-      finish(true);
+      finish("alive");
     });
-    probe.once("error", () => {
+    probe.once("error", (err) => {
       clearTimeout(timer);
-      finish(false);
+      const code = (err as NodeJS.ErrnoException).code;
+      finish(code === "ENOENT" || code === "ECONNREFUSED" ? "dead" : "indeterminate");
     });
   });
 }
 
-async function removeStaleSocket(sockPath: string): Promise<void> {
+async function removeStaleSocket(sockPath: string, ephemeral = false): Promise<void> {
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(sockPath);
@@ -1416,8 +1465,14 @@ async function removeStaleSocket(sockPath: string): Promise<void> {
     throw new Error(`Refusing to bind over symlink at ${sockPath}`);
   }
   if (stat.isSocket()) {
-    if (await isSocketAlive(sockPath)) {
+    const state = await probeSocketState(sockPath);
+    if (state === "alive") {
       throw new Error(`Another MindGraph shell daemon is already listening on ${sockPath}`);
+    }
+    // D2.2: --ephemeral must ONLY unlink/replace on ENOENT/ECONNREFUSED ("dead"),
+    // never on timeout or ECONNRESET ("indeterminate"), so a slow live daemon is never overwritten.
+    if (ephemeral && state !== "dead") {
+      throw new Error(`MindGraph shell daemon at ${sockPath} may still be alive (${state}); refusing to replace socket`);
     }
     fs.rmSync(sockPath, { force: true });
     return;
@@ -1610,8 +1665,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   let server: net.Server | undefined;
   const activeSockets = new Set<net.Socket>();
   let pollTimer: NodeJS.Timeout | undefined;
+  let ephemeralIdleTimer: NodeJS.Timeout | undefined;
+  let boundIno: number | undefined;
+  let activeRpcCount = 0;
   let running = false;
   let disconnected = false;
+  const ephemeral = opts.ephemeral === true;
+  const ephemeralIdleMs = opts.ephemeralIdleMs ?? 60_000;
+  let cockpitPresence: SessionPresenceRecord[] = [];
   let snapshot: ShellSummarySnapshot | undefined;
   let sessionPresence: SessionPresenceRecord[] = [];
   let activeProject: ActiveProjectSummary | null = null;
@@ -1636,6 +1697,158 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   // Which server said it has no work feed, and when to ask it again.
   let feedUnsupported: { baseUrl: string | undefined; recheckAt: number } | undefined;
   let feedAvailable = false;
+
+  const remotePeerClient: PeerRemoteClient = createPeerRemoteClient({
+    env,
+    localDeviceId: deviceId,
+    getAuthForTenant: async (tenantNs: string) => {
+      if (opts.getRemoteAuth) return opts.getRemoteAuth(tenantNs);
+      const { status, key } = readSignIn();
+      if (
+        disconnected ||
+        !status.connected ||
+        status.authMode !== "device_grant" ||
+        !key ||
+        leavingNow(key)
+      ) {
+        return undefined;
+      }
+      if (tenantNsFromSignInKey(key) !== tenantNs) return undefined;
+      if (backgroundBlock()) return undefined;
+      const tok = await getValidDesktopToken(env, { now });
+      return tok && tok.authMode === "device_grant" ? tok : undefined;
+    },
+    onInboundCommand: (tenantNs, cmd) => peerBroker.receiveRemotePeerMessage(tenantNs, cmd),
+    fetchFn: opts.fetchFn,
+    now,
+    cacheTtlMs: opts.remoteCacheTtlMs,
+    sseIdleCloseMs: opts.sseIdleCloseMs,
+    sseReconnectBaseMs: opts.sseReconnectBaseMs,
+    log,
+  });
+
+  function activeDeviceGrantTenantNs(): string | undefined {
+    if (disconnected) return undefined;
+    const { status, key } = readSignIn();
+    if (!status.connected || status.authMode !== "device_grant" || !key || leavingNow(key)) {
+      return undefined;
+    }
+    return tenantNsFromSignInKey(key);
+  }
+
+  function buildMergedPresence(): SessionPresenceRecord[] {
+    const merged = clonePresenceRecords(cockpitPresence);
+    const activeNs = activeDeviceGrantTenantNs();
+    if (!activeNs) return merged;
+
+    const localPeers = peerBroker.exportPresenceForTenant(activeNs);
+    if (localPeers.length === 0) return merged;
+
+    const byKey = new Map<string, number>();
+    for (let i = 0; i < merged.length; i += 1) {
+      byKey.set(merged[i].session_key, i);
+    }
+
+    for (const lp of localPeers) {
+      const existingIdx = byKey.get(lp.session_key);
+      if (existingIdx !== undefined) {
+        // Preserve every Cockpit field and ticket/lane binding untouched;
+        // enrich with allowlisted live `peer_delivery_mode`.
+        merged[existingIdx] = {
+          ...merged[existingIdx],
+          peer_delivery_mode: lp.peer_delivery_mode,
+          capabilities: {
+            ...merged[existingIdx].capabilities,
+            peer_delivery_mode: lp.peer_delivery_mode,
+          },
+        };
+      } else {
+        merged.push({
+          session_key: lp.session_key,
+          mindgraph_session_uid: "",
+          binding: {
+            objective_uid: "",
+            lane_id: "",
+            task_uid: "",
+            binding_mode: "unassigned",
+            binding_kind: "unassigned",
+          },
+          harness: boundedString(lp.harness, 32) || "generic",
+          host_label: boundedString(lp.host_label, 48),
+          repo_id: boundedString(lp.repo_id, 160),
+          branch: boundedString(lp.branch, 64),
+          state: lp.state,
+          alignment: "unassigned",
+          drift_note: "",
+          needs_attention: "none",
+          blocker: "",
+          goal_inferred: "",
+          ...(lp.current_step ? { current_step: boundedString(lp.current_step, 160) } : {}),
+          last_done: "",
+          next_step: "",
+          summary: "",
+          details: [],
+          ctx_used: null,
+          wk_left: null,
+          digest: "",
+          observed_at: lp.observed_at,
+          peer_delivery_mode: lp.peer_delivery_mode,
+          capabilities: { peer_delivery_mode: lp.peer_delivery_mode },
+        });
+      }
+    }
+
+    return merged.slice(0, 64);
+  }
+
+  function handleLocalPeersChanged(changedTenantNs?: string): void {
+    const { status, key } = readSignIn();
+    if (
+      disconnected ||
+      !status.connected ||
+      status.authMode !== "device_grant" ||
+      !key ||
+      leavingNow(key)
+    ) {
+      remotePeerClient.setLocalPeersActive(false, undefined);
+      return;
+    }
+    noteConnection(key);
+    const activeNs = tenantNsFromSignInKey(key);
+    if (!activeNs) {
+      remotePeerClient.setLocalPeersActive(false, undefined);
+      return;
+    }
+    if (changedTenantNs !== undefined && changedTenantNs !== activeNs) return;
+
+    const liveCount = peerBroker.livePeerCountForTenant(activeNs);
+    remotePeerClient.setLocalPeersActive(liveCount > 0, activeNs);
+
+    // Publish the merged authoritative device snapshot on active/idle/listening/detach
+    // transitions (including non-Omarchy `mindgraph-cli` installs).
+    const nowMs = now();
+    const merged = buildMergedPresence();
+    sessionPresence = merged;
+    presenceUpdatedAt = new Date(nowMs).toISOString();
+    presenceUpdatedAtMs = nowMs;
+    reported = mark(nowMs);
+    const payloadHash = hashPresencePayload(merged);
+    presenceQueue = presenceQueue
+      .catch(() => undefined)
+      .then(async () => {
+        await syncPresence(merged, payloadHash, nowMs);
+      });
+  }
+
+  const peerBroker = new PeerBroker({
+    env,
+    localDeviceId: deviceId || stableAgentId(),
+    defaultDeviceLabel: deviceIdentity?.display_name || os.hostname() || "local",
+    now,
+    pidAlive: opts.pidAlive,
+    remoteBridge: remotePeerClient,
+    onLocalPeersChanged: handleLocalPeersChanged,
+  });
 
   // The daemon owns the cadence of every background call to Cloud.
   // The key of the sign-in last read from disk (`desktopSignInKey`). It
@@ -1701,8 +1914,53 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     logged.clear();
   }
 
+  function tenantNsFromSignInKey(key: string): string | undefined {
+    try {
+      const parts = JSON.parse(key) as unknown;
+      if (!Array.isArray(parts) || parts.length < 6) return undefined;
+      const [authMode, baseUrl, orgId, , , apiKeyHash] = parts as string[];
+      if (authMode === "device_grant") {
+        return computeTenantNamespace({
+          baseUrl: baseUrl || "https://api.mindgraph.cloud",
+          orgId: orgId || undefined,
+          credKind: "device_grant",
+          principalId: key,
+        });
+      }
+      if (authMode === "api_key") {
+        return computeTenantNamespace({
+          baseUrl: baseUrl || "https://api.mindgraph.cloud",
+          orgId: orgId || undefined,
+          credKind: "api_key",
+          principalId: apiKeyHash || key,
+        });
+      }
+      if (authMode === "loopback") {
+        return computeTenantNamespace({
+          baseUrl: baseUrl || "http://127.0.0.1",
+          orgId: orgId || undefined,
+          credKind: "loopback",
+          principalId: "loopback",
+        });
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   function noteConnection(key: string): void {
-    if (connectionKey !== undefined && connectionKey !== key) resetCloudState();
+    if (connectionKey !== undefined && connectionKey !== key) {
+      resetCloudState();
+      // D1.1: When switching desktop accounts (not a same-sign-in refresh/id backfill),
+      // immediately drop the previous account's peer registrations, leases, and active waits.
+      if (!sameSignIn(connectionKey, key)) {
+        cockpitPresence = [];
+        remotePeerClient.reset();
+        const prevNs = tenantNsFromSignInKey(connectionKey);
+        peerBroker.unregisterNamespace(prevNs ? { tenant_ns: prevNs } : { all: true });
+      }
+    }
     connectionKey = key;
   }
 
@@ -2020,11 +2278,13 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     if (!status.connected) {
       // Credentials were removed externally; clear cached in-memory snapshot immediately.
       snapshot = undefined;
+      cockpitPresence = [];
       sessionPresence = [];
       activeProject = null;
       presenceUpdatedAt = null;
       sent = undefined;
       cachedDeviceCommands = [];
+      remotePeerClient.reset();
     }
     return status;
   }
@@ -2058,9 +2318,11 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     feedAvailable = false;
     resetCloudState();
     connectionKey = undefined;
+    cockpitPresence = [];
     sessionPresence = [];
     presenceUpdatedAt = null;
     cachedDeviceCommands = [];
+    remotePeerClient.reset();
     stopPolling();
     clearShellRuntimeState(env);
     runtime = { v: 1, notifiedEpisodes: [], dismissedEpisodes: [] };
@@ -2441,7 +2703,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     return syncNow();
   }
 
-  async function handleRpcRequest(raw: unknown): Promise<ShellRpcResponse> {
+  async function handleRpcRequest(raw: unknown, signal?: AbortSignal): Promise<ShellRpcResponse> {
     if (!isRecord(raw)) {
       return {
         id: null,
@@ -2468,7 +2730,45 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           return { id, ok: true, result };
         }
 
+        // Local peer broker RPCs: strictly bypass `currentConnection().connected`
+        // so same-machine peer sessions work offline and under API keys.
+        case "register_peer":
+          return { id, ok: true, result: peerBroker.registerPeer(params) };
+        case "heartbeat_peer":
+          return { id, ok: true, result: peerBroker.heartbeatPeer(params) };
+        case "unregister_peer":
+          return { id, ok: true, result: peerBroker.unregisterPeer(params) };
+        case "unregister_checkout":
+          return { id, ok: true, result: peerBroker.unregisterCheckout(params) };
+        case "unregister_namespace":
+          return { id, ok: true, result: peerBroker.unregisterNamespace(params) };
+        case "resolve_peer_by_pid":
+          return { id, ok: true, result: peerBroker.resolvePeerByPid(params) };
+        case "list_peers":
+          return { id, ok: true, result: await peerBroker.listPeers(params) };
+        case "send_peer_message":
+          return { id, ok: true, result: await peerBroker.sendPeerMessage(params, signal) };
+        case "lease_peer_inbox":
+          return { id, ok: true, result: peerBroker.leasePeerInbox(params) };
+        case "ack_peer_message":
+          return { id, ok: true, result: peerBroker.ackPeerMessage(params) };
+        case "subscribe_peer_inbox":
+          return { id, ok: true, result: await peerBroker.subscribePeerInbox(params, signal) };
+        case "set_peers_paused":
+          return { id, ok: true, result: peerBroker.setPeersPaused(params) };
+        case "get_peers_status":
+          return {
+            id,
+            ok: true,
+            result: {
+              ...peerBroker.getPeersStatus(params),
+              remote_stream_active: remotePeerClient.isStreamActive(),
+            },
+          };
+
         case "get_summary": {
+          // If an ephemeral daemon receives a widget summary request, enable polling.
+          if (ephemeral && !pollTimer && pollIntervalMs > 0) startPolling();
           // The bar panel asks with panel "open" while it is open.
           if (params.panel === "open" && currentConnection().connected) notePanelOpen();
           return { id, ok: true, result: buildSummary() };
@@ -2636,16 +2936,18 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           }
           const nowMs = now();
           const updatedAt = new Date(nowMs).toISOString();
-          sessionPresence = sanitized;
+          cockpitPresence = sanitized;
+          const merged = buildMergedPresence();
+          sessionPresence = merged;
           presenceUpdatedAt = updatedAt;
           presenceUpdatedAtMs = nowMs;
           reported = mark(nowMs);
-          const payloadHash = hashPresencePayload(sanitized);
+          const payloadHash = hashPresencePayload(merged);
           let outcome: { synced: boolean; error?: string } = { synced: true };
           const pushTask = presenceQueue
             .catch(() => undefined)
             .then(async () => {
-              outcome = await syncPresence(sanitized, payloadHash, nowMs);
+              outcome = await syncPresence(merged, payloadHash, nowMs);
             });
           presenceQueue = pushTask;
           await pushTask;
@@ -2944,6 +3246,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           const stored = params.withdraw === true ? readSignIn().key : undefined;
           leaving = stored === undefined ? undefined : { signIn: stored, until: monotonic() + DISCONNECT_HOLD_MS };
           clearOnDisconnect();
+          peerBroker.unregisterNamespace({ all: true });
           // Such a caller is answered only once the withdrawal has gone out
           // with the sign-in, or been given up.
           if (params.withdraw === true) await presenceQueue.catch(() => undefined);
@@ -2961,6 +3264,9 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           };
       }
     } catch (error) {
+      if (error instanceof PeerBrokerError) {
+        return { id, ok: false, error: { code: error.code, message: boundedString(error.message, 240) } };
+      }
       if (error instanceof DesktopSignInRequiredError) {
         return { id, ok: false, error: { code: error.code, message: boundedString(error.message, 240) } };
       }
@@ -3002,6 +3308,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   function handleConnection(socket: net.Socket): void {
     activeSockets.add(socket);
     socket.setEncoding("utf8");
+    const abort = new AbortController();
     let buffer = "";
     let chain: Promise<void> = Promise.resolve();
 
@@ -3026,8 +3333,13 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           });
           return;
         }
-        const response = await handleRpcRequest(parsed);
-        writeResponse(response);
+        activeRpcCount += 1;
+        try {
+          const response = await handleRpcRequest(parsed, abort.signal);
+          writeResponse(response);
+        } finally {
+          activeRpcCount -= 1;
+        }
       });
     };
 
@@ -3059,12 +3371,67 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     });
 
     socket.on("close", () => {
+      abort.abort();
       activeSockets.delete(socket);
     });
 
     socket.on("error", () => {
+      abort.abort();
       activeSockets.delete(socket);
     });
+  }
+
+  function unlinkSocketIfOwned(): void {
+    if (boundIno === undefined) {
+      fs.rmSync(sockPath, { force: true });
+      return;
+    }
+    try {
+      const stat = fs.statSync(sockPath);
+      if (stat.ino === boundIno) {
+        fs.unlinkSync(sockPath);
+      }
+    } catch {
+      // Already gone or replaced.
+    }
+  }
+
+  function stopEphemeralIdleTimer(): void {
+    if (ephemeralIdleTimer) {
+      clearInterval(ephemeralIdleTimer);
+      ephemeralIdleTimer = undefined;
+    }
+  }
+
+  function startEphemeralIdleTimer(): void {
+    stopEphemeralIdleTimer();
+    if (!ephemeral || !running) return;
+    const checkEveryMs = Math.min(5_000, Math.max(25, Math.floor(ephemeralIdleMs / 4)));
+    ephemeralIdleTimer = setInterval(() => {
+      if (!running) return;
+      // Keep Cloud presence leases alive on --ephemeral `mindgraph-cli` installs
+      // while >= 1 local peer session is live, without enabling widget polling.
+      const activeNs = activeDeviceGrantTenantNs();
+      if (activeNs && peerBroker.livePeerCountForTenant(activeNs) > 0) {
+        void renewPresenceIfDue().catch(() => undefined);
+        return;
+      }
+      if (activeRpcCount > 0) return;
+      if (!peerBroker.isIdleFor(ephemeralIdleMs)) return;
+      const lockPath = peerBrokerLockPath(sockPath);
+      if (!acquirePeerBrokerLock(lockPath)) return;
+      // Re-check idle state under peer-broker.lock before closing.
+      if (!running || activeRpcCount > 0 || !peerBroker.isIdleFor(ephemeralIdleMs)) {
+        releasePeerBrokerLock(lockPath);
+        return;
+      }
+      void stop()
+        .finally(() => {
+          releasePeerBrokerLock(lockPath);
+          opts.onEphemeralExit?.();
+        });
+    }, checkEveryMs);
+    ephemeralIdleTimer.unref?.();
   }
 
   async function start(): Promise<void> {
@@ -3072,37 +3439,56 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
     const dir = path.dirname(sockPath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    await removeStaleSocket(sockPath);
+    await removeStaleSocket(sockPath, ephemeral);
 
+    // In --ephemeral mode, bind on a short sibling path (`.s.<6-hex>`, shorter
+    // than `shell.sock` so it never exceeds AF_UNIX sun_path), set mode 0600,
+    // then atomically rename into `sockPath`. This eliminates both the pre-chmod
+    // permission race and libuv's unconditional unlink of `_pipeName` during
+    // `srv.close()`, making inode-fenced idle exit exact.
+    const listenTarget = ephemeral
+      ? path.join(dir, `.s.${crypto.randomBytes(3).toString("hex")}`)
+      : sockPath;
     const srv = net.createServer(handleConnection);
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error) => {
         srv.removeListener("listening", onListening);
+        if (ephemeral) fs.rmSync(listenTarget, { force: true });
         reject(err);
       };
       const onListening = () => {
         srv.removeListener("error", onError);
         try {
-          fs.chmodSync(sockPath, 0o600);
+          fs.chmodSync(listenTarget, 0o600);
+          if (ephemeral) fs.renameSync(listenTarget, sockPath);
+          boundIno = fs.statSync(sockPath).ino;
           resolve();
         } catch (err) {
+          if (ephemeral) fs.rmSync(listenTarget, { force: true });
           srv.close(() => reject(err));
         }
       };
       srv.once("error", onError);
       srv.once("listening", onListening);
       // Unix domain socket path ONLY — never bind any TCP port.
-      srv.listen(sockPath);
+      srv.listen(listenTarget);
     });
 
     server = srv;
     running = true;
     runtime = loadShellRuntimeState(env);
-    startPolling();
+    if (!ephemeral) {
+      startPolling();
+    } else {
+      startEphemeralIdleTimer();
+    }
   }
 
   async function stop(): Promise<void> {
     stopPolling();
+    stopEphemeralIdleTimer();
+    remotePeerClient.stop();
+    peerBroker.shutdown();
     const srv = server;
     server = undefined;
     running = false;
@@ -3117,7 +3503,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
         srv.close(() => resolve());
       });
     }
-    fs.rmSync(sockPath, { force: true });
+    unlinkSocketIfOwned();
   }
 
   async function refreshTokenIfDue(): Promise<boolean> {
@@ -3176,8 +3562,14 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
     const task = presenceQueue
       .catch(() => undefined)
       .then(async () => {
-        const records = sessionPresence;
-        return (await syncPresence(records, hashPresencePayload(records), now(), true)).synced;
+        const t = now();
+        const merged = buildMergedPresence();
+        sessionPresence = merged;
+        const activeNs = activeDeviceGrantTenantNs();
+        if (activeNs && peerBroker.livePeerCountForTenant(activeNs) > 0) {
+          reported = mark(t);
+        }
+        return (await syncPresence(merged, hashPresencePayload(merged), t, true)).synced;
       });
     presenceQueue = task.then(
       () => undefined,

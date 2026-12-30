@@ -4,7 +4,15 @@ import { createDesktopSessionAuth, withinBudget } from "./desktop-session-auth.j
 import { queryShellDaemon, shellSocketPath } from "./shell-daemon.js";
 import { sessionConsent } from "./session-consent.js";
 import fs from "node:fs";
-import { resolvePendingCall } from "./call-ledger.js";
+import {
+  consumePendingCallForSession,
+  consumeUniquePendingCall,
+  resolvePendingCall,
+  resolvePendingCallByToolUseId,
+} from "./call-ledger.js";
+import { resolveServerHarnessPid } from "./peer-client.js";
+import { ClaudeLegacyShimTransport, claudeChannelEnabled } from "./claude-channel.js";
+import type { ResolvedPeerCaller } from "./peers-tool.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import type { MindGraph } from "mindgraph";
 import { installCallSignalFetch } from "./call-signal.js";
@@ -26,7 +34,9 @@ import {
   gateFloorWarning,
   installedRunnerSource,
   refreshHookRunner,
+  refreshOwnedAgyHooks,
   refreshOwnedClaudeHooks,
+  refreshOwnedCodexHooks,
   runnerPredatesGate,
   runnerRefreshScopes,
   versionSkewNote,
@@ -217,7 +227,11 @@ const RUNNER_REFRESH = (() => {
 if (RUNNER_REFRESH?.refreshed && REFRESH_SCOPES) {
   const refreshedSettings = (() => {
     try {
-      return refreshOwnedClaudeHooks(undefined, undefined, REFRESH_SCOPES);
+      return [
+        ...refreshOwnedClaudeHooks(undefined, undefined, REFRESH_SCOPES),
+        ...refreshOwnedCodexHooks(undefined, undefined, REFRESH_SCOPES),
+        ...refreshOwnedAgyHooks(undefined, undefined, REFRESH_SCOPES),
+      ];
     } catch {
       return [] as string[];
     }
@@ -312,6 +326,102 @@ const MEMORY_RUNTIME_CONFIG = {
 // A factory, not an instance: the stdio entry pins one server per connection
 // to the era the client opens with (2026-07-28 envelope, or the 2025
 // `initialize` handshake), and may build a discarded probe instance first.
+const HARNESS_PID = resolveServerHarnessPid(HARNESS, process.env);
+const CLAUDE_CHANNEL_ON = claudeChannelEnabled({
+  profile: PROFILE,
+  hosted: false,
+  harness: HARNESS,
+  env: process.env,
+});
+
+function resolvePeerCallerForStdio(
+  originalArgs: Record<string, unknown>,
+  meta: { toolUseId?: string },
+): ResolvedPeerCaller {
+  const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
+  // 1. Claude Code exact `_meta["claudecode/toolUseId"]` <-> `PreToolUse.tool_use_id` (consumed on resolve).
+  if (meta.toolUseId) {
+    const matched = resolvePendingCallByToolUseId(meta.toolUseId, {
+      consume: true,
+      projectDir: ORGANIZATION_SESSION ? projectDir : undefined,
+      requireProjectDir: ORGANIZATION_SESSION,
+    });
+    if (matched) {
+      return {
+        status: "resolved",
+        harnessSessionId: matched.harnessSessionId,
+        projectDir: matched.projectDir,
+        source: "tool_use_id",
+      };
+    }
+  }
+
+  // 2. Codex adapter-injected `invocation_context.harnessSessionId` from `PreToolUse.updatedInput`,
+  // verified and consumed against the per-session call-ledger record so models on 1:N hosts cannot forge it.
+  if (HARNESS === "codex") {
+    const inv =
+      originalArgs.invocation_context &&
+      typeof originalArgs.invocation_context === "object" &&
+      !Array.isArray(originalArgs.invocation_context)
+        ? (originalArgs.invocation_context as Record<string, unknown>)
+        : undefined;
+    const candidateId =
+      inv && inv.injectedBy === "hook" && typeof inv.harnessSessionId === "string"
+        ? inv.harnessSessionId
+        : undefined;
+    if (candidateId) {
+      const stripped = Object.fromEntries(
+        Object.entries(originalArgs).filter(([k]) => k !== "invocation_context"),
+      );
+      const verified = consumePendingCallForSession(
+        "mindgraph_peers",
+        stripped,
+        candidateId,
+        { consume: true },
+      );
+      if (verified) {
+        return {
+          status: "resolved",
+          harnessSessionId: verified.harnessSessionId,
+          harness: "codex",
+          projectDir: verified.projectDir,
+          source: "codex_hook",
+        };
+      }
+    }
+  }
+
+  // 3. Antigravity consumed PreToolUse call-ledger correlation (matching
+  // `call_mcp_tool` or direct `mindgraph_peers` recorded with conversationId + input.cwd).
+  if (HARNESS === "antigravity") {
+    const stripped = Object.fromEntries(
+      Object.entries(originalArgs).filter(([k]) => k !== "invocation_context"),
+    );
+    const matched = consumeUniquePendingCall("mindgraph_peers", stripped, {
+      projectDir: process.cwd(),
+      consume: true,
+    });
+    if (matched.status === "unique") {
+      return {
+        status: "resolved",
+        harnessSessionId: matched.call.harnessSessionId,
+        harness: "antigravity",
+        projectDir: matched.call.projectDir,
+        source: "agy_hook",
+      };
+    }
+    if (matched.status === "ambiguous") {
+      return {
+        status: "ambiguous",
+        reason:
+          "Multiple Antigravity sessions have pending identical mindgraph_peers calls in this checkout.",
+      };
+    }
+  }
+
+  return { status: "unresolved" };
+}
+
 const buildServer = () => buildMindGraphServer({
   client,
   longClient,
@@ -324,14 +434,49 @@ const buildServer = () => buildMindGraphServer({
   // An organization-level session takes a hook record only from its own
   // project directory: a record from a session in some repository, for the
   // same call, would otherwise decide which repository this call runs for.
-  resolveHookFields: (name, args) =>
-    resolvePendingCall(
+  resolveHookFields: (name, args, meta) => {
+    if (meta?.toolUseId) {
+      const exact = resolvePendingCallByToolUseId(meta.toolUseId, {
+        consume: false,
+        ...(ORGANIZATION_SESSION
+          ? { projectDir: process.env.CLAUDE_PROJECT_DIR || process.cwd(), requireProjectDir: true }
+          : {}),
+      });
+      if (exact) return exact.fills;
+    }
+    return resolvePendingCall(
       name,
       args,
       ORGANIZATION_SESSION
         ? { projectDir: process.env.CLAUDE_PROJECT_DIR || process.cwd(), requireProjectDir: true }
         : {},
-    ),
+    );
+  },
+  peers: {
+    harness: HARNESS,
+    baseUrl: process.env.MINDGRAPH_BASE_URL || undefined,
+    orgId: ORG_ID,
+    apiKey: API_KEY || undefined,
+    desktopAuth: DESKTOP_AUTH,
+    harnessPid: HARNESS_PID.pid,
+    harnessPidAuthoritative: HARNESS_PID.authoritative,
+    resolveCaller: resolvePeerCallerForStdio,
+  },
+  ...(CLAUDE_CHANNEL_ON
+    ? {
+        claudeChannel: {
+          env: process.env,
+          cwd: process.cwd(),
+          harnessPid: HARNESS_PID.pid,
+          harnessPidAuthoritative: HARNESS_PID.authoritative,
+          baseUrl: process.env.MINDGRAPH_BASE_URL || undefined,
+          orgId: ORG_ID,
+          apiKey: API_KEY || undefined,
+          desktopAuth: DESKTOP_AUTH,
+          checkConsent: sessionDecisionAsync,
+        },
+      }
+    : {}),
   ...(consentGate ? { consent: consentGate } : {}),
   ...(DESKTOP_SESSION ? { signInCheck: DESKTOP_SESSION.check } : {}),
 });
@@ -399,6 +544,7 @@ async function main() {
     }
   }
   serveStdio(buildServer, {
+    ...(CLAUDE_CHANNEL_ON ? { transport: new ClaudeLegacyShimTransport() } : {}),
     onerror: (error) => console.error("MindGraph MCP transport error:", error.message),
   });
   // Personal skill sync: one detached pass shortly after the server starts

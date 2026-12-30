@@ -168,8 +168,8 @@ describe("UserPromptSubmit recall", () => {
   it("records per-event hook statistics for the session", async () => {
     const runtimeDir = tempDir();
     const { client } = fake(CONTEXT);
-    await runClaudeHook(promptInput("How should we bound prompt recall?"), client, { consent: ON, runtimeDir });
-    await runClaudeHook(promptInput("Something unrelated entirely to anything stored"), client, { consent: ON, runtimeDir });
+    await runClaudeHook(promptInput("How should we bound prompt recall?"), client, { consent: ON, runtimeDir, promptRecall: true });
+    await runClaudeHook(promptInput("Something unrelated entirely to anything stored"), client, { consent: ON, runtimeDir, promptRecall: true });
     const stats = readHookStats(undefined, { runtimeDir })!;
     expect(stats.events.UserPromptSubmit.count).toBe(2);
     expect(stats.events.UserPromptSubmit.injectedChars).toBe(
@@ -196,6 +196,7 @@ describe("UserPromptSubmit recall", () => {
     const first = await runClaudeHook(promptInput("How should we bound prompt recall?"), client, {
       consent: ON,
       runtimeDir,
+      promptRecall: true,
     });
     expect(requests[0]).toEqual({
       query: "bound prompt recall",
@@ -213,6 +214,7 @@ describe("UserPromptSubmit recall", () => {
     const second = await runClaudeHook(promptInput("Bound prompt recall again please"), client, {
       consent: ON,
       runtimeDir,
+      promptRecall: true,
     });
     expect(second).toEqual({});
   });
@@ -330,12 +332,13 @@ describe("installer: prompt recall and capture flags", () => {
   type Settings = { hooks: Record<string, Array<{ hooks: Array<Record<string, unknown>> }>> };
   const read = (file: string) => JSON.parse(fs.readFileSync(file, "utf8")) as Settings;
 
-  it("a fresh install registers no UserPromptSubmit entry; --prompt-recall adds one", () => {
+  it("a fresh install registers UserPromptSubmit unconditionally for local peers while PreCompact stays opt-in", () => {
     const root = tempDir();
     const fresh = installClaudeHooks("project", root);
     const file = fresh.path;
     let settings = read(file);
-    expect(settings.hooks.UserPromptSubmit).toBeUndefined();
+    expect(settings.hooks.UserPromptSubmit).toHaveLength(1);
+    expect(settings.hooks.UserPromptSubmit[0].hooks[0].timeout).toBe(5);
     expect(settings.hooks.PreCompact).toBeUndefined();
     expect(fresh.removedEvents).toEqual([]);
     expect(settings.hooks.SessionStart[0].hooks[0].timeout).toBe(30);
@@ -347,29 +350,31 @@ describe("installer: prompt recall and capture flags", () => {
     expect(settings.hooks.UserPromptSubmit).toHaveLength(1);
     expect(settings.hooks.UserPromptSubmit[0].hooks[0].timeout).toBe(5);
 
-    // Re-running without the opt-in removes MindGraph's own entry and says so.
+    // Re-running with capture adds PreCompact and keeps UserPromptSubmit for peer delivery.
     const rerun = installClaudeHooks("project", root, { capture: true });
     settings = read(file);
-    expect(rerun.removedEvents).toEqual(["UserPromptSubmit"]);
-    expect(settings.hooks.UserPromptSubmit).toBeUndefined();
+    expect(rerun.removedEvents).toEqual([]);
+    expect(settings.hooks.UserPromptSubmit).toHaveLength(1);
     expect(settings.hooks.PreCompact[0].hooks[0].timeout).toBe(30);
 
-    expect(uninstallClaudeHooks("project", root).removed).toBe(8);
+    expect(uninstallClaudeHooks("project", root).removed).toBe(9);
     settings = read(file);
     expect(settings.hooks).toEqual({});
   });
 
-  it("removing recall keeps a foreign UserPromptSubmit hook", () => {
+  it("install and uninstall keep a foreign UserPromptSubmit hook", () => {
     const root = tempDir();
     const file = path.join(root, ".claude", "settings.json");
     const foreign = { hooks: [{ type: "command", command: "echo mine" }] };
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ hooks: { UserPromptSubmit: [foreign] } }));
     expect(installClaudeHooks("project", root).removedEvents).toEqual([]);
-    expect(read(file).hooks.UserPromptSubmit).toEqual([foreign]);
+    expect(read(file).hooks.UserPromptSubmit).toHaveLength(2);
     installClaudeHooks("project", root, { promptRecall: true });
     expect(read(file).hooks.UserPromptSubmit).toHaveLength(2);
     installClaudeHooks("project", root, { promptRecall: false });
+    expect(read(file).hooks.UserPromptSubmit).toHaveLength(2);
+    uninstallClaudeHooks("project", root);
     expect(read(file).hooks.UserPromptSubmit).toEqual([foreign]);
   });
 
@@ -384,7 +389,8 @@ describe("installer: prompt recall and capture flags", () => {
     fs.writeFileSync(path.join(dir, "hooks.json"), JSON.stringify({ promptRecall: true }));
     expect(loadHookEnv(dir).promptRecall).toBeUndefined();
     refreshOwnedClaudeHooks(project, home);
-    expect(read(path.join(project, ".claude", "settings.json")).hooks.UserPromptSubmit).toBeUndefined();
+    // UserPromptSubmit stays installed for local peer delivery, while Cloud recall stays off.
+    expect(read(path.join(project, ".claude", "settings.json")).hooks.UserPromptSubmit).toHaveLength(1);
 
     // An explicit opt-in is saved under its own key and survives the refresh.
     saveHookEnv({ promptRecall: true }, dir);
@@ -406,7 +412,7 @@ describe("installer: prompt recall and capture flags", () => {
     );
     refreshOwnedClaudeHooks(project, home);
     const settings = read(path.join(project, ".claude", "settings.json"));
-    expect(settings.hooks.UserPromptSubmit).toBeUndefined();
+    expect(settings.hooks.UserPromptSubmit).toHaveLength(1);
     expect(settings.hooks.PreCompact).toHaveLength(1);
   });
 });

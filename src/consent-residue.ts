@@ -1,4 +1,5 @@
 import { clearRecognitions } from "./recognition-store.js";
+import { notifyUnregisterNamespace } from "./peer-client.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -482,6 +483,8 @@ export async function runOffAll(io: ConsentIo, options: ResidueOptions = {}): Pr
   }
   // The hooks' recognition entries go with the consent they stood for.
   clearRecognitions(io.env);
+  // Synchronously drop all local peer registrations, leases, and waits.
+  await notifyUnregisterNamespace({ all: true }, io.env);
 
   let failed = 0;
   const tally = (removed: boolean) => {

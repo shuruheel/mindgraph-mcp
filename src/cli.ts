@@ -53,6 +53,14 @@ import {
   mcpAddFailureOutput,
   parseArgs,
 } from "./cli-args.js";
+import {
+  ackPeerDelivery,
+  drainLocalPeerPrompt,
+  runLocalPeerHookFallback,
+  type PeerDeliveryAck,
+} from "./hook-core.js";
+import { resolveLocalTenantNamespace } from "./peer-client.js";
+import { peersStatusSummaryLine, runPeersCli } from "./peers-cli.js";
 import { httpSkillsApi, skillsPull, skillsPush } from "./skills-cli.js";
 import {
   claudeHookOutput,
@@ -62,6 +70,7 @@ import {
   type HookClient,
 } from "./claude-hooks.js";
 import { codexHookOutput, runCodexHook } from "./codex-hooks.js";
+import { readAgyHookInput, runAgyHook } from "./agy-hooks.js";
 import { installCursor, uninstallCursor } from "./cursor-install.js";
 import { formatHookStats, offOutput, previewCapture, readHookStats, recordFailOpen, runCuratorWorker } from "./hook-core.js";
 import {
@@ -74,6 +83,7 @@ import { readHookHealth, recordHookFailure, recordHookSuccess } from "./hook-hea
 import { scopeCacheTenant } from "./workspace-scope.js";
 import {
   gateFloorWarning,
+  installAgyHooks,
   installClaudeHooks,
   installCodexHooks,
   type InstallResult,
@@ -84,6 +94,7 @@ import {
   packagedHookBinary,
   refreshPortableRunnerBelowGate,
   type HookScope,
+  uninstallAgyHooks,
   uninstallClaudeHooks,
   uninstallCodexHooks,
 } from "./hook-installer.js";
@@ -332,10 +343,12 @@ function uninstallClaudeCode(): void {
   }
 }
 
-function printStatus(): void {
+async function printStatus(): Promise<void> {
   // This directory's consent state comes first: it decides whether anything
   // below does work here.
   for (const line of consentStatusLines(process.cwd())) console.log(line);
+  const peersLine = await peersStatusSummaryLine().catch(() => undefined);
+  if (peersLine) console.log(peersLine);
   const skills = statusSummary();
   if (skills) console.log(skills);
   const gateWarning = (() => {
@@ -543,9 +556,9 @@ USAGE:
                                  ~/.cursor/mcp.json
   mindgraph-mcp uninstall-cursor Remove from ~/.cursor/mcp.json
   mindgraph-mcp --version        Print the build id (<version>+g<commit>)
-  mindgraph-mcp install-hooks --harness claude-code|codex [--scope user|project]
+  mindgraph-mcp install-hooks --harness claude-code|codex|antigravity [--scope user|project]
                                  [--allow-downgrade] [--clear-org]
-  mindgraph-mcp uninstall-hooks --harness claude-code|codex [--scope user|project]
+  mindgraph-mcp uninstall-hooks --harness claude-code|codex|antigravity [--scope user|project]
   mindgraph-mcp hooks preview [transcript_path] [--session-id <id>]
                                  Print exactly what transcript capture would
                                  send (POST /ingest/session); sends nothing.
@@ -585,6 +598,8 @@ USAGE:
                                  preview and print suggestions without writing
   mindgraph-mcp status           Show this directory's consent state and the
                                  installation status
+  mindgraph-mcp peers [status|watch|pause|resume]
+                                 Inspect, watch, pause, or resume local peer messaging
   mindgraph-mcp skills pull [--dir .claude/skills]
                                  Write your org's published+granted skills as
                                  SKILL.md directories (allowlisted frontmatter
@@ -1062,10 +1077,11 @@ async function main(): Promise<void> {
       break;
 
     case "install-hooks": {
-      const hookHarness = harness || "claude-code";
-      if (hookHarness !== "claude-code" && hookHarness !== "codex") {
-        throw new Error("--harness must be claude-code or codex");
+      const normalizedHarness = harness === "agy" ? "antigravity" : harness || "claude-code";
+      if (normalizedHarness !== "claude-code" && normalizedHarness !== "codex" && normalizedHarness !== "antigravity") {
+        throw new Error("--harness must be claude-code, codex, or antigravity");
       }
+      const hookHarness = normalizedHarness;
       // An evaluation run installs only into its own MINDGRAPH_HOME and, for
       // user scope, its own harness configuration directory; it stops before
       // reading anything else.
@@ -1122,10 +1138,17 @@ async function main(): Promise<void> {
         ? parseArgs(process.argv).promptRecall ?? loadHookEnv().codexPromptRecall ?? false
         : undefined;
       const result =
-        hookHarness === "codex"
-          ? installCodexHooks(scope, projectDir, undefined, { packaged, promptRecall: codexPromptRecall })
-          : installClaudeHooks(scope, projectDir, features, { packaged });
-      const appName = hookHarness === "codex" ? "Codex" : "Claude Code";
+        hookHarness === "antigravity"
+          ? installAgyHooks(scope, projectDir, undefined, { packaged })
+          : hookHarness === "codex"
+            ? installCodexHooks(scope, projectDir, undefined, { packaged, promptRecall: codexPromptRecall })
+            : installClaudeHooks(scope, projectDir, features, { packaged });
+      const appName =
+        hookHarness === "antigravity"
+          ? "Antigravity"
+          : hookHarness === "codex"
+            ? "Codex"
+            : "Claude Code";
       console.log(
         result.changed
           ? `Installed ${result.added} and refreshed ${result.updated} MindGraph ${appName} hook entries in ${result.path}`
@@ -1134,10 +1157,12 @@ async function main(): Promise<void> {
       if (features) {
         printClaudeHookFeatures(features);
         printRemovedPromptRecall(result);
-      } else {
+      } else if (hookHarness === "codex") {
         console.log(codexPromptRecall
           ? "Codex prompt recall sends up to eight keywords to search this repository’s consented Space."
           : "Codex prompt recall is off. Enable it with --prompt-recall.");
+      } else {
+        console.log("Antigravity peer hooks installed (local peer messaging only; no automatic memory capture).");
       }
       printCodegraphStatus();
       // Hooks run with the harness's environment, which rarely carries the
@@ -1176,10 +1201,11 @@ async function main(): Promise<void> {
     }
 
     case "uninstall-hooks": {
-      const hookHarness = harness || "claude-code";
-      if (hookHarness !== "claude-code" && hookHarness !== "codex") {
-        throw new Error("--harness must be claude-code or codex");
+      const normalizedHarness = harness === "agy" ? "antigravity" : harness || "claude-code";
+      if (normalizedHarness !== "claude-code" && normalizedHarness !== "codex" && normalizedHarness !== "antigravity") {
+        throw new Error("--harness must be claude-code, codex, or antigravity");
       }
+      const hookHarness = normalizedHarness;
       // An evaluation run removes user-scope entries only from the trial's own
       // configuration directory, never the person's real settings.
       exitOnEvalRefusal(evalUserScopeRefusal(hookHarness, scope));
@@ -1187,21 +1213,61 @@ async function main(): Promise<void> {
       // when removing one hook configuration; deleting it would break hooks
       // installed for the other harness (or a project outside this cwd).
       const result =
-        hookHarness === "codex"
-          ? uninstallCodexHooks(scope, projectDir)
-          : uninstallClaudeHooks(scope, projectDir);
+        hookHarness === "antigravity"
+          ? uninstallAgyHooks(scope, projectDir)
+          : hookHarness === "codex"
+            ? uninstallCodexHooks(scope, projectDir)
+            : uninstallClaudeHooks(scope, projectDir);
+      const appName =
+        hookHarness === "antigravity"
+          ? "Antigravity"
+          : hookHarness === "codex"
+            ? "Codex"
+            : "Claude Code";
       console.log(
-        `Removed ${result.removed} MindGraph ${hookHarness === "codex" ? "Codex" : "Claude Code"} hooks from ${result.path}`
+        `Removed ${result.removed} MindGraph ${appName} hooks from ${result.path}`
       );
       break;
     }
 
     case "hook": {
       // Command hooks must fail open: nothing here may block the harness.
-      const hookHarness = harness || "claude-code";
-      if (hookHarness !== "claude-code" && hookHarness !== "codex") {
-        throw new Error("--harness must be claude-code or codex");
+      const normalizedHarness = harness === "agy" ? "antigravity" : harness || "claude-code";
+      if (normalizedHarness !== "claude-code" && normalizedHarness !== "codex" && normalizedHarness !== "antigravity") {
+        throw new Error("--harness must be claude-code, codex, or antigravity");
       }
+      if (normalizedHarness === "antigravity") {
+        let agyInput;
+        try {
+          agyInput = await readAgyHookInput();
+        } catch {
+          process.stdout.write("{}\n");
+          break;
+        }
+        const failOpenText = agyInput.hookEventName === "Stop" ? '{"decision":"stop"}\n' : "{}\n";
+        const homeRefusal = evalHomeRefusal();
+        if (homeRefusal) {
+          console.error(`mindgraph-hook: ${homeRefusal}`);
+          process.stdout.write(failOpenText);
+          break;
+        }
+        let pendingPeerAck: PeerDeliveryAck | undefined;
+        const output = await runAgyHook(agyInput, {
+          deferPeerAck: true,
+          onPeerAck: (ack) => {
+            pendingPeerAck = ack;
+          },
+        });
+        process.stdout.write(`${JSON.stringify(output)}\n`, () => {
+          if (pendingPeerAck) {
+            void ackPeerDelivery(pendingPeerAck, 100).finally(() => process.exit(0));
+          } else {
+            process.exit(0);
+          }
+        });
+        break;
+      }
+      const hookHarness = normalizedHarness;
       const wire = hookHarness === "codex" ? codexHookOutput : claudeHookOutput;
       let input: HookInput;
       try {
@@ -1237,18 +1303,68 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify(wire(offOutput(input, decision)))}\n`);
         break;
       }
+      // Run local peer inbox drain + human-turn hop reset on UserPromptSubmit BEFORE
+      // Codex `!hasCodexRecallPin(decision)` early-exit and before Cloud credential loading.
+      // Connects only if shell.sock already exists (never spawns; <=150ms fail-open).
+      const peerTenantNs = resolveLocalTenantNamespace(process.env);
+      const preDrainedPeers =
+        input.hook_event_name === "UserPromptSubmit"
+          ? await drainLocalPeerPrompt(input, decision, {
+              harness: hookHarness,
+              peerTenantNs,
+            })
+          : undefined;
+      const emitPreDrainedAndExit = (): boolean => {
+        if (!preDrainedPeers || preDrainedPeers.messages.length === 0) return false;
+        const payload = wire({
+          kind: "context",
+          context: preDrainedPeers.context,
+          event: "UserPromptSubmit",
+          ...(preDrainedPeers.notice ? { notice: preDrainedPeers.notice } : {}),
+        });
+        process.stdout.write(`${JSON.stringify(payload)}\n`, () => {
+          void ackPeerDelivery(preDrainedPeers.ack, 100).finally(() => process.exit(0));
+        });
+        return true;
+      };
       if (hookHarness === "codex" && input.hook_event_name === "UserPromptSubmit" && !hasCodexRecallPin(decision)) {
-        process.stdout.write("{}\n");
+        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
         break;
       }
       // The destination comes only from the user's owner-only config
       // (device-auth.json or hooks.json); the hook environment cannot redirect it.
       const stored = loadHookEnv();
+      const features = resolvedHookFeatures(stored, hookHarness);
+      // When UserPromptSubmit has Cloud prompt recall disabled, emit any local peer
+      // messages without touching Cloud credentials or building an HTTP client.
+      if (
+        input.hook_event_name === "UserPromptSubmit" &&
+        (process.env.MINDGRAPH_HOOK_PROMPT_RECALL === "off" || features.promptRecall !== true)
+      ) {
+        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
+        break;
+      }
+      const emitLocalFallbackAndExit = async (): Promise<void> => {
+        const local = await runLocalPeerHookFallback(input, decision, {
+          harness: hookHarness,
+          peerTenantNs,
+          preDrainedPeers,
+        });
+        const payload = wire(local.output);
+        if (local.ack) {
+          process.stdout.write(`${JSON.stringify(payload)}\n`, () => {
+            void ackPeerDelivery(local.ack, 100).finally(() => process.exit(0));
+          });
+        } else {
+          process.stdout.write(`${JSON.stringify(payload)}\n`);
+        }
+      };
       let creds;
       try {
         // A hook never refreshes the token: it runs often and may be killed
         // at any moment, and the shell service renews the token ahead of
-        // expiry. An expired one fails open (`token-expired`).
+        // expiry. An expired one fails open (`token-expired`), while local
+        // peer hook paths still run offline.
         creds = await resolveDesktopCredentials(process.env, { refresh: "never" });
         // A sign-in that could not be renewed fails open like any refresh failure.
         if (creds.problem) throw new Error(creds.problemDetail || `MindGraph sign-in is not usable (${creds.problem})`);
@@ -1259,7 +1375,7 @@ async function main(): Promise<void> {
           harness: hookHarness,
         });
         console.error(`mindgraph-hook: ${message}`);
-        process.stdout.write("{}\n");
+        await emitLocalFallbackAndExit();
         break;
       }
       const hookApiKey = creds.apiKey;
@@ -1274,12 +1390,12 @@ async function main(): Promise<void> {
           harness: hookHarness,
         });
         console.error(`mindgraph-hook: ${evalRefusal}`);
-        process.stdout.write("{}\n");
+        if (!emitPreDrainedAndExit()) process.stdout.write("{}\n");
         break;
       }
       if (!hookApiKey && !isLoopbackUrl(hookBaseUrl)) {
         recordHookHealth(hookHarness, "no-api-key");
-        process.stdout.write("{}\n");
+        await emitLocalFallbackAndExit();
         break;
       }
       const authenticated = watchAuthenticatedSuccess(hookBaseUrl);
@@ -1299,7 +1415,7 @@ async function main(): Promise<void> {
               ? { timeoutMs: 3_000 }
               : {}),
         });
-        const features = resolvedHookFeatures(stored, hookHarness);
+        let pendingPeerAck: PeerDeliveryAck | undefined;
         const hookOptions = {
           consent: decision,
           // Recall runs only for an explicit opt-in: a UserPromptSubmit entry
@@ -1309,6 +1425,12 @@ async function main(): Promise<void> {
           curatorMode: features.curatorMode,
           curatorTargetWriteRate: stored.curatorTargetWriteRate,
           curatorReceipts: stored.curatorReceipts === true,
+          peerTenantNs,
+          preDrainedPeers,
+          deferPeerAck: true,
+          onPeerAck: (ack: PeerDeliveryAck) => {
+            pendingPeerAck = ack;
+          },
           // The curator's turns are sent by a detached worker started from
           // this same runner (MINDGRAPH_HOOK_CURATOR_DISPATCH=sync keeps them
           // inside the hook).
@@ -1329,11 +1451,7 @@ async function main(): Promise<void> {
         // Cleared only by an authenticated success: a local-only event keeps
         // the last error (for example token-expired) visible.
         if (authenticated.succeeded()) recordHookSuccess(hookHarness);
-        process.stdout.write(`${JSON.stringify(output)}\n`, () => {
-          // A recall that hit its deadline can leave a socket open that keeps
-          // the process alive past the 5s hook budget; the answer is already
-          // written, so exit instead of waiting for it.
-          // The same holds for the session block's bounded memory read.
+        const finishExit = () => {
           if (
             input.hook_event_name === "UserPromptSubmit" ||
             input.hook_event_name === "SessionStart" ||
@@ -1342,6 +1460,14 @@ async function main(): Promise<void> {
               (input.hook_event_name === "PreCompact" || input.hook_event_name === "SessionEnd"))
           ) {
             process.exit(0);
+          }
+        };
+        process.stdout.write(`${JSON.stringify(output)}\n`, () => {
+          // D3: flush stdout FIRST, then ack emitted message_ids (100ms best-effort).
+          if (pendingPeerAck) {
+            void ackPeerDelivery(pendingPeerAck, 100).finally(finishExit);
+          } else {
+            finishExit();
           }
         });
       } catch (error) {
@@ -1426,8 +1552,20 @@ async function main(): Promise<void> {
     }
 
     case "status":
-      printStatus();
+      await printStatus();
       break;
+
+    case "peers": {
+      const code = await runPeersCli(process.argv.slice(3), {
+        cwd: process.cwd(),
+        env: process.env,
+        stdin: process.stdin,
+        stdout: process.stdout,
+        out: (line) => console.log(line),
+        err: (line) => console.error(line),
+      });
+      process.exit(code);
+    }
 
     case "on":
     case "off": {

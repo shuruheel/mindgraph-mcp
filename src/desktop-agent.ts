@@ -119,7 +119,7 @@ interface HookInstallOutcome {
  * command. */
 export function installHooksWith(
   desired: AgentCommand,
-  hookHarness: "claude-code" | "codex",
+  hookHarness: "claude-code" | "codex" | "antigravity",
   env: NodeJS.ProcessEnv,
   saved: Connection,
   cwd: string,
@@ -161,10 +161,12 @@ async function configureSingleAgent(
   confirm: boolean,
 ): Promise<boolean> {
   const harness = APP_HARNESS[agent];
-  const hasHooks = agent === "claude" || agent === "codex";
-  const question = hasHooks
-    ? `Set up the MindGraph coding tools and session hooks for ${agent} on this desktop? [y/N] `
-    : `Set up the MindGraph coding tools for ${agent} on this desktop? [y/N] `;
+  const hasHooks = agent === "claude" || agent === "codex" || agent === "agy";
+  const question = agent === "agy"
+    ? `Set up the MindGraph coding tools and peer hooks for ${agent} on this desktop? [y/N] `
+    : hasHooks
+      ? `Set up the MindGraph coding tools and session hooks for ${agent} on this desktop? [y/N] `
+      : `Set up the MindGraph coding tools for ${agent} on this desktop? [y/N] `;
   if (confirm && (await io.ask(question)).trim().toLowerCase() !== "y") return false;
   checkConnection(io, saved);
   const refusal = evalRegistrationRefusal(agent, io.env);
@@ -192,7 +194,7 @@ async function configureSingleAgent(
     if (result.action === "migrated") io.out(printable(result.message));
     if (!eligible) continue;
     checkConnection(io, saved);
-    const outcome = installHooksWith(desired, harness as "claude-code" | "codex", target.env, saved, cwd);
+    const outcome = installHooksWith(desired, harness as "claude-code" | "codex" | "antigravity", target.env, saved, cwd);
     const hookProblem = outcome.problem;
     if (hookProblem) {
       // A retry cannot replace a newer runner: setup never downgrades it.
@@ -212,7 +214,11 @@ async function configureSingleAgent(
   }
   if (registered) {
     if (agent === "agy") {
-      io.out("Registered the MindGraph coding tools in agy. Antigravity has no session hooks, so memory is used when the model calls a MindGraph tool.");
+      io.out(
+        hooksInstalled
+          ? "Registered the MindGraph coding tools and peer hooks in agy (no automatic capture; memory is used when the model calls a MindGraph tool)."
+          : "Registered the MindGraph coding tools in agy. Antigravity has no session memory hooks, so memory is used when the model calls a MindGraph tool.",
+      );
     } else if (agent === "opencode") {
       io.out(`Configured opencode's MindGraph desktop MCP server in ${opencodeConfigPath(baseEnv)}.`);
     } else {

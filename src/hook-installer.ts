@@ -8,7 +8,10 @@ import { MINDGRAPH_TOOL_MATCHER } from "./server-names.js";
 import { parseVersion, versionOlder } from "./build-info.js";
 
 export type HookScope = "user" | "project";
-export type HookHarness = "claude-code" | "codex";
+export type HookHarness = "claude-code" | "codex" | "antigravity";
+
+/** Antigravity `PreToolUse` matcher covering lazy `call_mcp_tool` and direct `mindgraph_*` calls. */
+export const AGY_PRE_TOOL_MATCHER = "call_mcp_tool|.*mindgraph_.*";
 
 /** Optional Claude Code hook features (N17). Persisted in
  * ~/.mindgraph/hooks.json so self-healing refreshes keep the user's choice. */
@@ -500,6 +503,206 @@ export function refreshOwnedClaudeHooks(
   return refreshed;
 }
 
+/** Mirror of `refreshOwnedClaudeHooks` for Codex `hooks.json` files that
+ * already carry MindGraph-owned entries. Never installs into files without
+ * owned hooks; no-ops in eval mode. */
+export function refreshOwnedCodexHooks(
+  projectDir = process.cwd(),
+  codexHomeDir?: string,
+  scopes: HookScope[] = ["user", "project"],
+): string[] {
+  const refreshed: string[] = [];
+  if (evalMode()) return refreshed;
+  for (const scope of scopes) {
+    try {
+      const file = settingsPath("codex", scope, projectDir, codexHomeDir);
+      if (!fs.existsSync(file)) continue;
+      if (!fs.readFileSync(file, "utf8").includes(OWNER_MARKER)) continue;
+      installHooks(
+        "codex",
+        scope,
+        projectDir,
+        codexHomeDir,
+        undefined,
+        { promptRecall: loadHookEnv().codexPromptRecall === true },
+        { keepRunner: true },
+      );
+      refreshed.push(file);
+    } catch {
+      // Self-heal must never break server startup.
+    }
+  }
+  return refreshed;
+}
+
+/** Antigravity user configuration directory: an absolute `GEMINI_CONFIG_DIR`
+ * when set, else `~/.gemini/config`. */
+export function agyUserConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const dir = env.GEMINI_CONFIG_DIR;
+  return dir && path.isAbsolute(dir) ? dir : path.join(os.homedir(), ".gemini", "config");
+}
+
+export function agyHooksPath(
+  scope: HookScope,
+  projectDir = process.cwd(),
+  geminiConfigDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return scope === "user"
+    ? path.join(geminiConfigDir || agyUserConfigDir(env), "hooks.json")
+    : path.join(projectDir, ".agents", "hooks.json");
+}
+
+function existingAgyRunnerTarget(
+  settings: JsonObject,
+): Pick<RunnerChoice, "posix" | "packaged"> | undefined {
+  const owned = settings.mindgraph;
+  if (!owned || typeof owned !== "object" || Array.isArray(owned)) return undefined;
+  const pattern =
+    /^node ("\$HOME\/\.mindgraph\/bin\/mindgraph-hook\.cjs"|'\/[^']*\/bin\/mindgraph-hook\.cjs') hook --harness antigravity --owner mindgraph$/;
+  const packaged = packagedHookCommand("antigravity");
+  const inspectList = (items: unknown[]): Pick<RunnerChoice, "posix" | "packaged"> | undefined => {
+    for (const item of items) {
+      const cmd = hookCommand(item);
+      if (cmd === packaged) return { packaged: true };
+      const m = cmd ? pattern.exec(cmd) : null;
+      if (m) return { posix: m[1] };
+      const nested = (item as { hooks?: unknown })?.hooks;
+      if (Array.isArray(nested)) {
+        const hit = inspectList(nested);
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  };
+  for (const value of Object.values(owned as JsonObject)) {
+    if (!Array.isArray(value)) continue;
+    const hit = inspectList(value);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function desiredAgyBlock(runner: RunnerChoice): JsonObject {
+  const cmd = command("antigravity", runner);
+  const handler = { type: "command", command: cmd, timeout: 5 };
+  return {
+    enabled: true,
+    SessionStart: [handler],
+    PreInvocation: [handler],
+    PreToolUse: [
+      {
+        matcher: AGY_PRE_TOOL_MATCHER,
+        hooks: [handler],
+      },
+    ],
+    Stop: [handler],
+  };
+}
+
+/**
+ * Install MindGraph's peer-only Antigravity hooks under top-level key
+ * `"mindgraph"` in `~/.gemini/config/hooks.json` (user scope) or
+ * `<project>/.agents/hooks.json` (project scope), preserving all sibling keys.
+ */
+export function installAgyHooks(
+  scope: HookScope,
+  projectDir = process.cwd(),
+  geminiConfigDir?: string,
+  options: { packaged?: boolean; keepRunner?: boolean; env?: NodeJS.ProcessEnv } = {},
+): InstallResult {
+  const env = options.env ?? process.env;
+  const refusal = geminiConfigDir ? undefined : evalUserScopeRefusal("antigravity", scope, env);
+  if (refusal) throw new Error(refusal);
+  const file = agyHooksPath(scope, projectDir, geminiConfigDir, env);
+  const settings = readSettings(file);
+  const hadOwned =
+    settings.mindgraph !== undefined &&
+    JSON.stringify(settings.mindgraph).includes(OWNER_MARKER);
+  const kept = options.keepRunner ? existingAgyRunnerTarget(settings) : undefined;
+  const before = JSON.stringify(settings.mindgraph ?? null);
+  const block = desiredAgyBlock({
+    scope,
+    ...(options.packaged ? { packaged: true } : kept ?? {}),
+  });
+  settings.mindgraph = block;
+  const changed = JSON.stringify(block) !== before;
+  const text = `${JSON.stringify(settings, null, 2)}\n`;
+  let current: string | undefined;
+  try {
+    current = fs.readFileSync(file, "utf8");
+  } catch {
+    current = undefined;
+  }
+  if (current !== text) writeSettings(file, settings);
+  return {
+    path: file,
+    added: hadOwned ? 0 : 4,
+    updated: hadOwned ? 4 : 0,
+    removedEvents: [],
+    changed,
+  };
+}
+
+export function uninstallAgyHooks(
+  scope: HookScope,
+  projectDir = process.cwd(),
+  geminiConfigDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { path: string; removed: number } {
+  const refusal = geminiConfigDir ? undefined : evalUserScopeRefusal("antigravity", scope, env);
+  if (refusal) throw new Error(refusal);
+  const file = agyHooksPath(scope, projectDir, geminiConfigDir, env);
+  if (!fs.existsSync(file)) return { path: file, removed: 0 };
+  const settings = readSettings(file);
+  const owned = settings.mindgraph;
+  if (!owned || typeof owned !== "object" || Array.isArray(owned)) {
+    return { path: file, removed: 0 };
+  }
+  if (!JSON.stringify(owned).includes(OWNER_MARKER)) {
+    return { path: file, removed: 0 };
+  }
+  let removed = 0;
+  for (const val of Object.values(owned as JsonObject)) {
+    if (!Array.isArray(val)) continue;
+    for (const item of val) {
+      if (hookCommand(item)?.includes(OWNER_MARKER)) removed += 1;
+      const nested = (item as { hooks?: unknown })?.hooks;
+      if (Array.isArray(nested)) {
+        for (const h of nested) {
+          if (hookCommand(h)?.includes(OWNER_MARKER)) removed += 1;
+        }
+      }
+    }
+  }
+  delete settings.mindgraph;
+  writeSettings(file, settings);
+  return { path: file, removed };
+}
+
+/** Mirror of `refreshOwnedClaudeHooks`/`refreshOwnedCodexHooks` for Antigravity
+ * `hooks.json` files that already carry a MindGraph-owned `"mindgraph"` block. */
+export function refreshOwnedAgyHooks(
+  projectDir = process.cwd(),
+  geminiConfigDir?: string,
+  scopes: HookScope[] = ["user", "project"],
+): string[] {
+  const refreshed: string[] = [];
+  if (evalMode()) return refreshed;
+  for (const scope of scopes) {
+    try {
+      const file = agyHooksPath(scope, projectDir, geminiConfigDir);
+      if (!fs.existsSync(file)) continue;
+      if (!fs.readFileSync(file, "utf8").includes(OWNER_MARKER)) continue;
+      installAgyHooks(scope, projectDir, geminiConfigDir, { keepRunner: true });
+      refreshed.push(file);
+    } catch {
+      // Self-heal must never break server startup.
+    }
+  }
+  return refreshed;
+}
+
 /** A one-line warning when the pinned hook runner and the running server
  * come from different package versions; undefined when they match or the
  * runner's version is unrecorded. */
@@ -518,7 +721,7 @@ export function versionSkewNote(
   const cliFile = opts.cliFile ?? process.argv[1];
   if (cliFile && packagedHookBinary(cliFile, opts.packagedBin)) {
     const env = opts.env ?? process.env;
-    const reports = (["claude-code", "codex"] as const).map(harness => inspectUserHooks(harness, env, true));
+    const reports = (["claude-code", "codex", "antigravity"] as const).map(harness => inspectUserHooks(harness, env, true));
     if (reports.every(report => report.owned === 0 || report.form === "packaged")) return undefined;
     return formatVersionSkewNote(runnerVersion, serverVersion, "mindgraph-mcp desktop reconcile (moves MindGraph's hooks to the installed package)");
   }
@@ -681,19 +884,20 @@ function desiredEntries(
     ],
   };
   if (harness === "codex") {
-    return features.promptRecall === true
-      ? { ...common, UserPromptSubmit: [{ hooks: [ownedHook(harness, 5, 3_000)] }] }
-      : common;
+    // Installed unconditionally so local peer inbox drain & human-turn hop
+    // reset run even when Codex Cloud prompt recall is off.
+    return {
+      ...common,
+      UserPromptSubmit: [{ hooks: [ownedHook(harness, 5, 3_000)] }],
+    };
   }
   return {
     ...common,
     TaskCreated: [{ hooks: [ownedHook(harness, 3)] }],
     TaskCompleted: [{ hooks: [ownedHook(harness, 3)] }],
-    // Opt-in bounded recall per prompt: the core gives up at 4s and fails
-    // open, so a 5s budget never holds the prompt longer than that.
-    ...(features.promptRecall === true
-      ? { UserPromptSubmit: [{ hooks: [ownedHook(harness, 5)] }] }
-      : {}),
+    // Installed unconditionally so local peer inbox drain & human-turn hop
+    // reset run even when Cloud prompt recall is off (promptRecall defaults off).
+    UserPromptSubmit: [{ hooks: [ownedHook(harness, 5)] }],
     // Opt-in transcript capture or session curator before compaction.
     ...(features.capture === true ||
     (features.curatorMode !== undefined && features.curatorMode !== "off")
@@ -785,7 +989,7 @@ function installHooks(
   });
   // A disabled optional event loses its owned hooks; foreign hooks stay,
   // including one that shares an entry with ours.
-  for (const optional of ["UserPromptSubmit", "PreCompact"]) {
+  for (const optional of ["PreCompact"]) {
     if (optional in desired || !Array.isArray(hooks[optional])) continue;
     const { kept, removed } = stripOwnedHooks(hooks[optional] as unknown[]);
     if (removed === 0) continue;
@@ -927,12 +1131,15 @@ export function inspectUserHooks(
 ): HookEntriesReport {
   const home = env.HOME || os.homedir();
   const codexHome = env.CODEX_HOME || path.join(home, ".codex");
-  const file = harness === "codex"
-    ? path.join(codexHome, "hooks.json")
-    : path.join(
-        env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : path.join(home, ".claude"),
-        "settings.json",
-      );
+  const file =
+    harness === "antigravity"
+      ? agyHooksPath("user", undefined, undefined, env)
+      : harness === "codex"
+        ? path.join(codexHome, "hooks.json")
+        : path.join(
+            env.CLAUDE_CONFIG_DIR && path.isAbsolute(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : path.join(home, ".claude"),
+            "settings.json",
+          );
   const report: HookEntriesReport = { harness, file, owned: 0, form: null, canonical: false };
   let settings: JsonObject;
   try {
@@ -940,14 +1147,40 @@ export function inspectUserHooks(
   } catch (error) {
     return { ...report, error: (error as Error).message };
   }
-  const hooks = settings.hooks && typeof settings.hooks === "object" && !Array.isArray(settings.hooks)
-    ? (settings.hooks as JsonObject)
-    : {};
   const runnerForm = new RegExp(
     `^node ("\\$HOME/\\.mindgraph/bin/mindgraph-hook\\.cjs"|'/[^']*/bin/mindgraph-hook\\.cjs') hook --harness ${harness} --owner mindgraph$`,
   );
   const forms = new Set<string>();
   const positions: string[] = [];
+  if (harness === "antigravity") {
+    const ownedBlock =
+      settings.mindgraph && typeof settings.mindgraph === "object" && !Array.isArray(settings.mindgraph)
+        ? (settings.mindgraph as JsonObject)
+        : {};
+    const recordCmd = (text: string | undefined) => {
+      if (!text?.includes(OWNER_MARKER)) return;
+      report.owned += 1;
+      forms.add(text === packagedHookCommand("antigravity") ? "packaged" : runnerForm.test(text) ? "runner" : "other");
+    };
+    for (const entries of Object.values(ownedBlock)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        recordCmd(hookCommand(entry));
+        const nested = (entry as { hooks?: unknown })?.hooks;
+        if (Array.isArray(nested)) {
+          for (const h of nested) recordCmd(hookCommand(h));
+        }
+      }
+    }
+    if (report.owned) {
+      report.form = forms.size > 1 ? "mixed" : ([...forms][0] as HookEntriesReport["form"]);
+      report.canonical = report.form === (expectPackaged ? "packaged" : "runner");
+    }
+    return report;
+  }
+  const hooks = settings.hooks && typeof settings.hooks === "object" && !Array.isArray(settings.hooks)
+    ? (settings.hooks as JsonObject)
+    : {};
   for (const [event, entries] of Object.entries(hooks)) {
     if (!Array.isArray(entries)) continue;
     entries.forEach((entry, i) => {

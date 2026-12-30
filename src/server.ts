@@ -35,6 +35,8 @@ import { getPrompt, PROMPTS } from "./prompts.js";
 import { RESOURCES, RESOURCE_TEMPLATES, readGovernedResource } from "./resources.js";
 import { SKILL_TOOL, describeCaptureForSuggestions, handleSkillTool, skillsAvailable } from "./skill-tool.js";
 import { handleTool, localCodingToolRefusal, repositoryScopedAction, toolsForProfile } from "./tools.js";
+import { handlePeersTool, type PeerToolRuntime, type ResolvedPeerCaller } from "./peers-tool.js";
+import { attachClaudeChannelLifecycle, type ClaudeChannelConfig } from "./claude-channel.js";
 import type { ToolRuntime } from "./job-wait.js";
 import { withCallSignal } from "./call-signal.js";
 import { isLongOperation } from "./long-operations.js";
@@ -61,7 +63,17 @@ export interface ServerWiring {
   resolveHookFields?: (
     name: string,
     args: Record<string, unknown>,
+    meta?: { toolUseId?: string },
   ) => Record<string, unknown> | undefined;
+  /** Local peer messaging wiring (stdio coding profile only). */
+  peers?: Omit<PeerToolRuntime, "consent" | "signal" | "caller"> & {
+    resolveCaller?: (
+      args: Record<string, unknown>,
+      meta: { toolUseId?: string; hookFields?: Record<string, unknown> },
+    ) => ResolvedPeerCaller;
+  };
+  /** Opt-in Claude Code live channel push wiring (stdio coding profile + MINDGRAPH_CLAUDE_CHANNEL=1 only). */
+  claudeChannel?: ClaudeChannelConfig;
   serverVersion: string;
   instructions: string;
   /** "coding" lists and runs mindgraph_code / mindgraph_sync (stdio only:
@@ -106,13 +118,23 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
       (wiring.profile === "coding"
         ? (): ConsentCheck => ({ allowed: false, payload: noConsentDecision() })
         : undefined));
+  const claudeChannelActive =
+    !hosted && wiring.profile === "coding" && Boolean(wiring.claudeChannel);
   const server = new Server(
     { name: "mindgraph", version: wiring.serverVersion },
     {
-      capabilities: { tools: {}, resources: {}, prompts: {} },
+      capabilities: {
+        tools: {},
+        resources: {},
+        prompts: {},
+        ...(claudeChannelActive ? { experimental: { "claude/channel": {} } } : {}),
+      },
       instructions: wiring.instructions,
     },
   );
+  if (claudeChannelActive && wiring.claudeChannel) {
+    attachClaudeChannelLifecycle(server, wiring.claudeChannel);
+  }
 
   server.setRequestHandler('tools/list', async () => {
     // Where MindGraph is off, or has no usable sign-in, only the static list:
@@ -142,12 +164,17 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
 
   server.setRequestHandler('tools/call', async (request, ctx) => {
     const { name, arguments: args } = request.params;
+    const requestMeta =
+      (request.params as { _meta?: Record<string, unknown> })._meta ??
+      ((ctx as CallContext | undefined)?.mcpReq?._meta as Record<string, unknown> | undefined);
+    const toolUseId =
+      typeof requestMeta?.["claudecode/toolUseId"] === "string"
+        ? requestMeta["claudecode/toolUseId"]
+        : undefined;
 
-    // mindgraph_code and mindgraph_sync read the checkout and run git. They
-    // are listed only in the local coding profile, and a client can call a
-    // tool by name without listing it, so the call is refused here too: in
-    // every other profile and always in hosted mode, before any hook lookup,
-    // governance probe or graph call.
+    // mindgraph_code, mindgraph_sync, and mindgraph_peers are local-only coding
+    // tools. Refused in every other profile and always in hosted mode, before
+    // any hook lookup, governance probe or graph call.
     const refusal = localCodingToolRefusal(name, {
       profile: wiring.profile,
       hosted: Boolean(hosted),
@@ -158,9 +185,12 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     }
 
     // Without a usable sign-in nothing is looked up or sent: recognition,
-    // governance and the tool all need one. The answer says what to do.
+    // governance and the tool all need one. Local same-machine peers stay
+    // usable when Cloud is merely unreachable.
     const signIn = await wiring.signInCheck?.();
-    if (signIn) return signInRefusalResult(signIn);
+    if (signIn && !(name === "mindgraph_peers" && signIn.code === "unreachable")) {
+      return signInRefusalResult(signIn);
+    }
 
     // Where MindGraph is off nothing else runs: no hook lookup, governance
     // probe, ontology fetch or tool. Reads are refused too; each one is a
@@ -176,11 +206,16 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
       organization = check.organization === true;
     }
 
+    const originalArgs = (args as Record<string, unknown>) || {};
+    const hookFields =
+      hosted || name === "mindgraph_peers"
+        ? undefined
+        : wiring.resolveHookFields?.(name, originalArgs, { toolUseId });
     const rawArgs = {
-      ...((args as Record<string, unknown>) || {}),
+      ...originalArgs,
       // H1: session, lease and invocation fields the local hook recorded for
       // this exact call (stdio only; hosted mode has no local hook).
-      ...(hosted ? {} : wiring.resolveHookFields?.(name, (args as Record<string, unknown>) || {})),
+      ...(hookFields ?? {}),
     };
     // The hook may have supplied the call's directory; check it the same way.
     if (gate) {
@@ -198,6 +233,43 @@ export function buildMindGraphServer(wiring: ServerWiring): Server {
     if (organization) {
       const folderNeeded = repositoryScopedAction(name, rawArgs);
       if (folderNeeded) return refusalResult(repositoryFolderNeeded(folderNeeded));
+    }
+
+    // Local peer messaging reads/writes zero graph nodes and enforces its own
+    // consent, namespace, hop-cap, and pause controls. Short-circuit before
+    // getGeneratedTools / checkMcpGovernance so local peers work 100% offline.
+    if (!hosted && name === "mindgraph_peers") {
+      const caller = wiring.peers?.resolveCaller
+        ? wiring.peers.resolveCaller(originalArgs, { toolUseId, hookFields })
+        : ({ status: "unresolved" } as ResolvedPeerCaller);
+      if (gate && caller.status === "resolved" && caller.projectDir && caller.projectDir !== modelCwd) {
+        const check = await gate(caller.projectDir);
+        if (!check.allowed) return refusalResult(check.payload);
+        decision = check.decision;
+        organization = check.organization === true;
+        if (organization) {
+          const folderNeeded = repositoryScopedAction(name, rawArgs);
+          if (folderNeeded) return refusalResult(repositoryFolderNeeded(folderNeeded));
+        }
+      }
+      const runtime = toolRuntime(ctx, false, wiring.profile, decision, wiring.governance.credential, organization);
+      return withCallSignal(runtime.signal, () =>
+        handlePeersTool(rawArgs, {
+          harness: wiring.peers?.harness ?? wiring.memory.harness ?? "generic",
+          baseUrl: wiring.peers?.baseUrl ?? wiring.governance.baseUrl,
+          orgId: wiring.peers?.orgId ?? wiring.governance.orgId,
+          apiKey: wiring.peers?.apiKey ?? wiring.governance.apiKey,
+          desktopAuth: wiring.peers?.desktopAuth,
+          env: wiring.peers?.env,
+          harnessPid: wiring.peers?.harnessPid,
+          harnessPidAuthoritative: wiring.peers?.harnessPidAuthoritative,
+          broker: wiring.peers?.broker,
+          tenantNs: wiring.peers?.tenantNs,
+          consent: decision,
+          signal: runtime.signal,
+          caller,
+        }),
+      );
     }
     // Inject default agent_id if not provided. Static tools declare agent_id;
     // generated ontology tools do not, and their schemas reject it — so the

@@ -115,12 +115,17 @@ export function evalHomeRefusal(env: NodeJS.ProcessEnv = process.env): string | 
  * used only under an absolute `CLAUDE_CONFIG_DIR`, Codex's only under an
  * absolute `CODEX_HOME`. Project scope is the trial's own checkout. */
 export function evalUserScopeRefusal(
-  harness: "claude-code" | "codex",
+  harness: "claude-code" | "codex" | "antigravity",
   scope: "user" | "project",
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   if (!evalMode(env) || scope !== "user") return undefined;
-  const variable = harness === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+  const variable =
+    harness === "codex"
+      ? "CODEX_HOME"
+      : harness === "antigravity"
+        ? "GEMINI_CONFIG_DIR"
+        : "CLAUDE_CONFIG_DIR";
   const dir = env[variable];
   if (dir && path.isAbsolute(dir)) return undefined;
   return (
