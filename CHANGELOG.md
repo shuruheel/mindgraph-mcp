@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.43.1 (2026-12-30)
+
+Fixes for messages between devices in 0.43.0. If you use 0.43.0, upgrade to this version.
+
+### Fixed
+
+- **Messages from other devices keep arriving after a network failure.** When the sign-in could not be renewed at the moment the message stream reconnected, the background service stopped listening until a local session started, ended or changed state. It now tries again, usually within 15 seconds and at most 2 minutes after a failed renewal, and stops only when you are signed out or MindGraph Cloud refuses the sign-in.
+- **The service listens again after a new sign-in.** After `desktop disconnect` and a new sign-in, a service without polling stayed disconnected until it was restarted. It now connects when the first session registers.
+- **Sign-in checks.** The service checks the stored sign-in again after a renewal, a work-feed answer or a device-command answer, before it uses the result.
+
+### Before you upgrade
+
+- While `0.43.1` is on the npm `next` tag, run commands with `mindgraph-mcp@0.43.1`.
+
 ## 0.43.0 (2026-12-30)
 
 Sibling coding sessions across Claude Code, Codex, and Antigravity can now discover and message each other with `mindgraph_peers` (`list`, `send`, `reply`, `inbox`, `wait`) and `mindgraph-mcp peers [status|watch|pause|resume]`. Peer messaging is ephemeral, tenant-isolated, consent-gated, and creates no knowledge-graph nodes. Cross-device desktop sign-ins relay peer traffic through MindGraph Cloud with automatic local fallback, and Claude Code sessions can opt in to live channel push via `MINDGRAPH_CLAUDE_CHANNEL=1`.
