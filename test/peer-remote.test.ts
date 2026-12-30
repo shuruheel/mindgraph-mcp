@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { desktopSignInKey } from "../src/device-auth.js";
 import { loadOrCreateDeviceIdentity } from "../src/device-identity.js";
 import {
@@ -11,6 +11,7 @@ import {
   computeTenantNamespace,
   type PeerMessageEnvelope,
 } from "../src/peer-format.js";
+import { createPeerRemoteClient } from "../src/peer-remote.js";
 import { handlePeersTool } from "../src/peers-tool.js";
 import {
   createShellDaemon,
@@ -1249,5 +1250,164 @@ describe("Batch 2 cross-device peer relay, merged presence & SSE (D6, I4, A7)", 
     });
     expect(followUp.ok && followUp.result.to_peer_id).toBe(regB.result.peer_id);
     expect(cloud.enqueueRequests).toHaveLength(0);
+  });
+});
+
+describe("the message stream comes back by itself", () => {
+  async function startDaemon(
+    cloud: MockCloudControl,
+    signIn: () => ReturnType<typeof makeDeviceGrantFixture> | undefined,
+    getToken?: () => Promise<ReturnType<typeof makeDeviceGrantFixture>["token"] | undefined>,
+  ) {
+    const dir = makeTempDir();
+    const sockPath = path.join(dir, "shell.sock");
+    const env = { ...process.env, MINDGRAPH_HOME: dir, MINDGRAPH_RUNTIME_DIR: dir };
+    loadOrCreateDeviceIdentity(env);
+    const daemon = createShellDaemon({
+      env,
+      socketPath: sockPath,
+      readSignIn: () => {
+        const current = signIn();
+        return current
+          ? { status: current.status, key: current.key }
+          : { status: { connected: false, authMode: "none" }, key: undefined };
+      },
+      presencePrivate: () => true,
+      pushPresence: async () => ({ presenceVisibility: "member", leaseMs: 180_000 }),
+      getRemoteAuth: getToken ?? (async (ns) => (signIn()?.tenantNs === ns ? signIn()!.token : undefined)),
+      sseReconnectBaseMs: 10,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    const call = async (method: string, params: Record<string, unknown> = {}) => {
+      const answer = await queryShellDaemon<Record<string, unknown>>(sockPath, { id: method, method, params });
+      if (!answer.ok) throw new Error(answer.error.message);
+      return answer.result;
+    };
+    const register = (tenantNs: string) =>
+      call("register_peer", {
+        tenant_ns: tenantNs,
+        harness_session_id: "s-1",
+        harness: "claude-code",
+        repo: "mindgraph-rs",
+        branch: "main",
+        run_state: "active",
+      });
+    const streamActive = async () => (await call("get_peers_status")).remote_stream_active;
+    return { call, register, streamActive };
+  }
+
+  /** Another sign-in of the same account: only its local id differs. */
+  function signInAgain(baseUrl: string) {
+    const first = makeDeviceGrantFixture(baseUrl);
+    const status = { ...first.status, signInId: "signin-2" };
+    const key = desktopSignInKey(status);
+    const tenantNs = computeTenantNamespace({
+      baseUrl,
+      orgId: "org-test",
+      credKind: "device_grant",
+      principalId: key,
+    });
+    return { status, key, tenantNs, token: { ...first.token, signInId: "signin-2" } };
+  }
+
+  it("when the sign-in could not be renewed for a while, without any change of a session", async () => {
+    const cloud = await startMockCloud();
+    const signIn = makeDeviceGrantFixture(cloud.baseUrl);
+    let renewal: "works" | "throws" | "held back" = "works";
+    let failed = 0;
+    const { register, streamActive } = await startDaemon(cloud, () => signIn, async () => {
+      if (renewal === "works") return signIn.token;
+      failed += 1;
+      if (renewal === "throws") throw new Error("no network");
+      return undefined;
+    });
+    await register(signIn.tenantNs);
+    await waitFor(() => cloud.sseOpenStreams.size === 1);
+
+    for (const problem of ["throws", "held back"] as const) {
+      const opened = cloud.sseOpenCount;
+      renewal = problem;
+      failed = 0;
+      cloud.closeAllSse();
+      await waitFor(() => failed >= 2);
+      expect(cloud.sseOpenCount).toBe(opened);
+      expect(await streamActive()).toBe(true);
+      renewal = "works";
+      await waitFor(() => cloud.sseOpenCount === opened + 1);
+    }
+  });
+
+  it("after a new sign-in, whether or not the service was told of the disconnect", async () => {
+    for (const told of [false, true]) {
+      const cloud = await startMockCloud();
+      const first = makeDeviceGrantFixture(cloud.baseUrl);
+      const second = signInAgain(cloud.baseUrl);
+      let signIn: typeof first | undefined = first;
+      const { call, register, streamActive } = await startDaemon(cloud, () => signIn);
+      await register(first.tenantNs);
+      await waitFor(() => cloud.sseOpenStreams.size === 1);
+
+      signIn = undefined;
+      if (told) await call("disconnect");
+      else cloud.closeAllSse();
+      const deadline = Date.now() + 3_000;
+      while ((await streamActive()) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+      expect(await streamActive()).toBe(false);
+      const opened = cloud.sseOpenCount;
+
+      signIn = second;
+      await register(second.tenantNs);
+      await waitFor(() => cloud.sseOpenCount === opened + 1);
+      expect(await streamActive()).toBe(true);
+    }
+  });
+
+  it("does not come back on a sign-in that is being removed", async () => {
+    const cloud = await startMockCloud();
+    const signIn = makeDeviceGrantFixture(cloud.baseUrl);
+    const { call, register, streamActive } = await startDaemon(cloud, () => signIn);
+    await register(signIn.tenantNs);
+    await waitFor(() => cloud.sseOpenStreams.size === 1);
+    await call("disconnect", { withdraw: true });
+    await register(signIn.tenantNs);
+    expect(await streamActive()).toBe(false);
+    expect(cloud.sseOpenCount).toBe(1);
+  });
+
+  it("waits longer after each failure, up to 15 seconds, and stops when the server refuses", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => void vi.useRealTimers());
+    const { tenantNs, token } = makeDeviceGrantFixture("https://api.mindgraph.cloud");
+    const asked: number[] = [];
+    let renewed = false;
+    let requests = 0;
+    const client = createPeerRemoteClient({
+      env: { ...process.env, MINDGRAPH_HOME: makeTempDir() },
+      localDeviceId: "dev-1",
+      getAuthForTenant: async () => {
+        asked.push(Date.now());
+        return renewed ? token : undefined;
+      },
+      isSignedIn: () => true,
+      onInboundCommand: () => ({ accepted: true }),
+      fetchFn: async () => {
+        requests += 1;
+        return new Response("", { status: 401 });
+      },
+    });
+    cleanups.push(() => client.stop());
+    client.setLocalPeersActive(true, tenantNs);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    const waits = asked.slice(1).map((at, i) => at - asked[i]);
+    expect(waits[0]).toBeLessThan(1_000);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(15_000);
+    expect(Math.min(...waits.slice(6))).toBeGreaterThan(10_000);
+    expect(requests).toBe(0);
+
+    renewed = true;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(requests).toBe(1);
+    expect(client.isStreamActive()).toBe(false);
   });
 });

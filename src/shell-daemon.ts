@@ -1718,6 +1718,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       const tok = await getValidDesktopToken(env, { now });
       return tok && tok.authMode === "device_grant" ? tok : undefined;
     },
+    isSignedIn: (tenantNs) => activeDeviceGrantTenantNs() === tenantNs,
     onInboundCommand: (tenantNs, cmd) => peerBroker.receiveRemotePeerMessage(tenantNs, cmd),
     fetchFn: opts.fetchFn,
     now,
@@ -1803,6 +1804,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
   function handleLocalPeersChanged(changedTenantNs?: string): void {
     const { status, key } = readSignIn();
+    if (disconnected && status.connected && status.authMode === "device_grant" && key && !leavingNow(key)) {
+      // Signed in again since the disconnect. A service without polling learns it from the first
+      // session that registers under the new sign-in.
+      const signedInNs = tenantNsFromSignInKey(key);
+      if (signedInNs && peerBroker.livePeerCountForTenant(signedInNs) > 0) disconnected = false;
+    }
     if (
       disconnected ||
       !status.connected ||

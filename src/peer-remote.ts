@@ -135,6 +135,11 @@ export interface PeerRemoteClientOptions {
   localDeviceId: string;
   /** Returns the active desktop OAuth token when `tenantNs` matches the active device_grant sign-in, else undefined. */
   getAuthForTenant: (tenantNs: string) => Promise<DesktopToken | undefined>;
+  /**
+   * Whether `tenantNs` is still the stored desktop sign-in, read without the network. While it is,
+   * the stream waits and tries again when `getAuthForTenant` has no token.
+   */
+  isSignedIn: (tenantNs: string) => boolean;
   /** Invoked when a live SSE `peer_message` arrives and passes cutoff/dedup checks. */
   onInboundCommand: (tenantNs: string, cmd: InboundCloudPeerCommand) => { accepted: boolean; reason?: string };
   fetchFn?: typeof fetch;
@@ -589,15 +594,28 @@ export function createPeerRemoteClient(opts: PeerRemoteClientOptions): PeerRemot
     }
   }
 
+  /** A sign-in that cannot be read just now counts as there: only one known to be gone ends the stream. */
+  function signedIn(tenantNs: string): boolean {
+    try {
+      return opts.isSignedIn(tenantNs);
+    } catch {
+      return true;
+    }
+  }
+
   async function runSseLoop(tenantNs: string, abort: AbortController): Promise<void> {
     let backoffMs = sseReconnectBaseMs;
     try {
       while (!stopped && !abort.signal.aborted && streamTenantNs === tenantNs) {
         if (!localDeviceId) return;
         const token = await opts.getAuthForTenant(tenantNs).catch(() => undefined);
-        if (!token || abort.signal.aborted || streamTenantNs !== tenantNs) return;
+        if (abort.signal.aborted || streamTenantNs !== tenantNs) return;
+        // Signed out: the next sign-in's sessions start a stream of their own. A sign-in whose
+        // token could not be renewed (no network, or calls held back) is tried again below.
+        if (!token && !signedIn(tenantNs)) return;
 
         try {
+          if (!token) throw new Error("no token for the stream");
           const base = assertEvalBaseUrl(token.baseUrl, env).replace(/\/+$/, "");
           const url = new URL(
             `${base}/v1/work-dashboard/devices/${encodeURIComponent(localDeviceId)}/commands/stream`,
@@ -621,7 +639,7 @@ export function createPeerRemoteClient(opts: PeerRemoteClientOptions): PeerRemot
           if (abort.signal.aborted || stopped || streamTenantNs !== tenantNs) return;
         }
 
-        const jitter = Math.round(backoffMs * (0.75 + Math.random() * 0.5));
+        const jitter = Math.min(MAX_SSE_RECONNECT_MS, Math.round(backoffMs * (0.75 + Math.random() * 0.5)));
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, jitter);
           timer.unref?.();
