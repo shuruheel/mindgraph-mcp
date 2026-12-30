@@ -613,10 +613,11 @@ mindgraph-mcp install          Install into Claude Desktop config
 mindgraph-mcp install-code     Install into Claude Code (--hooks: also install session hooks)
 mindgraph-mcp uninstall        Remove from Claude Desktop config
 mindgraph-mcp uninstall-code   Remove from Claude Code
-mindgraph-mcp install-hooks    Install coding hooks (--harness claude-code|codex)
+mindgraph-mcp install-hooks    Install coding hooks (--harness claude-code|codex|antigravity)
 mindgraph-mcp uninstall-hooks  Remove MindGraph-owned hook entries
 mindgraph-mcp hooks preview    Print what transcript capture would send (sends nothing)
 mindgraph-mcp hooks stats      Per-event hook calls, time and injected characters for a session
+mindgraph-mcp peers            Inspect, watch, pause or resume cross-session peer messaging
 mindgraph-mcp curator-review   Send one JSON turn from stdin for a server-side dry run
 mindgraph-mcp skills pull      Render published and granted skills into local SKILL.md directories
 mindgraph-mcp skills push      Import or update one local SKILL.md as a governed candidate
@@ -633,7 +634,7 @@ mindgraph-mcp status           Show whether MindGraph is on here, and installati
 
 Run stable commands with `npx -y mindgraph-mcp@latest <command>`.
 For the [single-turn preview](#review-one-turn), use
-`npx -y mindgraph-mcp@0.42.0 curator-review < turn.json`.
+`npx -y mindgraph-mcp@0.43.0 curator-review < turn.json`.
 
 Options: `--api-key <key>`, `--base-url <url>`, `--agent-id <id>`,
 `--scope user|project`, `--project-dir <dir>`, `--harness <name>`,
