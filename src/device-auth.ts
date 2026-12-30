@@ -349,6 +349,17 @@ export function loadDeviceAuth(env: NodeJS.ProcessEnv = process.env): DeviceAuth
   }
 }
 
+/** Whether a stored browser sign-in is there but could not be read. Then nobody has signed out. */
+export function deviceAuthUnreadable(env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    fs.readFileSync(deviceAuthPath(env));
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== undefined && code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
 export function saveDeviceAuth(
   record: DeviceAuthRecord,
   env: NodeJS.ProcessEnv = process.env,

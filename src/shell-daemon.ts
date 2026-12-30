@@ -11,6 +11,7 @@ import {
   desktopConnectionStatus,
   desktopSignIn,
   desktopSignInKey,
+  deviceAuthUnreadable,
   desktopSignInRequired,
   getValidDesktopToken,
   loadDeviceAuth,
@@ -1701,7 +1702,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
   const remotePeerClient: PeerRemoteClient = createPeerRemoteClient({
     env,
     localDeviceId: deviceId,
-    getAuthForTenant: async (tenantNs: string) => {
+    getAuthForTenant: async (tenantNs, { background = false } = {}) => {
       if (opts.getRemoteAuth) return opts.getRemoteAuth(tenantNs);
       const { status, key } = readSignIn();
       if (
@@ -1715,10 +1716,16 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       }
       if (tenantNsFromSignInKey(key) !== tenantNs) return undefined;
       if (backgroundBlock()) return undefined;
-      const tok = await getValidDesktopToken(env, { now });
-      return tok && tok.authMode === "device_grant" ? tok : undefined;
+      const holdRenewal = background && now() < tokenRenewal.retryAt;
+      const tok = await getValidDesktopToken(env, { now, ...(holdRenewal ? { refresh: "never" as const } : {}) });
+      if (!tok || tok.authMode !== "device_grant") return undefined;
+      // The sign-in may have been replaced or removed during the call. A token
+      // of any other one is not for this caller.
+      const tokenKey = desktopSignInKey({ ...tok, credential: tok.token });
+      return sameSignIn(key, tokenKey) && !disconnected && !leavingNow(tokenKey) ? tok : undefined;
     },
-    isSignedIn: (tenantNs) => activeDeviceGrantTenantNs() === tenantNs,
+    isSignedIn: (tenantNs) =>
+      activeDeviceGrantTenantNs() === tenantNs || (!disconnected && deviceAuthUnreadable(env)),
     onInboundCommand: (tenantNs, cmd) => peerBroker.receiveRemotePeerMessage(tenantNs, cmd),
     fetchFn: opts.fetchFn,
     now,
@@ -1969,6 +1976,13 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       }
     }
     connectionKey = key;
+  }
+
+  /** Whether the sign-in with this key is still the one in use: the answer to a call made on it counts. */
+  function stillOn(key: string | undefined): boolean {
+    if (disconnected || key === undefined) return false;
+    const current = readSignIn().key;
+    return current !== undefined && sameSignIn(key, current);
   }
 
   function mark(t: number): Mark {
@@ -2606,12 +2620,21 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       return unsupportedResult;
     }
 
+    const staleResult: ShellSyncResult = {
+      synced: false,
+      connected: false,
+      cursor: null,
+      syncedAt: null,
+      alertsDelivered: 0,
+      openBlockers: 0,
+    };
     const attemptAt = now();
     feedSync.lastAttemptAt = attemptAt;
     let nextSnapshot: ShellSummarySnapshot;
     try {
       nextSnapshot = parseWidgetSnapshot(await fetchFeed());
     } catch (error) {
+      if (!stillOn(liveKey)) return staleResult;
       if (error instanceof ShellFeedUnsupportedError) {
         feedUnsupported = {
           baseUrl: liveStatus.baseUrl,
@@ -2628,17 +2651,8 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
       throw error;
     }
 
-    // If disconnect happened while fetchFeed was awaiting, discard the stale response.
-    if (disconnected) {
-      return {
-        synced: false,
-        connected: false,
-        cursor: null,
-        syncedAt: null,
-        alertsDelivered: 0,
-        openBlockers: 0,
-      };
-    }
+    // If the sign-in was removed or replaced while fetchFeed was awaiting, discard the stale response.
+    if (!stillOn(liveKey)) return staleResult;
 
     // Only an accepted snapshot makes the feed available.
     feedUnsupported = undefined;
@@ -2652,6 +2666,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
 
     const prefs = loadWidgetPreferences(env);
     const quiet = Boolean(await checkQuietMode());
+    if (!stillOn(liveKey)) return staleResult;
     const scopedBlockers = liveStatus.orgId
       ? nextSnapshot.blockers.filter((b) => b.org_id === liveStatus.orgId)
       : nextSnapshot.blockers;
@@ -3116,6 +3131,12 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           const lastPoll = commandPoll.lastAttemptAt;
           if (lastPoll !== undefined && t - lastPoll < commandPoll.windowMs) return answer(cachedDeviceCommands);
           commandPoll.lastAttemptAt = t;
+          const askedOn = connectionKey;
+          const stale = {
+            id,
+            ok: true as const,
+            result: { connected: false, device_id: deviceId, commands: [], expired_count: 0 },
+          };
           const backOff = () => {
             commandPoll.failures += 1;
             commandPoll.windowMs = Math.max(shellBackoffMs(commandPoll.failures), SHELL_MIN_POLL_MS);
@@ -3125,6 +3146,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
           try {
             polled = await pollDeviceCommands(Boolean(params.include_recent));
           } catch (error) {
+            if (!stillOn(askedOn)) return stale;
             const kind = cloudFailure("commands", error);
             if (kind === "network") {
               commandPoll.windowMs = Math.max(cadence().activeMs, SHELL_MIN_POLL_MS);
@@ -3136,18 +3158,7 @@ export function createShellDaemon(opts: ShellDaemonOptions = {}): ShellDaemon {
             if (kind === "http" || kind === "other") throw error;
             return answer([]);
           }
-          if (disconnected) {
-            return {
-              id,
-              ok: true,
-              result: {
-                connected: false,
-                device_id: deviceId,
-                commands: [],
-                expired_count: 0,
-              },
-            };
-          }
+          if (!stillOn(askedOn)) return stale;
           if (polled.available === false) {
             backOff();
             note(

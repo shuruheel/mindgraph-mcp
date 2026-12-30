@@ -3,7 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { desktopSignInKey } from "../src/device-auth.js";
+import { desktopSignIn, desktopSignInKey, saveDeviceAuth, type DeviceAuthRecord } from "../src/device-auth.js";
 import { loadOrCreateDeviceIdentity } from "../src/device-identity.js";
 import {
   MAX_AUTONOMOUS_HOPS,
@@ -1409,5 +1409,241 @@ describe("the message stream comes back by itself", () => {
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(requests).toBe(1);
     expect(client.isStreamActive()).toBe(false);
+  });
+});
+
+describe("a sign-in that changes during a call", () => {
+  /** A daemon on real sign-in files, with a token endpoint the test answers for. */
+  async function startWithFiles(renewalAnswers: (env: NodeJS.ProcessEnv) => { status: number; body: unknown }) {
+    const cloud = await startMockCloud();
+    cloud.setExecutionSessionsHandler((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          updated_at: new Date().toISOString(),
+          scope: "member",
+          presence_visibility: "member",
+          sessions: [
+            {
+              session_id: "remote-1",
+              device_id: "dev-laptop",
+              harness: "codex",
+              host_label: "laptop",
+              repo_id: "api",
+              branch: "main",
+              reported_state: "active",
+              effective_lifecycle: "active",
+              peer_delivery_mode: "turn_boundary",
+              last_activity_at: new Date().toISOString(),
+            },
+          ],
+        }),
+      );
+    });
+    const dir = makeTempDir();
+    const sockPath = path.join(dir, "shell.sock");
+    const env = { ...process.env, MINDGRAPH_HOME: dir, MINDGRAPH_RUNTIME_DIR: dir };
+    loadOrCreateDeviceIdentity(env);
+    let renewals = 0;
+    const tokenServer = http.createServer((req, res) => {
+      req.resume().on("end", () => {
+        renewals += 1;
+        const { status, body } = renewalAnswers(env);
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(body));
+      });
+    });
+    await new Promise<void>((resolve) => tokenServer.listen(0, "127.0.0.1", () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => tokenServer.close(() => resolve())));
+    const { port } = tokenServer.address() as { port: number };
+    const signIn = (account: string, expiresInMs: number): DeviceAuthRecord => ({
+      v: 1,
+      baseUrl: cloud.baseUrl,
+      dashboardUrl: cloud.baseUrl,
+      orgId: `org-${account}`,
+      accountId: `acct-${account}`,
+      signInId: `signin-${account}`,
+      clientId: "client",
+      accessToken: `token-${account}`,
+      refreshToken: `refresh-${account}`,
+      expiresAt: Date.now() + expiresInMs,
+      scopes: ["read"],
+      tokenEndpoint: `http://127.0.0.1:${port}/oauth/token`,
+      updatedAt: new Date().toISOString(),
+    });
+    saveDeviceAuth(signIn("a", 3_600_000), env);
+    const tenantNs = computeTenantNamespace({
+      baseUrl: cloud.baseUrl,
+      orgId: "org-a",
+      credKind: "device_grant",
+      principalId: desktopSignIn(env).key!,
+    });
+    let renewAhead: () => Promise<boolean> = async () => false;
+    const daemon = createShellDaemon({
+      env,
+      socketPath: sockPath,
+      presencePrivate: () => true,
+      pushPresence: async () => ({ presenceVisibility: "member", leaseMs: 180_000 }),
+      refreshTokenAhead: () => renewAhead(),
+      sseReconnectBaseMs: 10,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    const call = (method: string, params: Record<string, unknown> = {}) =>
+      queryShellDaemon<Record<string, unknown>>(sockPath, { id: method, method, params });
+    await call("register_peer", {
+      tenant_ns: tenantNs,
+      harness_session_id: "s-a",
+      harness: "claude-code",
+      repo: "api",
+      branch: "main",
+      run_state: "active",
+    });
+    await waitFor(() => cloud.sseOpenStreams.size === 1);
+    const listed = await call("list_peers", { tenant_ns: tenantNs, caller_session_id: "s-a" });
+    expect(listed.ok && (listed.result.peers as unknown[]).length).toBe(1);
+    return {
+      cloud,
+      env,
+      signIn,
+      call,
+      daemon,
+      setRenewAhead: (fn: () => Promise<boolean>) => (renewAhead = fn),
+      renewals: () => renewals,
+      send: () =>
+        call("send_peer_message", {
+          tenant_ns: tenantNs,
+          from_session_id: "s-a",
+          to_peer_id: computePeerId("dev-laptop", "remote-1"),
+          text: "for the first account only",
+        }),
+    };
+  }
+
+  const renewedPair = { access_token: "token-a2", refresh_token: "refresh-a2", expires_in: 3600, token_type: "Bearer" };
+
+  it("neither opens the stream nor sends a message with the new sign-in", async () => {
+    for (const during of ["stream", "send"] as const) {
+      let other: DeviceAuthRecord | undefined;
+      const t = await startWithFiles((env) => {
+        saveDeviceAuth(other!, env);
+        return { status: 200, body: renewedPair };
+      });
+      other = t.signIn("b", 3_600_000);
+      saveDeviceAuth(t.signIn("a", -1_000), t.env);
+      if (during === "stream") {
+        t.cloud.closeAllSse();
+        await waitFor(() => t.renewals() === 1);
+        await new Promise((r) => setTimeout(r, 200));
+      } else {
+        expect((await t.send()).ok).toBe(false);
+        expect(t.renewals()).toBe(1);
+      }
+      expect(t.cloud.enqueueRequests).toHaveLength(0);
+      expect(t.cloud.sseOpenCount).toBe(1);
+    }
+  });
+
+  it("still sends with its own sign-in after a renewal", async () => {
+    const t = await startWithFiles(() => ({ status: 200, body: renewedPair }));
+    saveDeviceAuth(t.signIn("a", -1_000), t.env);
+    expect((await t.send()).ok).toBe(true);
+    expect(t.renewals()).toBe(1);
+    expect(t.cloud.enqueueRequests).toHaveLength(1);
+  });
+
+  it("the stream leaves a renewal that failed recently alone; a message that is sent does not", async () => {
+    const t = await startWithFiles(() => ({ status: 200, body: renewedPair }));
+    t.setRenewAhead(async () => {
+      throw new Error("no network");
+    });
+    await t.daemon.refreshTokenIfDue();
+    saveDeviceAuth(t.signIn("a", -1_000), t.env);
+    t.cloud.closeAllSse();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.renewals()).toBe(0);
+    expect((await t.send()).ok).toBe(true);
+    expect(t.renewals()).toBe(1);
+    await waitFor(() => t.cloud.sseOpenCount === 2);
+  });
+
+  it("the stream waits while the sign-in file cannot be read", async () => {
+    const t = await startWithFiles(() => ({ status: 200, body: renewedPair }));
+    const file = path.join(t.env.MINDGRAPH_HOME!, "device-auth.json");
+    const saved = fs.readFileSync(file, "utf8");
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    t.cloud.closeAllSse();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.cloud.sseOpenCount).toBe(1);
+    fs.rmdirSync(file);
+    fs.writeFileSync(file, saved, { mode: 0o600 });
+    await waitFor(() => t.cloud.sseOpenCount === 2);
+  });
+
+  it("drops a work feed and device commands asked for on the sign-in before", async () => {
+    for (const outcome of ["answers", "fails"] as const) {
+      const first = makeDeviceGrantFixture("https://api.mindgraph.cloud");
+      const status = { ...first.status, orgId: "org-other", accountId: "acct-other", signInId: "signin-2" };
+      const second = {
+        status,
+        key: desktopSignInKey(status),
+        tenantNs: computeTenantNamespace({
+          baseUrl: status.baseUrl,
+          orgId: status.orgId,
+          credKind: "device_grant",
+          principalId: desktopSignInKey(status),
+        }),
+      };
+      let signIn: { status: typeof first.status; key: string } | undefined = first;
+      const dir = makeTempDir();
+      const sockPath = path.join(dir, "shell.sock");
+      const env = { ...process.env, MINDGRAPH_HOME: dir, MINDGRAPH_RUNTIME_DIR: dir };
+      const waiting: Array<() => void> = [];
+      const late = <T>(value: T) =>
+        new Promise<T>((resolve, reject) =>
+          waiting.push(() => (outcome === "answers" ? resolve(value) : reject(new Error("late failure")))),
+        );
+      const daemon = createShellDaemon({
+        env,
+        socketPath: sockPath,
+        readSignIn: () =>
+          signIn ?? { status: { connected: false, authMode: "none" }, key: undefined },
+        presencePrivate: () => true,
+        pushPresence: async () => ({ presenceVisibility: "member" }),
+        getRemoteAuth: async () => undefined,
+        fetchFeed: () =>
+          late({ memberId: "acct-test", objectives: [{ uid: "obj-of-the-first", title: "t" }], cursor: "c-1" }),
+        pollDeviceCommands: () => late({ device_id: "dev", commands: [{ command_id: "cmd-of-the-first" }] as never }),
+      });
+      await daemon.start();
+      cleanups.push(() => daemon.stop());
+      const call = (method: string, params: Record<string, unknown> = {}) =>
+        queryShellDaemon<Record<string, unknown>>(sockPath, { id: method, method, params });
+
+      const feed = call("sync");
+      const commands = call("poll_device_commands");
+      await waitFor(() => waiting.length === 2);
+      signIn = undefined;
+      await call("disconnect");
+      signIn = second;
+      await call("register_peer", {
+        tenant_ns: second.tenantNs,
+        harness_session_id: "s-b",
+        harness: "codex",
+        repo: "api",
+        branch: "main",
+        run_state: "active",
+      });
+      for (const finish of waiting) finish();
+
+      const [feedAnswer, commandAnswer] = [await feed, await commands];
+      expect(feedAnswer.ok && feedAnswer.result.synced).toBe(false);
+      expect(commandAnswer.ok && commandAnswer.result.commands).toEqual([]);
+      expect(commandAnswer.ok && commandAnswer.result.connected).toBe(false);
+      const summary = JSON.stringify(await call("get_summary"));
+      expect(summary).not.toContain("obj-of-the-first");
+      expect(summary).not.toContain("late failure");
+    }
   });
 });
